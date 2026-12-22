@@ -17,6 +17,7 @@
 const std = @import("std");
 const debug = @import("../debug/debug.zig");
 const msr = @import("../cpu/arch/msr.zig");
+const CpuSet = @import("../cpu/cpuset.zig").CpuSet;
 
 // KVM_CPUID_FEATURES (base+1) EAX bits we care about.
 const KVM_FEATURE_CLOCKSOURCE: u32 = 1 << 0; // MSR_KVM_SYSTEM_TIME (legacy)
@@ -31,6 +32,8 @@ const KVM_FEATURE_CLOCKSOURCE_STABLE: u32 = 1 << 24; // no need to re-read on mi
 
 var base: u32 = 0; // 0 = KVM leaf not found
 var features_eax: u32 = 0;
+/// The hypercall instruction is VMMCALL there, VMCALL elsewhere.
+var vendor_amd: bool = false;
 
 // Named return type — the anonymous-struct-in-call-graph LLVM bitcode trap.
 const CpuidRegs = struct { eax: u32, ebx: u32, ecx: u32, edx: u32 };
@@ -82,6 +85,7 @@ pub fn detect() void {
     }
 
     features_eax = cpuid(base + 1).eax;
+    vendor_amd = cpuid(0).ebx == 0x68747541; // "Auth"
     const f = features_eax;
     debug.klog(
         "[kvm] leaf @0x{X} features=0x{X}: clock2={s} stable={s} steal={s} pv_eoi={s} unhalt={s} pv_tlb={s} pv_ipi={s} sched_yield={s}\n",
@@ -138,6 +142,81 @@ pub fn hasPvSendIpi() bool {
 
 pub fn hasClocksource2() bool {
     return features_eax & KVM_FEATURE_CLOCKSOURCE2 != 0;
+}
+
+pub fn hasPvTlbFlush() bool {
+    return features_eax & KVM_FEATURE_PV_TLB_FLUSH != 0 and hasStealTime();
+}
+
+// --- Hypercalls (Documentation/virt/kvm/x86/hypercalls.rst) ------------
+
+const KVM_HC_SEND_IPI: u64 = 10;
+/// ICR delivery mode "fixed" for KVM_HC_SEND_IPI's fourth argument.
+const APIC_DM_FIXED: u64 = 0;
+
+/// KVM's own hypercalls are there: once the guest has turned Hyper-V's on
+/// (GUEST_OS_ID), KVM takes every VMCALL for a Hyper-V call, and one of
+/// ours comes back as a Hyper-V status -- positive, unlike KVM's errors.
+fn hypercallsUsable() bool {
+    return base != 0 and !@import("hyperv.zig").ownsVmcall();
+}
+
+/// RAX = number, RBX/RCX/RDX/RSI = arguments; RAX comes back with the
+/// result, a negative errno on failure. CPL 0 only; hypercallsUsable first.
+fn hypercall4(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) i64 {
+    var ret: u64 = undefined;
+    if (vendor_amd) {
+        asm volatile ("vmmcall"
+            : [ret] "={rax}" (ret),
+            : [nr] "{rax}" (nr),
+              [a0] "{rbx}" (a0),
+              [a1] "{rcx}" (a1),
+              [a2] "{rdx}" (a2),
+              [a3] "{rsi}" (a3),
+            : .{ .memory = true });
+    } else {
+        asm volatile ("vmcall"
+            : [ret] "={rax}" (ret),
+            : [nr] "{rax}" (nr),
+              [a0] "{rbx}" (a0),
+              [a1] "{rcx}" (a1),
+              [a2] "{rdx}" (a2),
+              [a3] "{rsi}" (a3),
+            : .{ .memory = true });
+    }
+    return @bitCast(ret);
+}
+
+/// A fixed IPI with `vector` to each LAPIC id in `mask` (bit n = id n) in
+/// one exit, where each ICR write would take one. False when KVM offers no
+/// such call or refused this one: the caller sends them itself.
+pub fn sendIpiMask(mask: u64, vector: u8) bool {
+    if (!hypercallsUsable() or !hasPvSendIpi()) return false;
+    // Bitmap low = ids 0..63 from the minimum id 0; high = ids 64..127.
+    return hypercall4(KVM_HC_SEND_IPI, mask, 0, 0, APIC_DM_FIXED | vector) >= 0;
+}
+
+/// steal_time.preempted: the host set bit 0 when it took the vCPU off a
+/// host CPU while runnable; bit 1 asks it to flush the vCPU's whole TLB,
+/// globals included, before the vCPU runs again. It clears the byte on
+/// the way back in, which makes a failed exchange mean "running again".
+const KVM_VCPU_PREEMPTED: u8 = 1 << 0;
+const KVM_VCPU_FLUSH_TLB: u8 = 1 << 1;
+
+/// Of `cpus`, the ones the host has preempted and will flush before they
+/// run again; the caller need not ask them.
+pub fn flushPreempted(cpus: CpuSet) CpuSet {
+    var done: CpuSet = .{};
+    if (pv_page_va == 0 or !hasPvTlbFlush()) return done;
+    var it = cpus.iterator();
+    while (it.next()) |c| {
+        if (c >= PV_MAX_CPUS) continue;
+        const p: *u8 = @ptrFromInt(pv_page_va + @as(usize, c) * PV_STRIDE + @offsetOf(StealTime, "preempted"));
+        const v = @atomicLoad(u8, p, .acquire);
+        if (v & KVM_VCPU_PREEMPTED == 0) continue;
+        if (@cmpxchgStrong(u8, p, v, v | KVM_VCPU_FLUSH_TLB, .seq_cst, .monotonic) == null) done.add(c);
+    }
+    return done;
 }
 
 // --- Per-CPU PV areas: steal time + PV EOI + kvmclock -------------------

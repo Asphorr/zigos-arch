@@ -83,6 +83,7 @@ const smp = @import("../cpu/smp.zig");
 const apic = @import("../irq/apic.zig"); // tscPerQuantum; CPU identity is smp.myCpuId()
 const process = @import("process.zig"); // Mutex block/wake integration
 const PidSet = @import("../util/pid_set.zig").PidSet;
+const xcall = @import("../cpu/xcall.zig"); // answered while spinning
 
 // Diagnostics-only — autopsy, tracing, liveness. Nothing in this group
 // affects lock SEMANTICS: a build that stubbed these out would still lock
@@ -211,6 +212,9 @@ pub const SpinLock = struct {
             const cap: u32 = if (distance > BACKOFF_MAX_PAUSES) BACKOFF_MAX_PAUSES else distance;
             var i: u32 = 0;
             while (i < cap) : (i += 1) asm volatile ("pause");
+            // The holder may be waiting for this CPU to answer a TLB flush,
+            // which interrupts cannot deliver while it spins with IF=0.
+            xcall.poll(cpu);
             spins +%= 1;
             // Spin-waiters are still EXECUTING even with IRQs masked
             // (acquireIrqSave spins cli'd) — pulse the VM-liveness witness

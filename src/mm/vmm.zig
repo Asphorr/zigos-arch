@@ -9,8 +9,10 @@ const heap = @import("heap.zig");
 const memmap = @import("memmap.zig");
 const swap = @import("swap.zig");
 const tlb = @import("../cpu/mmu/tlb.zig");
+const Space = @import("../cpu/mmu/pcid.zig").Space;
 const pte_mod = @import("pte.zig");
 const Phys = @import("../util/addr.zig").Phys;
+const std = @import("std");
 
 const PRESENT: u64 = paging.PRESENT;
 const READ_WRITE: u64 = paging.READ_WRITE;
@@ -48,9 +50,8 @@ pub const USER_SPACE_END: u64 = memmap.USER_SPACE_END;
 pub const MapError = error{ BadVA, Oom, AlreadyMapped };
 
 /// Invalidate the TLB entry for a single virtual address on the local
-/// CPU only. Used inside vmm by single-page mutators; batch callers
-/// (sysMunmap range) should still do ONE tlb.shootdownAll() after the
-/// whole batch — invlpg per page would multiply IPI cost N×.
+/// CPU only. Used inside vmm by single-page mutators; other CPUs need a
+/// tlb flush, one per batch.
 inline fn invlpg(virt: usize) void {
     asm volatile ("invlpg (%[addr])"
         :
@@ -157,13 +158,9 @@ pub fn createAddressSpace(phys_out: *Phys) ?[*]align(4096) u64 {
     return pml4;
 }
 
-// Gap #6 (2026-05-20): vmm.switchAddressSpace was removed in favor of
-// the PCID-aware cpu/pcid.zig:loadCr3(pml4_phys, pcid, cpu_id). All four
-// previous callers (desktop, process, two stress tests) were switching
-// TO the kernel PML4 — they now call pcid.loadCr3(kernel_pml4, 0, cpu_id)
-// directly. pcid=0 falls through to a plain CR3 write in loadCr3, so
-// behavior is identical; the win is structural — pcid.zig's invariant
-// "all CR3 writes go through loadCr3" is no longer false.
+// Every CR3 load goes through cpu/mmu/pcid.zig (load, loadKernel): its
+// bookkeeping of who has which address space loaded is what TLB flushes
+// are sent by.
 
 /// Map a 4KB user page at the given virtual address in the given PML4.
 /// Walks PML4→PDPT→PD→PT, allocating intermediate tables as needed.
@@ -511,8 +508,8 @@ pub fn unmapUserPage(pml4: [*]align(4096) u64, virt: usize) ?Phys {
     // Local-only invalidate. Callers that unmap a batch of pages should
     // use `unmapUserRange` (gap #7) — it shares the PT pointer across
     // the whole batch and reclaims empty intermediate tables (gap #8).
-    // Single-page callers must still issue tlb.shootdownAll themselves
-    // (this routine doesn't know batch boundaries).
+    // Single-page callers must still flush other CPUs themselves (tlb.zig;
+    // this routine doesn't know batch boundaries).
     invlpg(virt);
 
     return Phys.of(frame);
@@ -536,14 +533,15 @@ pub fn unmapUserPage(pml4: [*]align(4096) u64, virt: usize) ?Phys {
 /// allocates and frees large heap regions keeps every page-table page
 /// it ever touched, fragmenting the user-half page-table tree forever.
 ///
-/// Does NOT do per-page invlpg or any TLB invalidation — the caller
-/// (typically `sysMunmap`) is expected to issue one shootdown after the
-/// whole batch, and only then `rc.release()` the frames and tables it took.
+/// Does NOT invalidate any TLB entry: it covers the range in `rc`, and the
+/// caller's `rc.flush()` flushes it once for the whole batch and only then
+/// frees the frames and tables taken.
 pub fn unmapUserRange(pml4: [*]align(4096) u64, start: usize, end: usize, rc: *Reclaim) usize {
     if (start >= end) return 0;
     const range_start = start & ~@as(usize, 0xFFF);
     const range_end = (end + 0xFFF) & ~@as(usize, 0xFFF);
     if (range_start < USER_SPACE_START or range_end > USER_SPACE_END) return 0;
+    rc.cover(range_start, range_end);
 
     var freed: usize = 0;
     var span = range_start & ~@as(usize, 0x1FFFFF); // 2 MB aligned
@@ -579,7 +577,7 @@ pub fn unmapUserRange(pml4: [*]align(4096) u64, start: usize, end: usize, rc: *R
             if (pte_mod.holdsUserFrame(pte)) {
                 pt[i] = 0;
                 rc.add(pte & PAGE_MASK);
-                noteUnmap(pte & PAGE_MASK, span + (i << 12), rc.pcid);
+                noteUnmap(pte & PAGE_MASK, span + (i << 12), rc.space);
                 freed += 1;
             } else {
                 // Non-PRESENT: may be SWAPPED, SWAP_INFLIGHT (mid-eviction on
@@ -604,7 +602,7 @@ pub fn unmapUserRange(pml4: [*]align(4096) u64, start: usize, end: usize, rc: *R
             if (pt[j] != 0) { pt_used = true; break; }
         }
         if (!pt_used) {
-            // The table goes after the shootdown too: a peer's paging-
+            // The table goes after the flush too: a peer's paging-
             // structure cache may still walk through it. Unlink it first, so
             // rc.add's out-of-frames flush can't leave it reachable.
             const pt_phys = entryPhys(pd[pd_idx]);
@@ -625,18 +623,21 @@ pub fn unmapUserRange(pml4: [*]align(4096) u64, start: usize, end: usize, rc: *R
     return freed;
 }
 
-/// Frames and page tables that unmapUserRange took out of an address space,
-/// held until the caller's TLB shootdown: until then a thread on another CPU
-/// can still reach them through a stale entry and write into a frame that
-/// already belongs to someone else. Kept in kernel pages chained through
-/// their last slot, never in the frames themselves, which such a write
-/// would hit too.
+/// What an unmap took out of an address space -- frames, page tables, and
+/// the span of addresses -- until `flush`: every CPU drops the span first,
+/// then the frames go. Before that a thread on another CPU can still reach
+/// them through a stale entry and write into a frame that already belongs
+/// to someone else. Kept in kernel pages chained through their last slot,
+/// never in the frames themselves, which such a write would hit too.
 pub const Reclaim = struct {
-    pcid: u16,
+    space: Space,
     /// Newest chunk's phys, 0 = none. Its last slot holds the previous one's.
     chunk: u64 = 0,
     /// Slots used in `chunk`.
     n: usize = 0,
+    /// Addresses whose PTEs changed since the last flush: [lo, hi).
+    lo: u64 = std.math.maxInt(u64),
+    hi: u64 = 0,
 
     const SLOTS = 511;
 
@@ -644,12 +645,21 @@ pub const Reclaim = struct {
         return Phys.of(phys).toVirt().ptr([*]u64);
     }
 
+    /// PTEs in [lo, hi) changed: the flush has to reach them.
+    pub fn cover(self: *Reclaim, lo: u64, hi: u64) void {
+        if (lo >= hi) return;
+        self.lo = @min(self.lo, lo & ~@as(u64, 0xFFF));
+        self.hi = @max(self.hi, (hi + 0xFFF) & ~@as(u64, 0xFFF));
+    }
+
     pub fn add(self: *Reclaim, phys: u64) void {
         if (self.chunk == 0 or self.n == SLOTS) {
             const page = pmm.allocFrame() orelse {
-                // No frame for bookkeeping: flush the whole PCID now and
+                // No frame for bookkeeping: flush the whole space now and
                 // free directly.
-                tlb.shootdownAll(self.pcid);
+                tlb.flushAll(.{ .space = self.space });
+                self.lo = std.math.maxInt(u64);
+                self.hi = 0;
                 self.release();
                 pmm.freeFrame(Phys.of(phys));
                 return;
@@ -662,8 +672,21 @@ pub const Reclaim = struct {
         self.n += 1;
     }
 
-    /// Free what was collected. Only after the shootdown.
-    pub fn release(self: *Reclaim) void {
+    /// Every CPU drops the covered span, then what was collected is freed.
+    /// The one way out of a Reclaim.
+    pub fn flush(self: *Reclaim) void {
+        if (self.hi > self.lo) {
+            tlb.flushRange(.{ .space = self.space }, self.lo, (self.hi - self.lo) >> 12);
+        } else if (self.chunk != 0) {
+            // Frames with no span told: whatever they were mapped at.
+            tlb.flushAll(.{ .space = self.space });
+        }
+        self.lo = std.math.maxInt(u64);
+        self.hi = 0;
+        self.release();
+    }
+
+    fn release(self: *Reclaim) void {
         var c = self.chunk;
         var n = self.n;
         while (c != 0) {
@@ -681,15 +704,15 @@ pub const Reclaim = struct {
 
 /// The last user pages unmapUserRange took, for the pmm canary's UAF report:
 /// which address of which process a reused frame was.
-const UnmapNote = struct { phys: u64 = 0, va: u64 = 0, pid: u16 = 0, pcid: u16 = 0 };
+const UnmapNote = struct { phys: u64 = 0, va: u64 = 0, pid: u16 = 0, space: Space = .none };
 const UNMAP_NOTES: u32 = 32768;
 var unmap_notes: [UNMAP_NOTES]UnmapNote = [_]UnmapNote{.{}} ** UNMAP_NOTES;
 var unmap_head: u32 = 0; // (a)
 
-fn noteUnmap(phys: u64, va: u64, pcid: u16) void {
+fn noteUnmap(phys: u64, va: u64, space: Space) void {
     const i = @atomicRmw(u32, &unmap_head, .Add, 1, .monotonic) % UNMAP_NOTES;
     const pid = @import("../cpu/smp.zig").currentPid() orelse 0xFFFF;
-    unmap_notes[i] = .{ .phys = phys, .va = va, .pid = @truncate(pid), .pcid = pcid };
+    unmap_notes[i] = .{ .phys = phys, .va = va, .pid = @truncate(pid), .space = space };
 }
 
 /// Table an entry points to, if it is a present non-huge one inside the
@@ -756,7 +779,7 @@ pub fn reportUafFrame(phys: u64) void {
         const n = unmap_notes[(head -% 1 -% k) % UNMAP_NOTES];
         if (n.phys != phys) continue;
         note = n;
-        serial.print("[uaf] was va 0x{X} of pid {d} (pcid {d}), {d} unmapped pages ago\n", .{ n.va, n.pid, n.pcid, k });
+        serial.print("[uaf] was va 0x{X} of pid {d} (space {d}), {d} unmapped pages ago\n", .{ n.va, n.pid, @intFromEnum(n.space), k });
         break;
     } else serial.print("[uaf] not among the last {d} unmapped user pages\n", .{UNMAP_NOTES});
 
@@ -784,8 +807,8 @@ pub fn reportUafFrame(phys: u64) void {
         n_seen += 1;
         hits += scanFor(pd, phys, pid);
         if (note) |n| {
-            if (p.pcid == n.pcid and n.pcid != 0) {
-                serial.print("[uaf]   pid {d} (pcid {d}) maps va 0x{X} now: pte=0x{X}\n", .{ pid, p.pcid, n.va, pteOf(pd, n.va) });
+            if (p.space == n.space and n.space != .none) {
+                serial.print("[uaf]   pid {d} (space {d}) maps va 0x{X} now: pte=0x{X}\n", .{ pid, @intFromEnum(p.space), n.va, pteOf(pd, n.va) });
             }
         }
     }
@@ -1009,14 +1032,12 @@ pub fn destroyAddressSpace(pml4: [*]align(4096) u64, pml4_phys: Phys) void {
 /// Parent's already-marked-COW PTEs stay COW; the next parent write will
 /// fault, see refcount==1, and resolve cleanly via the COW handler.
 ///
-/// After a successful clone, this function shoots down the parent's PCID on
-/// EVERY cpu (tlb.shootdownAll) — the parent's old R/W TLB entries would
-/// otherwise let writes bypass the new R/O+COW marking. The sender's local
-/// flush rides the shootdown. This used to be a local-only CR3 reload with a
-/// "no thread model yet" justification; threads exist now, and a sibling
-/// thread on another CPU writing through a stale R/W entry would leak
-/// post-fork stores into frames the child shares (fork-snapshot corruption).
-/// On the OOM abort paths the shootdown is skipped: the caller's
+/// After a successful clone, this function flushes the parent's whole space
+/// on every CPU (tlb.flushAll) — the parent's old R/W TLB entries would
+/// otherwise let writes bypass the new R/O+COW marking: a sibling thread on
+/// another CPU writing through one would leak post-fork stores into frames
+/// the child shares (fork-snapshot corruption).
+/// On the OOM abort paths the flush is skipped: the caller's
 /// destroyAddressSpace cleanup drops every child ref, so parent frames are
 /// sole-owned again and stale R/W entries are benign (the COW bit resolves
 /// in place on the next fault).
@@ -1041,7 +1062,7 @@ pub fn destroyAddressSpace(pml4: [*]align(4096) u64, pml4_phys: Phys) void {
 /// not the parent's copy. Harmless in practice (fork is ~always followed by
 /// exec, which tears down PML4[0]); a complete fix would swap the parent's
 /// pages in before cloning. Tracked as a swap follow-up.
-pub fn cloneAddressSpace(parent_pml4: [*]align(4096) u64, parent_pcid: u16, phys_out: *Phys) ?[*]align(4096) u64 {
+pub fn cloneAddressSpace(parent_pml4: [*]align(4096) u64, parent_space: Space, phys_out: *Phys) ?[*]align(4096) u64 {
     const pml4_alloc = allocZeroedRoot() orelse return null;
     const child_pml4: [*]align(4096) u64 = @alignCast(pml4_alloc.ptr);
     phys_out.* = pml4_alloc.phys;
@@ -1157,12 +1178,9 @@ pub fn cloneAddressSpace(parent_pml4: [*]align(4096) u64, parent_pcid: u16, phys
         }
     }
 
-    // Flush the parent's stale R/W TLB entries on EVERY cpu — a sibling
-    // thread running on another CPU would otherwise write through its stale
-    // R/W entry, bypassing the COW protection we just installed (see the
-    // doc-comment). shootdownAll includes the sender's local flush, replacing
-    // the old local-only CR3 reload.
-    tlb.shootdownAll(parent_pcid);
+    // The parent's stale R/W entries, on this CPU and every other (see the
+    // doc-comment).
+    tlb.flushAll(.{ .space = parent_space });
 
     return child_pml4;
 }

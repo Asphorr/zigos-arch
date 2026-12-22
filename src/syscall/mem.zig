@@ -74,7 +74,7 @@ pub fn sysSbrk(increment: u32) u32 {
     // E_INVAL if the requested shrink would drop below the heap origin or
     // there is no heap region to trim. Pages between [new_brk, old_brk)
     // are unmapped and their PMM frames freed; the tail of the heap lazy
-    // region is shortened. One TLB shootdown covers the whole batch.
+    // region is shortened. One TLB flush covers the whole batch.
     const inc_signed: i32 = @bitCast(increment);
     if (inc_signed < 0) {
         // Widen to i64 BEFORE negating: inc_signed can be i32 INT_MIN
@@ -96,12 +96,9 @@ pub fn sysSbrk(increment: u32) u32 {
         });
 
         const pml4: [*]align(4096) u64 = @ptrCast(@alignCast(lead.page_directory.?));
-        var rc: vmm.Reclaim = .{ .pcid = lead.pcid };
+        var rc: vmm.Reclaim = .{ .space = lead.space };
         _ = vmm.unmapUserRange(pml4, new_brk_shrink, old_brk, &rc);
-        const first_page = new_brk_shrink & ~@as(usize, 0xFFF);
-        const end_page = (old_brk + 0xFFF) & ~@as(usize, 0xFFF);
-        @import("../cpu/mmu/tlb.zig").shootdownRange(lead.pcid, first_page, (end_page - first_page) / 0x1000);
-        rc.release();
+        rc.flush();
 
         // A heap shrunk to nothing leaves the set; the next grow starts a
         // new heap region at the break.
@@ -483,19 +480,10 @@ pub fn sysMunmap(va: u32, len: u32) u32 {
     // across each 2 MB span AND reclaims empty intermediate tables. The
     // previous loop did a full PML4→PT walk per page (~100× more
     // indirections on a 64 MB munmap) and never freed empty PTs.
-    var rc: vmm.Reclaim = .{ .pcid = lead.pcid };
+    var rc: vmm.Reclaim = .{ .space = lead.space };
     _ = vmm.unmapUserRange(pd, start, end, &rc);
-
-    // Single cross-CPU TLB shootdown for the whole range. unmapUserRange
-    // does no per-page invlpg; until this call, other CPUs may still cache
-    // the unmapped pages' translations, which is why their frames are freed
-    // only after it. Doing it once at batch end rather than inside the
-    // unmap loop cuts the IPI count by len/4096×. Small ranges go page by
-    // page (INVPCID type-0 plus the INVLPG backstop that reliably clears
-    // this CPU's entry under nested virt), so peers keep the rest of the
-    // AS's entries; large ones flush the whole PCID.
-    @import("../cpu/mmu/tlb.zig").shootdownRange(lead.pcid, start, (end - start) / 0x1000);
-    rc.release();
+    // One flush for the whole range, then the frames go (vmm.Reclaim).
+    rc.flush();
 
     lead.regions.remove(start, end, Discard{}) catch unreachable; // whole region: no split
     if (removed.start == lead.heap_start) lead.heap_start = 0;
@@ -601,9 +589,8 @@ pub fn sysMprotect(va: u32, len: u32, prot: u32) u32 {
     vmm.reprotectUserRange(pd, start, end, new_flags);
 
     // The walk invalidates nothing: without this every CPU's TLB still holds
-    // the old prot bits. Page by page for small ranges (see sysMunmap), the
-    // whole PCID for large ones.
-    @import("../cpu/mmu/tlb.zig").shootdownRange(lead.pcid, start, len_pg / 0x1000);
+    // the old prot bits.
+    @import("../cpu/mmu/tlb.zig").flushRange(.{ .space = lead.space }, start, len_pg / 0x1000);
     return 0;
 }
 

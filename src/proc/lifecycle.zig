@@ -345,7 +345,7 @@ fn joinGroup(child: *PCB, parent: *const PCB, parent_lead: *const PCB) void {
     child.sid = parent_lead.sid;
     child.page_directory = parent_lead.page_directory;
     child.page_dir_phys = parent_lead.page_dir_phys;
-    child.pcid = parent_lead.pcid;
+    child.space = parent_lead.space;
     child.sigactions = parent_lead.sigactions;
     child.cwd = parent_lead.cwd;
     child.cwd_len = parent_lead.cwd_len;
@@ -515,7 +515,7 @@ pub fn forkCurrent(frame: *signals.SyscallFrame, spec: ForkSpec) ?usize {
     // partially built; tear it down via destroyAddressSpace, which drops every
     // refcount we bumped and frees every page-table page we allocated.
     var child_pml4_phys: Phys = Phys.of(0);
-    const child_pml4 = vmm.cloneAddressSpace(parent_pml4, parent_lead_src.pcid, &child_pml4_phys) orelse {
+    const child_pml4 = vmm.cloneAddressSpace(parent_pml4, parent_lead_src.space, &child_pml4_phys) orelse {
         if (child_pml4_phys.raw() != 0) {
             const pml4_ptr: [*]align(4096) u64 = @ptrFromInt(child_pml4_phys.toVirt().raw());
             vmm.destroyAddressSpace(@alignCast(pml4_ptr), child_pml4_phys);
@@ -526,7 +526,7 @@ pub fn forkCurrent(frame: *signals.SyscallFrame, spec: ForkSpec) ?usize {
     };
     process.procs[i].page_directory = child_pml4;
     process.procs[i].page_dir_phys = child_pml4_phys.raw();
-    process.procs[i].pcid = pcid_mod.alloc();
+    process.procs[i].space = pcid_mod.alloc();
 
     // brk/mmap state is inherited as values too. All of it lives on the
     // lead (see parent_lead_src above).
@@ -1119,7 +1119,7 @@ fn tearDownTask(pid: usize, status: u32, op: TerminateOp, persist_shared_dirty: 
     // touches user memory. External kill runs on the killer's own CR3 (the
     // victim's is not active anywhere), so no switch there.
     if (op == .destroy) {
-        pcid_mod.loadCr3(@import("../mm/paging.zig").getKernelPageDirPhys(), 0, smp.myCpu().cpu_id);
+        pcid_mod.loadKernel(@import("../mm/paging.zig").getKernelPageDirPhys());
     }
     const last_in_group = claimTeardown(pid, my_tgid);
     // Throttle the teardown diagnostics (see TEARDOWN_DIAG_GAP_TICKS). One
@@ -1267,10 +1267,8 @@ fn tearDownTask(pid: usize, status: u32, op: TerminateOp, persist_shared_dirty: 
             vmm.destroyAddressSpace(pd, Phys.of(lead.page_dir_phys));
             lead.page_directory = null;
             lead.page_dir_phys = 0;
-            if (lead.pcid != 0) {
-                pcid_mod.free(lead.pcid);
-                lead.pcid = 0;
-            }
+            pcid_mod.free(lead.space);
+            lead.space = .none;
         }
         dropFds(my_tgid);
         @import("../fs/locks.zig").processGone(lead.pid_nr);
@@ -1343,7 +1341,7 @@ fn tearDownTask(pid: usize, status: u32, op: TerminateOp, persist_shared_dirty: 
     if (pid != my_tgid or last_in_group) {
         process.procs[pid].page_directory = null;
         process.procs[pid].page_dir_phys = 0;
-        process.procs[pid].pcid = 0;
+        process.procs[pid].space = .none;
     }
     process.procs[pid].exit_status = status;
     // The process's CPU time keeps what this thread used.
@@ -1849,7 +1847,7 @@ fn groupHasLiveBeside(tgid: u8, me: usize) bool {
 /// The per-process image fields execve trades between the caller and the
 /// slot its new image was built in.
 const IMAGE_FIELDS = .{
-    "page_directory", "page_dir_phys", "pcid",      "regions",       "heap_start",
+    "page_directory", "page_dir_phys", "space",     "regions",       "heap_start",
     "user_brk",       "brk_base",      "mmap_top",  "stack_base",    "elf_buf",
     "elf_buf_pages",  "text_inum",     "sym_table", "swap_clock_va", "arg_start",
     "arg_end",        "env_end",       "auxv_start", "auxv_end",
@@ -1884,10 +1882,10 @@ pub fn takeExecImage(img: usize) void {
     // A thread runs on its own copies of the lead's three.
     p.page_directory = lead.page_directory;
     p.page_dir_phys = lead.page_dir_phys;
-    p.pcid = lead.pcid;
+    p.space = lead.space;
     if (p != lead) @atomicStore(bool, &lead.main_is_worker, true, .release);
     // Onto the new tables before the old ones go.
-    pcid_mod.loadCr3(p.page_dir_phys, p.pcid, smp.myCpu().cpu_id);
+    pcid_mod.load(p.page_dir_phys, p.space);
 
     // Handlers were code of the old image: they go back to the default.
     // What is ignored stays ignored, and the mask and pending signals are

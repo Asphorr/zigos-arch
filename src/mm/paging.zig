@@ -321,9 +321,8 @@ pub fn mapWBRange(phys: usize, size: usize) void {
 /// overhead total.
 ///
 /// Issues a global TLB flush on the calling CPU after modifications, and —
-/// when called post-boot (boot_phase complete) — broadcasts a cross-CPU
-/// `tlb.shootdownAll(0)` so peers drop their stale GLOBAL entry too. See
-/// `shootdownIfPostBoot`.
+/// when called post-boot (boot_phase complete) — `tlb.flushAll(.kernel)` so
+/// peers drop their stale GLOBAL entry too. See `shootdownIfPostBoot`.
 fn applyPhysmapCacheFlag(phys: usize, size: usize, cache_flag: u64) void {
     if (cache_flag == 0 or size == 0 or phys >= PHYSMAP_SIZE) return;
     const end_phys = @min(phys + size, PHYSMAP_SIZE);
@@ -767,8 +766,8 @@ pub fn flushTLB() void {
 /// type-2 (all-context including globals) but doesn't require the
 /// CPUID.07H:EBX[10] feature.
 ///
-/// Per-CPU. Post-boot kernel-master mutations need a cross-CPU shootdown
-/// (see `tlb.shootdownAll(0)`) in addition — this only flushes locally.
+/// Per-CPU. Post-boot kernel-master mutations need `tlb.flushAll(.kernel)`
+/// in addition — this only flushes locally.
 pub fn flushTLBGlobal() void {
     cr.flushTlbGlobal();
 }
@@ -805,22 +804,21 @@ fn auditBootOnly(comptime site: []const u8) void {
 /// peer CPUs may have cached, so the local `flushTLBGlobal()` isn't enough —
 /// broadcast a shootdown so every CPU drops the stale translation.
 ///
-/// `shootdownAll(0)` runs in `.full` mode; because affected_pcid == 0 its peer
-/// handler toggles CR4.PGE (NOT a bare CR3 reload) so GLOBAL physmap/kernel
-/// entries are actually evicted — the bare reload would silently keep them.
+/// `tlb.flushAll(.kernel)` drops every entry globals included on each CPU
+/// (NOT a bare CR3 reload, which would silently keep GLOBAL physmap/kernel
+/// entries).
 ///
 /// During single-threaded boot this is a no-op: APs are parked in kernelIdle
 /// and have never touched these VAs, so the local flush suffices and we skip an
 /// IPI storm across every driver's boot-time mapMMIO. Gated on the boot-phase
 /// flag, NOT cpu_count — APs come online early in boot (see boot_phase.zig).
 ///
-/// Precondition (met by the sole post-boot caller, driver init in task
-/// context): IRQs enabled and NO raw spinlock held across the call. doShootdown
-/// spins for peer IPI acks; a peer cli-spinning on a lock we hold would deadlock.
+/// It waits for every other CPU's answer: a caller holding a spinlock holds
+/// it for that long.
 fn shootdownIfPostBoot(comptime site: []const u8) void {
     if (@import("../boot/boot_phase.zig").isComplete()) {
-        @import("../cpu/mmu/tlb.zig").shootdownAll(0);
-        debug.klog("[paging] {s}: post-boot kernel-master mutation — broadcast global TLB shootdown to all CPUs\n", .{site});
+        @import("../cpu/mmu/tlb.zig").flushAll(.kernel);
+        debug.klog("[paging] {s}: post-boot kernel-master mutation — global TLB flush on all CPUs\n", .{site});
     }
 }
 
@@ -1035,7 +1033,7 @@ pub fn installWriteWatch(virt: usize) ?usize {
 
 /// Same as `installWriteWatch` but skips the local TLB flush. Use when
 /// batching many PTE changes — the caller issues one cross-CPU
-/// `tlb.shootdownAll(0)` after the batch instead of an invlpg per page
+/// `tlb.flushAll(.kernel)` after the batch instead of an invlpg per page
 /// (which would only flush the local CPU anyway).
 pub fn installWriteWatchNoFlush(virt: usize) ?usize {
     const pte = splitToPte(virt) orelse return null;
@@ -1056,7 +1054,7 @@ pub fn setWriteWatchRW(virt: usize, allow_write: bool) void {
 
 /// Same as `setWriteWatchRW` but skips the local invlpg — companion to
 /// `installWriteWatchNoFlush`. The caller must issue a cross-CPU
-/// `tlb.shootdownAll(0)` after the batch of PTE writes; without that,
+/// `tlb.flushAll(.kernel)` after the batch of PTE writes; without that,
 /// peer CPUs keep stale TLB entries and the protection toggle is inert
 /// on them.
 pub fn setWriteWatchRWNoFlush(virt: usize, allow_write: bool) void {

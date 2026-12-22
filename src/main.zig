@@ -477,8 +477,8 @@ fn kernelMain(boot_info: *const boot_info_mod.BootInfo) noreturn {
     // Hyper-V enlightenment detection. When QEMU exposes the frequency
     // MSRs (`-cpu host,hv-frequencies`) apic.calibrateTimer() reads them
     // directly instead of running the 10 ms HPET gate. enableHypercalls()
-    // installs the hypercall thunk page so tlb.shootdownAll can issue
-    // HvCallFlushVirtualAddressSpace instead of IPI fan-out.
+    // installs the hypercall thunk page through which tlb.zig flushes an
+    // address space on other CPUs without IPIs.
     @import("virt/hyperv.zig").detect();
     @import("virt/hyperv.zig").enableHypercalls();
     // KVM PV leaf probe (relocated to 0x40000100 when hv-* flags are on),
@@ -511,6 +511,10 @@ fn kernelMain(boot_info: *const boot_info_mod.BootInfo) noreturn {
     // clock set from the RTC.
     @import("time/time.zig").init();
     blog.ok("Wall-clock epoch");
+    // On the boot CPU alone, with the TSC calibrated: how INVLPG/INVPCID
+    // behave on this machine and where flushing everything gets cheaper
+    // than page by page.
+    @import("cpu/mmu/tlb.zig").selfTest();
     // SMP: boot additional CPUs
     @import("cpu/smp.zig").init();
     blog.ok("SMP (additional CPUs)");

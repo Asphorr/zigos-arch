@@ -399,16 +399,15 @@ pub fn migrate(pid: u8, new_cpu: u8) bool {
     pcb.assigned_cpu = new_cpu;
 
     // TLB coherence across the move. migrate() does no per-page flush; it
-    // relies on loadCr3's preserve-on-reload being safe. That holds only if
-    // every present→change remap of this AS bumped the PCID generation — but
-    // the COW and lazy-remap fault paths flush LOCAL-only (no shootdown, no
-    // bump) on the assumption a single-threaded AS lives on one CPU. Moving it
-    // violates that, so force a gen bump here: the next loadCr3(pcid) on the
-    // destination (and on the source, when it next runs this AS) does a real
-    // CR3-reload flush, dropping any stale (pcid, va) entry. Done under both rq
-    // locks so it's ordered before the destination's pickNext observes the
-    // task in new_rq. Cheap: one atomic increment; one flush per reload.
-    pcid_mod.invalidateForMigration(pcb.pcid);
+    // relies on pcid.load keeping a slot only while it is current. That
+    // holds only if every present→change remap of this AS bumped the
+    // generation — but the in-place COW promote and the lazy-remap fault
+    // paths flush LOCAL-only on the assumption a single-threaded AS lives
+    // on one CPU. Moving it violates that, so bump here: the next load of
+    // the space on the destination (and on the source, when it next runs
+    // it) flushes. Done under both rq locks so it's ordered before the
+    // destination's pickNext observes the task in new_rq.
+    pcid_mod.invalidateForMigration(pcb.space);
     return true;
 }
 
@@ -2143,7 +2142,7 @@ pub fn schedule() void {
         // asm tail when next is later switched OUT and its save landed.
         @atomicStore(bool, &process.procs[next].on_cpu, true, .release);
         gdt.setTssRsp0(next, process.procs[next].kernel_stack_top);
-        loadTaskRegisters(next, cpu.cpu_id);
+        loadTaskRegisters(next);
 
         // First-occurrence-per-(CPU,PID) trace — confirms which CPU
         // eventually dispatches each PID. Helps catch "PID never
@@ -2451,7 +2450,7 @@ pub fn schedule() void {
         @import("../debug/perf.zig").leave(.schedule, t);
         sched_measured = true;
         // LATE saved-RIP re-validation (2026-06-24 PID-recycle/dispatch race).
-        // The pre-dispatch rip-guard above runs BEFORE setTssRsp0/loadCr3/
+        // The pre-dispatch rip-guard above runs BEFORE setTssRsp0/the CR3 load/
         // setCurrentPid and a window of other code; a #PF at RIP=0x1 with the
         // rip-guard CLEAN proved the restore frame is valid at guard time but
         // clobbered before switchTo's `ret` consumes [kesp+48] — a TOCTOU some
@@ -2531,27 +2530,27 @@ inline fn writeFsBase(val: u64) void {
 /// What a dispatch puts into the CPU's registers for a task, beyond what is
 /// on its stack: its address space under its PCID, its TLS base. (Its upper
 /// YMM halves are switchExtended's.) Interrupts off.
-inline fn loadTaskRegisters(pid: usize, cpu_id: u8) void {
+inline fn loadTaskRegisters(pid: usize) void {
     const pcb = &process.procs[pid];
     // A task in its teardown no longer holds its address space up (the
     // last member to claim frees it), and it may sleep on the way: it
     // resumes on the kernel tables, never back on its own.
     if (pcb.page_dir_phys != 0 and !@atomicLoad(bool, &pcb.teardown_marked, .acquire)) {
-        pcid_mod.loadCr3(pcb.page_dir_phys, pcb.pcid, cpu_id);
+        pcid_mod.load(pcb.page_dir_phys, pcb.space);
     } else {
-        pcid_mod.loadCr3(@import("../mm/paging.zig").getKernelPageDirPhys(), 0, cpu_id);
+        pcid_mod.loadKernel(@import("../mm/paging.zig").getKernelPageDirPhys());
     }
     writeFsBase(pcb.fs_base);
 }
 
 /// The same, with no dispatch, for the task this CPU is in. The BSP after S3
 /// goes straight back into the task that suspended, on a CPU the reset left
-/// with CR3 untagged — while the shootdown bookkeeping still names the
-/// task's PCID — and FS_BASE zero. Interrupts off.
+/// with CR3 untagged — while pcid.zig still has the task's space loaded
+/// here — and FS_BASE zero. Interrupts off.
 pub fn reloadCurrentTaskRegisters() void {
     const cpu = smp.myCpu();
     const pid = cpu.current_pid orelse return;
-    loadTaskRegisters(pid, cpu.cpu_id);
+    loadTaskRegisters(pid);
 }
 
 /// Lazy min-deadline caches for `wakeExpired` / `deliverDueAlarms`. Setters

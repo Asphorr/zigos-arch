@@ -19,12 +19,13 @@
 // NOT for DMA. Drivers that hand a pointer to hardware (NVMe PRPs,
 // virtio queues, etc.) still need pmm.allocContiguous.
 //
-// Modernization (2026-05-24): plugged into the rest of the kernel —
-//   - free() does a kernel-PCID TLB shootdown so other CPUs drop stale
-//     entries before the freed PMM frames are recycled (was: local invlpg
-//     only; latent SMP UAF noted in the source for ages, fixed now)
-//   - shootdown is gated by boot_phase — pre-scheduler boot has 1 CPU,
-//     local invlpg suffices and the IPI fan-out machinery isn't up yet
+// Freeing is lazy: free() unmaps a region and queues it, frames and
+// addresses still taken; purge() then flushes every CPU's TLB once for the
+// whole queue and only after that gives frames and addresses back. A CPU
+// with a stale entry until then reaches a frame nobody else has yet. The
+// PTEs are global, so that a flush of a few pages reaches them under every
+// PCID (tlb.zig).
+//
 //   - PTEs carry NX by default; vmalloc is data-only, anyone executing
 //     from a vmalloc buffer is an attacker
 //   - alloc/free wrap kasan unpoison/poison so UAF on vmalloc'd memory
@@ -38,10 +39,8 @@ const debug = @import("../debug/debug.zig");
 const SpinLock = @import("../proc/spinlock.zig").SpinLock;
 const std = @import("std");
 const tlb = @import("../cpu/mmu/tlb.zig");
-const boot_phase = @import("../boot/boot_phase.zig");
 const kasan = @import("../debug/kasan.zig");
 const Phys = @import("../util/addr.zig").Phys;
-const irqsEnabled = @import("../time/pause.zig").irqsEnabled;
 
 /// Kernel VA arena. Sits in an otherwise-unused PML4 slot above the
 /// physmap (which owns slot 256 entirely). Slot 258 = 0xFFFF810000000000.
@@ -67,6 +66,7 @@ const Header = extern struct {
 
 const PRESENT: u64 = 1;
 const RW: u64 = 2;
+const GLOBAL: u64 = 1 << 8;
 const NX: u64 = 1 << 63;
 // x86-64 PTE phys mask: bits [51:12]. Bits [11:0] are flags, [62:52] are
 // PKE/ignored, [63] is NX. `~0xFFF` only clears flag bits — it leaks NX
@@ -75,11 +75,26 @@ const NX: u64 = 1 << 63;
 const PHYS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 const PAGE_MASK: u64 = PHYS_MASK;
 
-/// PTE flags for vmalloc data pages: P + RW + NX. Setting NX (bit 63) means
-/// instruction fetch from a vmalloc page #GPs — vmalloc returns DATA buffers,
-/// no legitimate caller jumps into one. Cheap defense against the "use a
-/// data-page write to land shellcode" pattern.
-const VMALLOC_PTE_FLAGS: u64 = PRESENT | RW | NX;
+/// PTE flags for vmalloc data pages: P + RW + G + NX. NX (bit 63): an
+/// instruction fetch from a vmalloc page faults -- vmalloc returns DATA
+/// buffers, no legitimate caller jumps into one. G: the arena is the same
+/// in every address space, and a global entry is one entry, which INVLPG
+/// drops whatever PCID is loaded.
+const VMALLOC_PTE_FLAGS: u64 = PRESENT | RW | GLOBAL | NX;
+
+/// Freed regions waiting for one TLB flush (see the top of the file).
+const Lazy = struct { start: usize = 0, pages: usize = 0 };
+const LAZY_MAX: usize = 64;
+/// Queued pages that make the freeing call flush. 2 MB.
+const LAZY_PURGE_PAGES: usize = 512;
+var lazy: [LAZY_MAX]Lazy = [_]Lazy{.{}} ** LAZY_MAX; // (p:lock)
+var lazy_n: usize = 0; // (p:lock)
+var lazy_pages: usize = 0; // (p:lock)
+/// Purges between taking their batch and giving it back. (p:lock) to raise.
+var purging: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+/// (a) Purges done, and the regions they gave back.
+var purges: u64 = 0;
+var purged_regions: u64 = 0;
 
 // === Stats — read by sysmon / /proc/meminfo (atomic; lock-free readers) ===
 var pages_in_use: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
@@ -191,6 +206,23 @@ fn ptePtr(va: usize) ?*volatile u64 {
     return &pt[(va >> 12) & 0x1FF];
 }
 
+/// The arena PTE of `va`, for tlb.selfTest; null outside the arena or with
+/// no table above it.
+pub fn pteOf(va: usize) ?*volatile u64 {
+    if (!contains(va)) return null;
+    return ptePtr(va);
+}
+
+// Named return type — the anonymous-struct-in-call-graph LLVM bitcode trap.
+pub const PurgeStats = struct { purges: u64, regions: u64 };
+
+pub fn purgeStats() PurgeStats {
+    return .{
+        .purges = @atomicLoad(u64, &purges, .monotonic),
+        .regions = @atomicLoad(u64, &purged_regions, .monotonic),
+    };
+}
+
 inline fn invlpg(va: usize) void {
     asm volatile ("invlpg (%[addr])"
         :
@@ -248,7 +280,31 @@ pub fn init() void {
     // WITNESS: track the arena lock's order vs other subsystem locks. Reached
     // only on successful init (the allocFrame failures above return early).
     @import("../proc/spinlock.zig").registerLock("vmalloc.lock", &lock);
+    pmm.registerReclaim(reclaim);
 }
+
+/// pmm's reclaim hook: the frames the purge queue still holds.
+fn reclaim(_: u32) u32 {
+    return @intCast(purge());
+}
+
+/// Until no purge is under way, for at most WAIT_PURGES_US. A purge holds a
+/// preemption pin, so one is never parked under a waiter on its own CPU;
+/// the bound covers an interrupt that landed in one. Its flush may wait for
+/// this CPU: answer while waiting, pinned so that "this CPU" stays one.
+fn waitPurges() void {
+    const spinlock = @import("../proc/spinlock.zig");
+    const xcall = @import("../cpu/xcall.zig");
+    const me = spinlock.pinPreemption();
+    defer spinlock.unpinPreemption(me);
+    const t0 = @import("../debug/perf.zig").rdtsc();
+    while (purging.load(.acquire) != 0) {
+        xcall.poll(me);
+        if (xcall.cyclesToUs(@import("../debug/perf.zig").rdtsc() -% t0) > WAIT_PURGES_US) return;
+        std.atomic.spinLoopHint();
+    }
+}
+const WAIT_PURGES_US: u64 = 100_000;
 
 /// Allocate `size` bytes from the vmalloc arena. Returns a kernel-VA
 /// pointer to a virtually-contiguous region. Backed by N scattered PMM
@@ -263,7 +319,16 @@ pub fn alloc(size: usize) ?[*]u8 {
     lock.acquire();
     defer lock.release();
 
-    const start = findContigFree(pages) orelse {
+    const start = findContigFree(pages) orelse retry: {
+        // Freed regions may hold the room until their flush: this call's
+        // purge or one another CPU has under way.
+        if (lazy_n == 0 and purging.load(.acquire) == 0) break :retry null;
+        lock.release();
+        _ = purge();
+        waitPurges();
+        lock.acquire();
+        break :retry findContigFree(pages);
+    } orelse {
         debug.klog("[vmalloc] alloc: no contig VA run of {d} pages\n", .{pages});
         return null;
     };
@@ -315,11 +380,9 @@ pub fn alloc(size: usize) ?[*]u8 {
 }
 
 /// Free a region previously returned by `alloc`. Validates the header
-/// magic so a stray pointer doesn't silently corrupt the bitmap.
-///
-/// Waits for every CPU to flush its TLB, so never call it with interrupts
-/// off or under a spinlock another CPU may spin on with interrupts off: a
-/// CPU spinning there can't take the flush IPI.
+/// magic so a stray pointer doesn't silently corrupt the bitmap. The region
+/// is unmapped now and given back at the next purge; the call that fills
+/// the queue does the purge, and with it waits for every CPU's TLB flush.
 pub fn free(ptr: [*]u8) void {
     const addr = @intFromPtr(ptr);
     if (addr < VMALLOC_BASE + HEADER_PAD or addr >= VMALLOC_BASE + VMALLOC_SIZE) {
@@ -341,15 +404,9 @@ pub fn free(ptr: [*]u8) void {
     // Size derived from header.pages × frame - header pad.
     kasan.poison(base_va + HEADER_PAD, pages * 4096 - HEADER_PAD, kasan.SHADOW_FREED);
 
-    const smp_up = boot_phase.isComplete();
-    if (smp_up and !irqsEnabled()) {
-        debug.kwarn(@src(), "vmalloc.free(0x{X}) with interrupts off: a CPU spinning with IF=0 on a lock we hold can't ack the TLB flush", .{addr});
-    }
-
-    // No arena lock from here to the bitmap update: the range stays marked
-    // used, so nothing else touches its PTEs, and the flush wait below
-    // must not hold a lock alloc spins on. PRESENT goes first; the frame
-    // address stays in the PTE until every CPU has flushed.
+    // The range stays marked used until the purge, so nothing else touches
+    // its PTEs. PRESENT goes now; the frame address stays in the PTE, and
+    // the frame with the region, until every CPU has flushed.
     var i: usize = 0;
     while (i < pages) : (i += 1) {
         const va = VMALLOC_BASE + (start + i) * 4096;
@@ -358,26 +415,24 @@ pub fn free(ptr: [*]u8) void {
         invlpg(va);
     }
 
-    // Kernel-PCID shootdown: every alive CPU drops the range (CR4.PGE
-    // toggle, since these PTEs are global) before PMM can hand a frame
-    // out again, say as a page table. One batch for the whole range.
-    // Before the scheduler only cpu0 runs and the local invlpg suffices.
-    if (smp_up) tlb.shootdownAll(0);
-
-    i = 0;
-    while (i < pages) : (i += 1) {
-        const va = VMALLOC_BASE + (start + i) * 4096;
-        const pte = ptePtr(va) orelse continue;
-        const old = pte.*;
-        pte.* = 0;
-        if (old & PAGE_MASK != 0) pmm.freeFrame(Phys.of(old & PAGE_MASK));
-    }
-
-    {
-        lock.acquire();
-        defer lock.release();
-        i = 0;
-        while (i < pages) : (i += 1) setFree(start + i);
+    while (true) {
+        const next: QueueStep = blk: {
+            lock.acquire();
+            defer lock.release();
+            if (lazy_n == LAZY_MAX) break :blk .purge_first;
+            lazy[lazy_n] = .{ .start = start, .pages = pages };
+            lazy_n += 1;
+            lazy_pages += pages;
+            break :blk if (lazy_pages >= LAZY_PURGE_PAGES) .purge else .done;
+        };
+        switch (next) {
+            .done => break,
+            .purge => {
+                _ = purge();
+                break;
+            },
+            .purge_first => _ = purge(), // then queue it
+        }
     }
 
     if (pages_in_use.load(.monotonic) >= pages) {
@@ -388,4 +443,63 @@ pub fn free(ptr: [*]u8) void {
     if (live_regions.load(.monotonic) > 0) {
         _ = live_regions.fetchSub(1, .monotonic);
     }
+}
+
+const QueueStep = enum { done, purge, purge_first };
+
+/// Flush every CPU's TLB once for the queued regions, then give their
+/// frames and addresses back. Waits for the other CPUs' answers. Returns
+/// the pages given back.
+pub fn purge() usize {
+    // Not parked while it holds the batch: see waitPurges.
+    const spinlock = @import("../proc/spinlock.zig");
+    const pin = spinlock.pinPreemption();
+    defer spinlock.unpinPreemption(pin);
+    var batch: [LAZY_MAX]Lazy = undefined;
+    var pages: usize = 0;
+    const n = blk: {
+        lock.acquire();
+        defer lock.release();
+        const taken = lazy_n;
+        @memcpy(batch[0..taken], lazy[0..taken]);
+        pages = lazy_pages;
+        lazy_n = 0;
+        lazy_pages = 0;
+        if (taken != 0) _ = purging.fetchAdd(1, .acq_rel);
+        break :blk taken;
+    };
+    if (n == 0) return 0;
+    defer _ = purging.fetchSub(1, .acq_rel);
+
+    // One flush: the span of the batch page by page when it is short
+    // (INVLPG of a page in between that is not the batch's costs nothing),
+    // else everything.
+    var lo: usize = NUM_PAGES;
+    var hi: usize = 0;
+    for (batch[0..n]) |r| {
+        lo = @min(lo, r.start);
+        hi = @max(hi, r.start + r.pages);
+    }
+    tlb.flushRange(.kernel, VMALLOC_BASE + lo * 4096, hi - lo);
+
+    for (batch[0..n]) |r| {
+        var i: usize = 0;
+        while (i < r.pages) : (i += 1) {
+            const pte = ptePtr(VMALLOC_BASE + (r.start + i) * 4096) orelse continue;
+            const old = pte.*;
+            pte.* = 0;
+            if (old & PAGE_MASK != 0) pmm.freeFrame(Phys.of(old & PAGE_MASK));
+        }
+    }
+    {
+        lock.acquire();
+        defer lock.release();
+        for (batch[0..n]) |r| {
+            var i: usize = 0;
+            while (i < r.pages) : (i += 1) setFree(r.start + i);
+        }
+    }
+    _ = @atomicRmw(u64, &purges, .Add, 1, .monotonic);
+    _ = @atomicRmw(u64, &purged_regions, .Add, n, .monotonic);
+    return pages;
 }

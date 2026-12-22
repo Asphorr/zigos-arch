@@ -229,34 +229,32 @@ fn renderInterrupts(buf: []u8) usize {
     return n;
 }
 
-/// Per-PCID + global PCID telemetry. Surfaces counters from
-/// `src/cpu/mmu/pcid.zig`: how many PCIDs allocated/freed, how often
-/// CR3 loads hit the preserve-TLB path (bit 63 = 1, gen-coherent), how
-/// often they miss (bit 63 = 0, forced flush), and how many eager
-/// switch-out flushes narrowed future shootdown fan-out.
-///
-/// Derived metric: preserve-hit ratio = preserve_hits / (preserve_hits +
-/// flush_misses). Lower-bound 0% means PCID is acting like plain CR3 reloads
-/// (gen tracker forcing flushes); higher = TLB working sets surviving
-/// context switches as designed.
+/// Address spaces and their PCIDs (`src/cpu/mmu/pcid.zig`) and the TLB
+/// flushes (`tlb.zig`). A CR3 load of a user space keeps its slot's
+/// entries, flushes a slot a flush made stale, or evicts another space's
+/// slot; the share kept is the PCIDs' whole worth.
 fn renderPcidStats(buf: []u8) usize {
     const pcid = @import("../cpu/mmu/pcid.zig");
     const allocs = pcid.alloc_count.load(.monotonic);
     const frees = pcid.free_count.load(.monotonic);
-    const hits = pcid.preserve_hits.load(.monotonic);
-    const misses = pcid.flush_misses.load(.monotonic);
-    const eager = pcid.eager_clears.load(.monotonic);
-    const total = hits + misses;
-    const hit_ratio = if (total == 0) 0 else (hits * 100) / total;
+    const kept = pcid.kept.load(.monotonic);
+    const stale = pcid.stale.load(.monotonic);
+    const evicted = pcid.evictions.load(.monotonic);
+    const total = kept + stale + evicted;
+    const kept_pct = if (total == 0) 0 else (kept * 100) / total;
     var n: usize = 0;
-    n += fmt(buf[n..], "MAX_PCID:        {d}\n", .{pcid.MAX_PCID});
+    n += fmt(buf[n..], "MAX_SPACES:      {d}\n", .{pcid.MAX_SPACES});
+    n += fmt(buf[n..], "slots_per_cpu:   {d}\n", .{pcid.SLOTS});
     n += fmt(buf[n..], "alloc_count:     {d}\n", .{allocs});
     n += fmt(buf[n..], "free_count:      {d}\n", .{frees});
     n += fmt(buf[n..], "in_use:          {d}\n", .{allocs - frees});
-    n += fmt(buf[n..], "preserve_hits:   {d}\n", .{hits});
-    n += fmt(buf[n..], "flush_misses:    {d}\n", .{misses});
-    n += fmt(buf[n..], "preserve_ratio:  {d}% ({d}/{d} cr3 loads kept TLB)\n", .{ hit_ratio, hits, total });
-    n += fmt(buf[n..], "eager_clears:    {d}\n", .{eager});
+    n += fmt(buf[n..], "untracked:       {d}\n", .{pcid.untracked.load(.monotonic)});
+    n += fmt(buf[n..], "loads_kept:      {d}\n", .{kept});
+    n += fmt(buf[n..], "loads_stale:     {d}\n", .{stale});
+    n += fmt(buf[n..], "loads_evicted:   {d}\n", .{evicted});
+    n += fmt(buf[n..], "kept_ratio:      {d}% ({d}/{d} user cr3 loads kept TLB)\n", .{ kept_pct, kept, total });
+    var line: [512]u8 = undefined;
+    n += fmt(buf[n..], "{s}", .{@import("../cpu/mmu/tlb.zig").render(&line)});
     return n;
 }
 
