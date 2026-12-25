@@ -32,6 +32,27 @@ const tick = @import("../../proc/frames.zig").entry.tick;
 // one per fire, or every tick-keyed timeout would run fast.
 var last_tick_tsc: u64 = 0;
 var tick_tsc_seeded: bool = false;
+/// Odd while the BSP moves last_tick_tsc and process.tick_count, which
+/// belong together; other CPUs read both in nowTick.
+var tick_seq: u32 = 0;
+
+/// The tick it is now. process.tick_count is not that while the BSP idles:
+/// it alone counts, and with nothing to do it stretches its timer over up to
+/// ten ticks and adds them in one jump. A deadline counted from the stale
+/// value loses the difference, up to 90 ms of the wait. Any CPU, any context
+/// but NMI.
+pub fn nowTick() u64 {
+    while (true) : (asm volatile ("pause")) {
+        const seq = @atomicLoad(u32, &tick_seq, .acquire);
+        if (seq & 1 != 0) continue;
+        const count = @atomicLoad(u64, &process.tick_count, .acquire);
+        const last = @atomicLoad(u64, &last_tick_tsc, .acquire);
+        if (@atomicLoad(u32, &tick_seq, .acquire) != seq) continue;
+        const tpq = apic.tscPerQuantum();
+        if (!apic.tsc_deadline_active or tpq == 0 or last == 0) return count;
+        return count + hrtimer.ticksToAdvance(perf.rdtsc(), last, tpq).n;
+    }
+}
 
 // Due-ticks for the BSP's periodic jobs. Tickless idle makes tick_count
 // advance in JUMPS (catch-up), so `tick_count % N == 0` can step right
@@ -318,15 +339,16 @@ export fn handleIRQ0(rsp: u64) callconv(.c) void {
         // tick-keyed sleep/timeout runs fast. TSC-deadline off ⇒ no early fires,
         // so keep the simple one-per-fire advance.
         var n_ticks: u32 = 1;
+        var counted_to = last_tick_tsc;
         const tpq = apic.tscPerQuantum();
         if (apic.tsc_deadline_active and tpq != 0) {
             const now_tsc = perf.rdtsc();
             if (!tick_tsc_seeded) {
-                last_tick_tsc = now_tsc -% tpq; // first fire counts as one quantum
+                counted_to = now_tsc -% tpq; // first fire counts as one quantum
                 tick_tsc_seeded = true;
             }
-            const adv = hrtimer.ticksToAdvance(now_tsc, last_tick_tsc, tpq);
-            last_tick_tsc = adv.last;
+            const adv = hrtimer.ticksToAdvance(now_tsc, counted_to, tpq);
+            counted_to = adv.last;
             n_ticks = adv.n;
             quantum_fire = n_ticks > 0;
             // Wake precise-usleep sleepers on EVERY fire, including the early
@@ -334,7 +356,10 @@ export fn handleIRQ0(rsp: u64) callconv(.c) void {
             process.wakeHiresExpired(now_tsc);
         }
         if (n_ticks > 0) {
+            _ = @atomicRmw(u32, &tick_seq, .Add, 1, .acq_rel);
+            last_tick_tsc = counted_to;
             process.tick_count += n_ticks;
+            _ = @atomicRmw(u32, &tick_seq, .Add, 1, .acq_rel);
             bisectPoint("after tick++", frame, irq_snap);
             // Parked-desktop due-check, BEFORE wakeExpired so the wake
             // lands THIS fire (not 10ms later): input/self-wake sources

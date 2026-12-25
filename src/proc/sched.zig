@@ -3027,7 +3027,7 @@ pub fn kernelSleepMs(ms: u32) void {
     const cur = smp.currentPid() orelse return;
     const pcb = &process.procs[cur];
     const ticks = (ms + 9) / 10; // 100 Hz timer, round up
-    const deadline = process.tick_count + ticks;
+    const deadline = process.nowTick() + ticks;
     @atomicStore(u64, &pcb.wake_tick, deadline, .release);
     registerWakeDeadline(deadline);
     setState(cur, .sleeping);

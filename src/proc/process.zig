@@ -952,8 +952,10 @@ pub const RegionSet = vma.Set(LazyRegion, RegionAlloc);
 
 pub var procs: [MAX_PROCS]PCB = [_]PCB{.{}} ** MAX_PROCS;
 
-// Tick counter incremented by IRQ0
+// Tick counter incremented by IRQ0 of the BSP, and behind by up to ten ticks
+// while the BSP idles: a deadline starts from nowTick().
 pub var tick_count: u64 = 0;
+pub const nowTick = @import("../cpu/idt/irq0.zig").nowTick;
 
 /// Per-CPU kill-kick (and any wake-IPI reusing this vector) receive count,
 /// read by the debug CLI: a CPU whose count stays flat while wakes target

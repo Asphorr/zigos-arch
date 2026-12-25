@@ -276,7 +276,7 @@ pub fn sysSleep(ms: u32) u32 {
     // ms > 0xFFFFFFF6, which trivially-fuzzable input triggers.
     // Caught by redteam fuzzer hitting sysSleep with random u32.
     const ticks = (@as(u64, ms) + 9) / 10;
-    const deadline = process.tick_count +% ticks;
+    const deadline = process.nowTick() +% ticks;
     @atomicStore(u64, &pcb.wake_tick, deadline, .release);
     @import("../proc/sched.zig").registerWakeDeadline(deadline);
     process.setState(cur_pid, .sleeping);

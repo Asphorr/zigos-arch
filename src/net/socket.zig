@@ -235,7 +235,7 @@ fn connectSettled(s: *Socket) bool {
 /// Sleep until `ready(ctx)`. A timeout (`ticks`, 0 for none) is EAGAIN, as
 /// SO_RCVTIMEO and SO_SNDTIMEO have it.
 fn wait(ctx: anytype, comptime ready: fn (@TypeOf(ctx)) bool, ticks: u64) Error!void {
-    const deadline = if (ticks == 0) 0 else process.tick_count +| ticks +| 1;
+    const deadline = if (ticks == 0) 0 else process.nowTick() +| ticks +| 1;
     return switch (fdpoll.waitFor(ctx, ready, deadline)) {
         .ready => {},
         .interrupted => error.Interrupted,

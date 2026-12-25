@@ -165,7 +165,7 @@ fn waitForEvent(timeout_ms: u32) ?desktop.Event {
     const pcb = &process.procs[cur];
     const untimed = timeout_ms == 0xFFFFFFFF;
     // Rounded up and one tick more: never shorter than asked.
-    const deadline: u64 = if (untimed) 0 else if (timeout_ms == 0) process.tick_count else process.tick_count +| (@as(u64, timeout_ms) + 9) / 10 +| 1;
+    const deadline: u64 = if (untimed) 0 else if (timeout_ms == 0) process.tick_count else process.nowTick() +| (@as(u64, timeout_ms) + 9) / 10 +| 1;
     // Entered before the first look at the queue: the desktop's notify for
     // an event queued after any look of ours finds the bit.
     event_wait.enter(cur);

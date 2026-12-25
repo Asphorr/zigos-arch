@@ -316,7 +316,7 @@ pub fn rtSigtimedwait(set_va: u64, info_va: u64, timeout_va: u64, size: u64) u64
         const ns = @as(u64, @intCast(ts.sec)) *| 1_000_000_000 +| @as(u64, @intCast(ts.nsec));
         poll_only = ns == 0;
         const ticks = std.math.divCeil(u64, ns, linux_time.TICK_NS) catch unreachable;
-        deadline = process.tick_count +| ticks +| 1;
+        deadline = process.nowTick() +| ticks +| 1;
     }
 
     // While it waits, the caller counts as taking these: a process's signal
@@ -372,7 +372,7 @@ fn timevalOf(ticks: u64) Timeval {
 /// (0: not armed) and between the ones after.
 fn timerNow(lead: *PCB) struct { left: u64, every: u64 } {
     const at = @atomicLoad(u64, &lead.alarm_tick, .acquire);
-    const now = process.tick_count;
+    const now = process.nowTick(); // as armTimer counts
     return .{
         .left = if (at == 0) 0 else if (at > now) at - now else 1,
         .every = @atomicLoad(u64, &lead.alarm_interval, .acquire),
@@ -387,7 +387,7 @@ fn armTimer(lead: *PCB, first: u64, every: u64) void {
         @atomicStore(u64, &lead.alarm_tick, 0, .release);
         return;
     }
-    const deadline = process.tick_count + first;
+    const deadline = process.nowTick() + first;
     @atomicStore(u64, &lead.alarm_tick, deadline, .release);
     sched.registerAlarmDeadline(deadline);
 }

@@ -170,7 +170,7 @@ fn futexCount(v: u64) ?u32 {
 /// one tick more, so the wait lasts at least `ns`.
 fn deadlineAfter(ns: u64) u64 {
     const ticks = std.math.divCeil(u64, ns, linux_time.TICK_NS) catch unreachable;
-    return process.tick_count +| ticks +| 1;
+    return process.nowTick() +| ticks +| 1;
 }
 
 /// Where a futex word is, for a wake to find its waiters. `obj` 0: at VA

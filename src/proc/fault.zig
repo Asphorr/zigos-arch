@@ -295,7 +295,7 @@ fn oomRelief(pcb: *PCB) bool {
     }
     // The memory comes back as the victim ends: off the CPU for a tick,
     // then the access again.
-    @import("sched.zig").blockOnDeadline(.poll, 0, process.tick_count + 2);
+    @import("sched.zig").blockOnDeadline(.poll, 0, process.nowTick() + 2);
     @atomicStore(u64, &pcb.wake_tick, 0, .release);
     return true;
 }

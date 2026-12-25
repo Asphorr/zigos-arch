@@ -747,7 +747,7 @@ pub fn pollWait(me: usize, fds: []PollFd, timeout_ns: ?u64) ?u64 {
 /// The tick a wait of `ns` ends at: rounded up, one tick more.
 fn deadlineAfter(ns: u64) u64 {
     const ticks = std.math.divCeil(u64, ns, linux_time.TICK_NS) catch unreachable;
-    return process.tick_count +| ticks +| 1;
+    return process.nowTick() +| ticks +| 1;
 }
 
 // --- the rest ----------------------------------------------------------------
