@@ -67,14 +67,17 @@ fn serialHex(val: u64) void {
 /// The CURRENT mode seeds the comparison, so SetMode (which blanks the panel
 /// for a frame) only runs on a strict improvement — QEMU/OVMF's default
 /// 1920x1080 BGRA packed mode is already tier-3 max and never re-sets.
-fn pickBestGopMode(gop: *GraphicsOutput) void {
+///
+/// `wanted` is `gop=WxH` from the command line: that mode goes before the
+/// rest if the firmware has it and it is inside the caps.
+fn pickBestGopMode(gop: *GraphicsOutput, wanted: ?[2]u32) void {
     const Rating = struct {
         const MAX_BYTES: u64 = protocol.MAX_FRAMEBUFFER_BYTES;
         const MAX_AREA: u64 = 1920 * 1080;
 
         const Score = struct { tier: u8, area: u64 };
 
-        fn rate(info: anytype) Score {
+        fn rate(info: anytype, want: ?[2]u32) Score {
             const w: u64 = info.horizontal_resolution;
             const h: u64 = info.vertical_resolution;
             const area = w * h;
@@ -84,11 +87,13 @@ fn pickBestGopMode(gop: *GraphicsOutput) void {
                 .red_green_blue_reserved_8_bit_per_color => 1,
                 else => 0,
             };
-            return .{ .tier = tier, .area = if (tier == 0) 0 else area };
+            if (tier == 0) return .{ .tier = 0, .area = 0 };
+            if (want) |m| if (w == m[0] and h == m[1]) return .{ .tier = 4, .area = area };
+            return .{ .tier = tier, .area = area };
         }
     };
 
-    const cur = Rating.rate(gop.mode.info);
+    const cur = Rating.rate(gop.mode.info, wanted);
     var best_tier: u8 = cur.tier;
     var best_area: u64 = cur.area;
     var best_mode: u32 = gop.mode.mode;
@@ -96,7 +101,7 @@ fn pickBestGopMode(gop: *GraphicsOutput) void {
     var i: u32 = 0;
     while (i < gop.mode.max_mode) : (i += 1) {
         const info = gop.queryMode(i) catch continue;
-        const r = Rating.rate(info);
+        const r = Rating.rate(info, wanted);
         if (r.tier > best_tier or (r.tier == best_tier and r.area > best_area)) {
             best_tier = r.tier;
             best_area = r.area;
@@ -163,6 +168,29 @@ pub fn main() uefi.Status {
         return .aborted;
     };
 
+    // --- 0.5. Command line (read first: it may name the screen mode) ---
+    // RuntimeServices is mandatory in the UEFI spec — present on every
+    // standards-compliant firmware. Type is non-nullable so no orelse here.
+    const runtime_services = system_table.runtime_services;
+
+    // Cmdline read once here so it's available when filling BootInfo
+    // post-handoff. Persists across reboots via NVRAM.
+    var cmdline_buf: [256]u8 = [_]u8{0} ** 256;
+    // A command line from QEMU's own goes before the one kept in NVRAM, and
+    // only it may skip the menu: a boot mode left in NVRAM would lock the
+    // user out of every other.
+    const from_qemu = fw_cfg.read(fw_cfg.CMDLINE, &cmdline_buf);
+    const cmdline_len: usize = from_qemu orelse nvram.getCmdline(runtime_services, &cmdline_buf);
+    const mode_from_qemu = if (from_qemu) |n| protocol.bootModeOf(cmdline_buf[0..n]) else null;
+    if (cmdline_len > 0) {
+        serialPrint(if (from_qemu != null) "[fw_cfg] cmdline=" else "[nvram] cmdline=");
+        var ci: usize = 0;
+        while (ci < cmdline_len and ci < cmdline_buf.len) : (ci += 1) {
+            if (cmdline_buf[ci] >= 0x20 and cmdline_buf[ci] < 0x7F) serialPut(cmdline_buf[ci]);
+        }
+        serialPut('\n');
+    }
+
     // --- 1. Locate GOP ---
     serialPrint("[uefi] Locating GOP...\n");
     var fb_info = FramebufferInfo{
@@ -176,7 +204,7 @@ pub fn main() uefi.Status {
 
     const gop_result = boot_services.locateProtocol(GraphicsOutput, null) catch null;
     if (gop_result) |gop| {
-        pickBestGopMode(gop);
+        pickBestGopMode(gop, protocol.screenModeOf(cmdline_buf[0..cmdline_len]));
         const mode = gop.mode;
         const info = mode.info;
         fb_info.base = mode.frame_buffer_base;
@@ -211,28 +239,6 @@ pub fn main() uefi.Status {
     // The status check covers the recovery loop: a kernel that consistently
     // panics in CPU bring-up would otherwise need manual intervention every
     // boot. With this, the second consecutive boot lands in Safe mode.
-    // RuntimeServices is mandatory in the UEFI spec — present on every
-    // standards-compliant firmware. Type is non-nullable so no orelse here.
-    const runtime_services = system_table.runtime_services;
-
-    // Cmdline read once here so it's available when filling BootInfo
-    // post-handoff. Persists across reboots via NVRAM.
-    var cmdline_buf: [256]u8 = [_]u8{0} ** 256;
-    // A command line from QEMU's own goes before the one kept in NVRAM, and
-    // only it may skip the menu: a boot mode left in NVRAM would lock the
-    // user out of every other.
-    const from_qemu = fw_cfg.read(fw_cfg.CMDLINE, &cmdline_buf);
-    const cmdline_len: usize = from_qemu orelse nvram.getCmdline(runtime_services, &cmdline_buf);
-    const mode_from_qemu = if (from_qemu) |n| protocol.bootModeOf(cmdline_buf[0..n]) else null;
-    if (cmdline_len > 0) {
-        serialPrint(if (from_qemu != null) "[fw_cfg] cmdline=" else "[nvram] cmdline=");
-        var ci: usize = 0;
-        while (ci < cmdline_len and ci < cmdline_buf.len) : (ci += 1) {
-            if (cmdline_buf[ci] >= 0x20 and cmdline_buf[ci] < 0x7F) serialPut(cmdline_buf[ci]);
-        }
-        serialPut('\n');
-    }
-
     // Read the boot history ring and decide:
     //   - which menu entry to highlight by default
     //   - whether to show the crash fingerprint banner

@@ -435,8 +435,7 @@ fn drawKlogRingGfx(layout: GfxLayout) void {
     const line_h: i32 = 18;
     // Wipe the klog area first using the bg gradient.
     var sy: i32 = layout.klog_top - 14;
-    const total_h: i32 = @as(i32, @intCast(KLOG_LINES)) * line_h + 8;
-    while (sy < layout.klog_top - 14 + total_h) : (sy += 4) {
+    while (sy < layout.klog_top + @as(i32, KLOG_LINES) * line_h) : (sy += 4) {
         gfx.fillRect(layout.klog_x, sy, layout.klog_w, 4, rowBgColor(layout, sy));
     }
     // Hairline rule above the klog block.
@@ -445,7 +444,8 @@ fn drawKlogRingGfx(layout: GfxLayout) void {
     for (0..KLOG_LINES) |i| {
         const y: i32 = layout.klog_top + @as(i32, @intCast(i)) * line_h;
         const idx = (klog_head + i) % KLOG_LINES;
-        const len = klog_lens[idx];
+        // What is drawn outside the block would stay there: nobody wipes it.
+        const len = @min(klog_lens[idx], (layout.klog_w -| 8) / 8);
         if (len > 0) {
             gfx.drawString(layout.klog_x + 8, y, klog_ring[idx][0..len], FG_KLOG, 0);
         }

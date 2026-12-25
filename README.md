@@ -67,7 +67,8 @@ to measure. `export ZIGOS_FAST_KERNEL=1` turns it on for the `run-*.sh` scripts.
 
 A boot mode, or anything else in the kernel's command line, comes from QEMU:
 `-fw_cfg name=opt/zigos/cmdline,string="boot_mode=19 linuxtest=nettest"`. With a
-mode in it the boot menu stays away.
+mode in it the boot menu stays away. `gop=1600x1200` asks the firmware for that
+screen mode (the menu's `E` sets the same line on a real machine).
 
 ### Linux programs and the self-build
 

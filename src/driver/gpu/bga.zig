@@ -50,8 +50,9 @@ fn pciConfigRead(bus: u8, dev: u8, func: u8, offset: u8) u32 {
     return io.inl(PCI_CONFIG_DATA);
 }
 
-/// Scan PCI bus for the Bochs VGA device and return BAR0 (framebuffer address)
-fn findFramebufferAddr() u32 {
+/// BAR0 of the Bochs VGA device, the framebuffer's address; null when there is
+/// no such device on the bus.
+fn findFramebufferAddr() ?u32 {
     var dev: u8 = 0;
     while (dev < 32) : (dev += 1) {
         const id = pciConfigRead(0, dev, 0, 0);
@@ -63,22 +64,23 @@ fn findFramebufferAddr() u32 {
             return bar0 & 0xFFFFFFF0; // Mask lower bits (type/prefetchable flags)
         }
     }
-    // Fallback to standard address
-    debug.klog("[bga] PCI device not found, using default 0xE0000000\n", .{});
-    return 0xE0000000;
+    return null;
 }
 
 pub fn init(xres: u16, yres: u16) bool {
-    // Check BGA presence
+    // The registers answer with a version, 0xB0C0 to 0xB0CF. Ports nobody has
+    // read as 0xFFFF: that is every real machine, and a framebuffer guessed
+    // for it is some other device's memory.
     const id = readRegister(VBE_DISPI_INDEX_ID);
-    if (id < 0xB0C0) {
+    if (id & 0xFFF0 != 0xB0C0) {
         debug.klog("[bga] Not detected (id=0x{X:0>4})\n", .{id});
         return false;
     }
+    fb_phys = findFramebufferAddr() orelse {
+        debug.klog("[bga] id=0x{X:0>4}, but no Bochs VGA on the PCI bus\n", .{id});
+        return false;
+    };
     debug.klog("[bga] Detected id=0x{X:0>4}\n", .{id});
-
-    // Find actual framebuffer address from PCI
-    fb_phys = findFramebufferAddr();
 
     // Disable display first
     writeRegister(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
@@ -104,6 +106,7 @@ pub fn init(xres: u16, yres: u16) bool {
 }
 
 pub fn disable() void {
+    if (width == 0) return; // never set up: the ports may be anything
     writeRegister(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
     width = 0;
     height = 0;

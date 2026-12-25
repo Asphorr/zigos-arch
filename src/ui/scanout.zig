@@ -56,7 +56,9 @@ pub fn bringUp() ?Scanout {
         return .{ .kind = .virtio_gpu, .width = virtio_gpu.width, .height = virtio_gpu.height, .deferred = true };
     }
 
-    if (bga.init(1280, 720)) {
+    // A mode asked for with `gop=WxH` is the firmware's to show.
+    const wants_gop = gop.active and @import("../boot/cmdline.zig").value("gop") != null;
+    if (!wants_gop and bga.init(1280, 720)) {
         // Pull dimensions from the BGA device — `gfx.screen_w` is still 0 here
         // because setScreen hasn't run yet. Reading it gave (0,0), which then
         // propagated through showSplash's centering math (`(sw - logo_w) / 2`)

@@ -103,10 +103,24 @@ pub const BootInfo = extern struct {
 
 /// N of a `boot_mode=N` in the command line.
 pub fn bootModeOf(cmdline: []const u8) ?u32 {
-    const key = "boot_mode=";
+    return std.fmt.parseInt(u32, valueOf(cmdline, "boot_mode=") orelse return null, 10) catch null;
+}
+
+/// {W, H} of a `gop=WxH` in the command line: the screen mode to ask the
+/// firmware for, in place of the largest one the kernel can draw in.
+pub fn screenModeOf(cmdline: []const u8) ?[2]u32 {
+    const v = valueOf(cmdline, "gop=") orelse return null;
+    const x = std.mem.indexOfScalar(u8, v, 'x') orelse return null;
+    return .{
+        std.fmt.parseInt(u32, v[0..x], 10) catch return null,
+        std.fmt.parseInt(u32, v[x + 1 ..], 10) catch return null,
+    };
+}
+
+fn valueOf(cmdline: []const u8, key: []const u8) ?[]const u8 {
     var words = std.mem.tokenizeScalar(u8, cmdline, ' ');
     while (words.next()) |word| {
-        if (std.mem.startsWith(u8, word, key)) return std.fmt.parseInt(u32, word[key.len..], 10) catch null;
+        if (std.mem.startsWith(u8, word, key)) return word[key.len..];
     }
     return null;
 }
