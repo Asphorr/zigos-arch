@@ -1,12 +1,10 @@
 // virtio-sound (virtio v1.2 §5.14) — output-only driver.
 //
 // Probes a virtio-sound PCI device, enumerates its PCM streams, picks the
-// first OUTPUT stream, configures it for 22050 Hz S16 stereo (matches DOOM's
-// mixer + the existing AC97 audioWrite contract), and then accepts raw S16
-// stereo frames through `writeSamples`. Each call submits a fixed-size chunk
-// to the TX virtqueue; the device consumes asynchronously and returns the
-// descriptor when it's done. We poll the used ring on each writeSamples so
-// reclamation is bounded.
+// first OUTPUT stream and configures it for the mixer's format, 22050 Hz S16
+// stereo. The mixer hands over frames in pieces of up to mixer.CHUNK; each goes
+// to the TX virtqueue in a buffer of its own, which the device gives back once
+// it has played it.
 //
 // What's intentionally not implemented:
 //   - Capture (RX queue is created but never used).
@@ -15,12 +13,11 @@
 //   - Multi-stream output (we lock onto the first output stream).
 //   - MSI-X (we poll-only — no IRQ handler is registered).
 
-const io = @import("../../io.zig");
+const mixer = @import("mixer.zig");
 const pci = @import("../bus/pci.zig");
 const pmm = @import("../../mm/pmm.zig");
 const paging = @import("../../mm/paging.zig");
 const debug = @import("../../debug/debug.zig");
-const process = @import("../../proc/process.zig");
 const spinlock = @import("../../proc/spinlock.zig");
 const iommu = @import("../iommu.zig");
 const Deadline = @import("../../util/deadline.zig").Deadline;
@@ -164,11 +161,21 @@ const Virtqueue = virtio.Queue;
 
 const MAX_QUEUE_SIZE: u16 = 64;
 const NUM_TX_BUFS: u16 = 16;
-const TX_BUF_SIZE: u32 = 4096; // ~46ms at 22050 Hz S16 stereo (≈22ms at 44100)
+
+/// One TX buffer: a frame of memory with all that one submission needs.
+const TxBuf = extern struct {
+    xfer: SndPcmXfer,
+    _pad: [12]u8,
+    frames: [mixer.CHUNK]mixer.Frame,
+    status: SndPcmStatus,
+
+    comptime {
+        if (@sizeOf(TxBuf) > 4096) @compileError("a TX buffer has one frame of memory");
+    }
+};
+const PERIOD_BYTES: u32 = mixer.CHUNK * @sizeOf(mixer.Frame);
 
 // --- Driver state ---
-
-pub var initialized: bool = false;
 
 var common_base: usize = 0;
 var notify_base: usize = 0;
@@ -176,25 +183,23 @@ var notify_off_multiplier: u32 = 0;
 var device_base: usize = 0;
 
 var ctrl_vq: Virtqueue = .{};
+var event_vq: Virtqueue = .{};
 var tx_vq: Virtqueue = .{};
 
 // Single-buffer scratch for control-queue cmd/resp (we serialize via ctrl_lock).
 var ctrl_cmd_phys: usize = 0;
 var ctrl_resp_phys: usize = 0;
 
-// TX buffer pool. Each tx slot owns a {xfer_hdr, audio_data, status} triple
-// of contiguous physical buffers to simplify lifecycle: when the device
-// returns descriptor d_xfer, the whole triple is reclaimed atomically.
-var tx_pool_phys: [NUM_TX_BUFS]usize = .{0} ** NUM_TX_BUFS;
-var tx_xfer_hdr_phys: [NUM_TX_BUFS]usize = .{0} ** NUM_TX_BUFS;
-var tx_status_phys: [NUM_TX_BUFS]usize = .{0} ** NUM_TX_BUFS;
-var tx_buffer_idx_for_desc: [MAX_QUEUE_SIZE]u8 = .{0xFF} ** MAX_QUEUE_SIZE;
-var tx_buffer_inflight: [NUM_TX_BUFS]bool = .{false} ** NUM_TX_BUFS;
+// TX buffers. The frames each holds while the device has it, 0 when it is
+// free; the head descriptor of a submission names its buffer. All of it under
+// the mixer's lock.
+var tx_phys: [NUM_TX_BUFS]usize = .{0} ** NUM_TX_BUFS;
+var tx_frames: [NUM_TX_BUFS]u32 = .{0} ** NUM_TX_BUFS;
+var tx_buf_of_desc: [MAX_QUEUE_SIZE]u8 = .{0xFF} ** MAX_QUEUE_SIZE;
 
 var output_stream_id: u32 = 0xFFFFFFFF;
 
 var ctrl_lock: spinlock.SpinLock = .{};
-var tx_lock: spinlock.SpinLock = .{};
 
 // --- MMIO helpers ---
 
@@ -317,141 +322,70 @@ fn pcmCmd(code: u32, stream_id: u32) bool {
     return true;
 }
 
-// --- TX pool reclamation ---
+// --- Playback ---
 
+/// Take back the buffers the device is done with.
 fn reclaimTx() void {
     while (tx_vq.last_used_idx != tx_vq.usedIdx().*) {
-        const idx = tx_vq.last_used_idx % tx_vq.queue_size;
-        const desc_id: u16 = @intCast(tx_vq.usedRingId(idx).*);
+        const id = tx_vq.usedRingId(tx_vq.last_used_idx % tx_vq.queue_size).*;
         tx_vq.last_used_idx +%= 1;
-
-        // Walk the descriptor chain back to free state, bumping num_free.
-        // The buffer pool slot is recorded against the head descriptor.
-        var head = desc_id;
-        const pool_idx = tx_buffer_idx_for_desc[head];
-        if (pool_idx < NUM_TX_BUFS) {
-            tx_buffer_inflight[pool_idx] = false;
-            tx_buffer_idx_for_desc[head] = 0xFF;
-        }
-        // Three descriptors per submission (xfer hdr, payload, status).
-        // Walk via .next pointers, then re-link the tail to free_head.
-        var d = tx_vq.descPtr(head);
-        var count: u8 = 1;
-        while ((d.flags & VRING_DESC_F_NEXT) != 0 and count < 4) : (count += 1) {
-            head = d.next;
-            d = tx_vq.descPtr(head);
-        }
-        d.next = tx_vq.free_head;
-        tx_vq.free_head = desc_id;
-        tx_vq.num_free += count;
+        if (id >= tx_vq.queue_size) continue; // the device's word, not ours
+        const head: u16 = @intCast(id);
+        const buf = tx_buf_of_desc[head];
+        if (buf >= NUM_TX_BUFS) continue;
+        tx_buf_of_desc[head] = 0xFF;
+        tx_frames[buf] = 0;
+        // The chain is as submit() linked it: three descriptors.
+        const last = tx_vq.descPtr(@intCast(tx_vq.descPtr(@intCast(tx_vq.descPtr(head).next)).next));
+        last.next = tx_vq.free_head;
+        tx_vq.free_head = head;
+        tx_vq.num_free += 3;
     }
 }
 
-fn allocTxBuffer() ?u8 {
-    for (0..NUM_TX_BUFS) |i| {
-        if (!tx_buffer_inflight[i]) {
-            tx_buffer_inflight[i] = true;
-            return @intCast(i);
-        }
-    }
-    return null;
+pub const device = mixer.Device{ .queued = queued, .submit = submit };
+
+fn queued() u32 {
+    reclaimTx();
+    var n: u32 = 0;
+    for (tx_frames) |f| n += f;
+    return n;
 }
 
-// --- Public API ---
+fn submit(frames: []const mixer.Frame) u32 {
+    const i = for (tx_frames, 0..) |f, i| {
+        if (f == 0) break i;
+    } else return 0;
+    if (frames.len == 0 or tx_vq.num_free < 3) return 0;
+    const n: u32 = @intCast(@min(frames.len, mixer.CHUNK));
 
-pub fn isReady() bool {
-    return initialized;
-}
+    const phys = tx_phys[i];
+    const buf: *TxBuf = @ptrFromInt(paging.physToVirt(phys));
+    buf.xfer.stream_id = output_stream_id;
+    @memcpy(buf.frames[0..n], frames[0..n]);
+    buf.status = .{ .status = 0, .latency_bytes = 0 };
 
-/// Submit `samples` (interleaved S16 stereo) to the playback stream. Blocks
-/// briefly on TX buffer exhaustion (poll-and-retry) so the caller's "fire
-/// and forget" mental model from AC97 still works. Drops audio if the host
-/// stops draining for so long that we exhaust the pool — preferable to
-/// stalling DOOM forever.
-pub fn writeSamples(src: [*]const i16, stereo_samples: u32) void {
-    if (!initialized or stereo_samples == 0) return;
+    const d0_idx = tx_vq.free_head;
+    const d0 = tx_vq.descPtr(d0_idx);
+    const d1_idx: u16 = @intCast(d0.next);
+    const d1 = tx_vq.descPtr(d1_idx);
+    const d2_idx: u16 = @intCast(d1.next);
+    const d2 = tx_vq.descPtr(d2_idx);
+    tx_vq.free_head = @intCast(d2.next);
+    tx_vq.num_free -= 3;
 
-    const bytes_total: u32 = stereo_samples * 4; // 2 channels * 2 bytes
-    var off: u32 = 0;
+    d0.* = .{ .addr = phys + @offsetOf(TxBuf, "xfer"), .len = @sizeOf(SndPcmXfer), .flags = VRING_DESC_F_NEXT, .next = d1_idx };
+    d1.* = .{ .addr = phys + @offsetOf(TxBuf, "frames"), .len = n * @sizeOf(mixer.Frame), .flags = VRING_DESC_F_NEXT, .next = d2_idx };
+    d2.* = .{ .addr = phys + @offsetOf(TxBuf, "status"), .len = @sizeOf(SndPcmStatus), .flags = VRING_DESC_F_WRITE, .next = 0 };
+    tx_buf_of_desc[d0_idx] = @intCast(i);
+    tx_frames[i] = n;
 
-    while (off < bytes_total) {
-        tx_lock.acquire();
-        reclaimTx();
-        const pool_idx_opt = allocTxBuffer();
-        if (pool_idx_opt == null) {
-            tx_lock.release();
-            // Pool exhausted — give the host one short window to drain, then drop.
-            for (0..1024) |_| asm volatile ("pause");
-            tx_lock.acquire();
-            reclaimTx();
-            const second = allocTxBuffer();
-            if (second == null) {
-                tx_lock.release();
-                return; // drop the rest of this chunk
-            }
-        }
-        const pool_idx = pool_idx_opt orelse blk: {
-            // Tried again above; re-find the freshly-allocated slot.
-            for (0..NUM_TX_BUFS) |i| {
-                if (tx_buffer_inflight[i]) break :blk @as(u8, @intCast(i));
-            }
-            tx_lock.release();
-            return;
-        };
-
-        const chunk = if (bytes_total - off > TX_BUF_SIZE) TX_BUF_SIZE else bytes_total - off;
-
-        const dst: [*]volatile u8 = @ptrFromInt(paging.physToVirt(tx_pool_phys[pool_idx]));
-        const src_bytes: [*]const u8 = @ptrCast(src);
-        for (0..chunk) |i| dst[i] = src_bytes[off + i];
-
-        const xfer: *volatile SndPcmXfer = @ptrFromInt(paging.physToVirt(tx_xfer_hdr_phys[pool_idx]));
-        xfer.stream_id = output_stream_id;
-
-        const status_dst: [*]volatile u8 = @ptrFromInt(paging.physToVirt(tx_status_phys[pool_idx]));
-        for (0..@sizeOf(SndPcmStatus)) |i| status_dst[i] = 0;
-
-        if (tx_vq.num_free < 3) {
-            tx_buffer_inflight[pool_idx] = false;
-            tx_lock.release();
-            return;
-        }
-
-        const d0_idx = tx_vq.free_head;
-        const d0 = tx_vq.descPtr(d0_idx);
-        const d1_idx: u16 = @intCast(d0.next);
-        const d1 = tx_vq.descPtr(d1_idx);
-        const d2_idx: u16 = @intCast(d1.next);
-        const d2 = tx_vq.descPtr(d2_idx);
-        tx_vq.free_head = @intCast(d2.next);
-        tx_vq.num_free -= 3;
-
-        d0.addr = tx_xfer_hdr_phys[pool_idx];
-        d0.len = @sizeOf(SndPcmXfer);
-        d0.flags = VRING_DESC_F_NEXT;
-        d0.next = d1_idx;
-
-        d1.addr = tx_pool_phys[pool_idx];
-        d1.len = chunk;
-        d1.flags = VRING_DESC_F_NEXT;
-        d1.next = d2_idx;
-
-        d2.addr = tx_status_phys[pool_idx];
-        d2.len = @sizeOf(SndPcmStatus);
-        d2.flags = VRING_DESC_F_WRITE;
-        d2.next = 0;
-
-        tx_buffer_idx_for_desc[d0_idx] = pool_idx;
-
-        const ai = tx_vq.availIdx().*;
-        tx_vq.availRing(ai % tx_vq.queue_size).* = d0_idx;
-        asm volatile ("" ::: .{ .memory = true });
-        tx_vq.availIdx().* = ai +% 1;
-
-        notifyQueue(VQ_TX, &tx_vq);
-        tx_lock.release();
-        off += chunk;
-    }
+    const ai = tx_vq.availIdx().*;
+    tx_vq.availRing(ai % tx_vq.queue_size).* = d0_idx;
+    asm volatile ("" ::: .{ .memory = true });
+    tx_vq.availIdx().* = ai +% 1;
+    notifyQueue(VQ_TX, &tx_vq);
+    return n;
 }
 
 // --- Initialization ---
@@ -563,9 +497,7 @@ pub fn init() bool {
     }
 
     if (!setupQueue(VQ_CONTROL, &ctrl_vq)) return false;
-    if (!setupQueue(VQ_EVENT, &tx_vq)) return false; // dummy — we don't use eventq
-    // Reuse: the eventq doesn't get touched but must be enabled for the device.
-    // Re-call setupQueue for tx_vq on its real index.
+    if (!setupQueue(VQ_EVENT, &event_vq)) return false; // nothing is ever posted to it
     if (!setupQueue(VQ_TX, &tx_vq)) return false;
 
     // Map both virtqueue rings (desc/avail share one frame; used has its own).
@@ -582,18 +514,10 @@ pub fn init() bool {
     @memset(@as([*]u8, @ptrFromInt(paging.physToVirt(ctrl_cmd_phys)))[0..4096], 0);
     @memset(@as([*]u8, @ptrFromInt(paging.physToVirt(ctrl_resp_phys)))[0..4096], 0);
 
-    // Allocate TX pool — one PMM frame per slot, sliced into hdr/payload/status.
-    for (0..NUM_TX_BUFS) |i| {
-        const frame = (pmm.allocFrame() orelse return false).raw();
-        _ = iommu.dmaMap(dev_found.bus, dev_found.dev, dev_found.func, frame, 4096, .{});
-        @memset(@as([*]u8, @ptrFromInt(paging.physToVirt(frame)))[0..4096], 0);
-        // Layout in the frame:
-        //   [0   .. 16)    : SndPcmXfer header (4 bytes really, padded)
-        //   [64  .. 64+TX_BUF_SIZE) : audio data
-        //   [TX_BUF_SIZE+64 .. ) : SndPcmStatus
-        tx_xfer_hdr_phys[i] = frame;
-        tx_pool_phys[i] = frame + 64;
-        tx_status_phys[i] = frame + 64 + TX_BUF_SIZE;
+    for (&tx_phys) |*phys| {
+        phys.* = (pmm.allocFrame() orelse return false).raw();
+        _ = iommu.dmaMap(dev_found.bus, dev_found.dev, dev_found.func, phys.*, 4096, .{});
+        @memset(@as([*]u8, @ptrFromInt(paging.physToVirt(phys.*)))[0..4096], 0);
     }
 
     ccWrite8(CC_DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK);
@@ -609,8 +533,8 @@ pub fn init() bool {
 
     var sp: SndPcmSetParams = .{
         .hdr = .{ .hdr = .{ .code = VIRTIO_SND_R_PCM_SET_PARAMS }, .stream_id = output_stream_id },
-        .buffer_bytes = TX_BUF_SIZE * NUM_TX_BUFS,
-        .period_bytes = TX_BUF_SIZE,
+        .buffer_bytes = PERIOD_BYTES * NUM_TX_BUFS,
+        .period_bytes = PERIOD_BYTES,
         .features = 0,
         .channels = 2,
         .format = VIRTIO_SND_PCM_FMT_S16,
@@ -629,7 +553,6 @@ pub fn init() bool {
     if (!pcmCmd(VIRTIO_SND_R_PCM_PREPARE, output_stream_id)) return false;
     if (!pcmCmd(VIRTIO_SND_R_PCM_START, output_stream_id)) return false;
 
-    initialized = true;
     debug.klog("[virtio-snd] Ready (22050 Hz S16 stereo)\n", .{});
     bind.commit();
     return true;

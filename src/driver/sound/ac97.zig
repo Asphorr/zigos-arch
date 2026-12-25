@@ -1,20 +1,17 @@
 // AC97 Audio Driver — Intel ICH-compatible codec via PCI
-// Uses DMA buffer descriptors for PCM playback (16-bit stereo, 22050 Hz)
+//
+// 16-bit stereo at the mixer's 22050 Hz (variable rate audio). The controller
+// plays a ring of buffers from a descriptor list up to the last valid one and
+// halts there; a new one behind it, and it goes on. Polled, no interrupt.
 
+const mixer = @import("mixer.zig");
 const io = @import("../../io.zig");
 const pci = @import("../bus/pci.zig");
 const pmm = @import("../../mm/pmm.zig");
 const paging = @import("../../mm/paging.zig");
 const debug = @import("../../debug/debug.zig");
-const SpinLock = @import("../../proc/spinlock.zig").SpinLock;
 const delay = @import("../../time/delay.zig");
 const iommu = @import("../iommu.zig");
-
-/// Serializes everything that touches `bdl_phys` / `buf_phys` / the PCM-out
-/// register sequence. Audio entry points are called from syscall context
-/// (sys#38 audio_write) and from desktop sound effects; tick() is called
-/// from IRQ0. IrqSave protects the syscall path against the same-CPU IRQ.
-var lock: SpinLock = .{};
 
 // NAM (Native Audio Mixer) register offsets — BAR0
 const NAM_RESET: u16 = 0x00;
@@ -28,28 +25,33 @@ const PO_BDBAR: u16 = 0x10; // Buffer Descriptor Base Address (u32)
 const PO_CIV: u16 = 0x14; // Current Index Value (u8)
 const PO_LVI: u16 = 0x15; // Last Valid Index (u8)
 const PO_SR: u16 = 0x16; // Status (u16)
+const PO_PICB: u16 = 0x18; // Samples left in the current buffer (u16)
 const PO_CR: u16 = 0x1B; // Control (u8)
 const GLOB_CNT: u16 = 0x2C; // Global Control (u32)
 const GLOB_STA: u16 = 0x30; // Global Status (u32)
 
-const BDL_ENTRIES: u32 = 32;
-const SAMPLE_RATE: u32 = 22050;
-const BUF_PAGES: u32 = 4; // 16KB audio buffer
+const SR_HALTED: u16 = 1; // DCH: past the last valid buffer, or never started
+
+const BDL_ENTRIES: u8 = 32;
+const BUF_BYTES: u32 = mixer.CHUNK * @sizeOf(mixer.Frame);
+const BUF_PAGES: u32 = @as(u32, BDL_ENTRIES) * BUF_BYTES / 4096;
 
 // Buffer Descriptor entry (8 bytes each)
 const BufferDesc = extern struct {
     addr: u32, // physical address of PCM data
-    length: u16, // number of samples (not bytes)
-    flags: u16, // bit 14 = last, bit 15 = IOC
+    length: u16, // number of 16-bit samples: two in a stereo frame
+    flags: u16, // bit 14 = silence after it when nothing follows, bit 15 = IOC
 };
 
 var nam_base: u16 = 0;
 var nabm_base: u16 = 0;
 var bdl_phys: usize = 0;
 var buf_phys: usize = 0;
-pub var initialized: bool = false;
-var playing: bool = false;
-var play_stop_tick: u64 = 0;
+// Under the mixer's lock. Buffers go round: the next one to fill, and the
+// frames in each.
+var next: u8 = 0;
+var frames_in: [BDL_ENTRIES]u32 = @splat(0);
+var started: bool = false;
 
 pub fn init() bool {
     // Find AC97 device: multimedia audio controller
@@ -103,14 +105,13 @@ pub fn init() bool {
     delay.ms(2);
 
     // Set sample rate
-    io.outb16(nam_base + NAM_SAMPLE_RATE, @intCast(SAMPLE_RATE));
+    io.outb16(nam_base + NAM_SAMPLE_RATE, mixer.RATE);
 
     // The BDL and the buffers it lists: AC97 has 32-bit address registers.
     bdl_phys = (pmm.allocFrameBelow4G() orelse return false).raw();
     @memset(@as([*]u8, @ptrFromInt(paging.physToVirt(bdl_phys)))[0..4096], 0);
     _ = iommu.dmaMap(dev.bus, dev.dev, dev.func, bdl_phys, 4096, .{});
 
-    // Allocate audio buffer (4 contiguous pages = 16KB)
     buf_phys = (pmm.allocContiguousBelow4G(BUF_PAGES) orelse return false).raw();
     @memset(@as([*]u8, @ptrFromInt(paging.physToVirt(buf_phys)))[0 .. BUF_PAGES * 4096], 0);
     _ = iommu.dmaMap(dev.bus, dev.dev, dev.func, buf_phys, BUF_PAGES * 4096, .{});
@@ -123,188 +124,46 @@ pub fn init() bool {
     // Set BDL base address
     io.outl(nabm_base + PO_BDBAR, @truncate(bdl_phys));
 
-    initialized = true;
-    debug.klog("[ac97] Initialized (sample rate: {d} Hz)\n", .{SAMPLE_RATE});
+    debug.klog("[ac97] Initialized (sample rate: {d} Hz)\n", .{mixer.RATE});
     bind.commit();
     return true;
 }
 
-/// Play PCM buffer via DMA. num_samples = per-channel sample count.
-pub fn playBuffer(num_samples: u32) void {
-    if (!initialized or num_samples == 0) return;
+pub const device = mixer.Device{ .queued = queued, .submit = submit };
 
-    // Reset PCM out channel (required to restart after completion)
-    io.outb(nabm_base + PO_CR, 0x02); // bit 1 = reset
-    for (0..1000) |_| {
-        if (io.inb(nabm_base + PO_CR) & 0x02 == 0) break;
-        asm volatile ("pause");
-    }
-    // Clear status
-    io.outb16(nabm_base + PO_SR, 0x1C);
+/// Buffers from the one that plays to the last one filled.
+fn inFlight() u8 {
+    if (!started or io.inw(nabm_base + PO_SR) & SR_HALTED != 0) return 0;
+    const current = io.inb(nabm_base + PO_CIV) % BDL_ENTRIES;
+    return (next + BDL_ENTRIES - current) % BDL_ENTRIES;
+}
 
-    // Set BDL entry 0 = audio data, entry 1 = zero-length stop marker
+fn queued() u32 {
+    const n = inFlight();
+    if (n == 0) return 0;
+    var sum: u32 = io.inw(nabm_base + PO_PICB) / 2;
+    var i: u8 = 1;
+    while (i < n) : (i += 1) sum += frames_in[(next + BDL_ENTRIES - i) % BDL_ENTRIES];
+    return sum;
+}
+
+fn submit(frames: []const mixer.Frame) u32 {
+    // One stays empty: all of them in flight would look like none.
+    if (frames.len == 0 or inFlight() >= BDL_ENTRIES - 1) return 0;
+    const n: u32 = @intCast(@min(frames.len, mixer.CHUNK));
+    const phys = buf_phys + @as(usize, next) * BUF_BYTES;
+    const buf: [*]mixer.Frame = @ptrFromInt(paging.physToVirt(phys));
+    @memcpy(buf[0..n], frames[0..n]);
     const bdl: [*]volatile BufferDesc = @ptrFromInt(paging.physToVirt(bdl_phys));
-    bdl[0].addr = @truncate(buf_phys);
-    bdl[0].length = @intCast(@min(num_samples, 0xFFFE));
-    bdl[0].flags = 0x4000; // IOC (not last — continue to entry 1)
-    // Entry 1: empty buffer to halt DMA after playback
-    bdl[1].addr = @truncate(buf_phys); // point anywhere valid
-    bdl[1].length = 1; // minimum
-    bdl[1].flags = 0xC000; // IOC + Last
-
-    // Set BDL base
-    io.outl(nabm_base + PO_BDBAR, @truncate(bdl_phys));
-    // Last valid index = 1 (stop after entry 1)
-    io.outb(nabm_base + PO_LVI, 1);
-    // Start playback
-    io.outb(nabm_base + PO_CR, 0x01);
-    playing = true;
-    // Calculate stop time: samples / sample_rate * 100 ticks/sec + small margin
-    const duration_ticks = (num_samples * 100 / SAMPLE_RATE) + 5;
-    play_stop_tick = @import("../../proc/process.zig").tick_count + duration_ticks;
-}
-
-/// Write 16-bit signed stereo PCM samples to the audio buffer and play.
-/// Called from user-space audio syscall. Samples are interleaved L,R,L,R...
-pub fn writeSamples(src: [*]const i16, stereo_samples: u32) void {
-    if (!initialized or stereo_samples == 0) return;
-    const flags = lock.acquireIrqSave();
-    defer lock.releaseIrqRestore(flags);
-    const max_samples = BUF_PAGES * 4096 / 2; // max i16 values in buffer
-    const count = @min(stereo_samples * 2, max_samples); // stereo = 2 i16 per sample
-    const dst: [*]volatile i16 = @ptrFromInt(paging.physToVirt(buf_phys));
-    for (0..count) |i| dst[i] = src[i];
-    playBuffer(stereo_samples);
-}
-
-/// True while playback is live and tick() still has work (the DMA-stop
-/// deadline check). Unlocked read — gates the tickless-idle stretch only.
-pub fn isActive() bool {
-    return playing;
-}
-
-/// Called from IRQ0 — stop DMA when playback duration has elapsed.
-pub fn tick() void {
-    if (!playing) return;
-    // Already in IRQ context (cli'd) — plain acquire is fine; we just need
-    // to fence against a syscall on another CPU mid-playBuffer setup.
-    lock.acquire();
-    defer lock.release();
-    if (@import("../../proc/process.zig").tick_count >= play_stop_tick) {
-        io.outb(nabm_base + PO_CR, 0x00); // stop DMA
-        io.outb16(nabm_base + PO_SR, 0x1C); // clear status
-        playing = false;
+    bdl[next] = .{ .addr = @intCast(phys), .length = @intCast(n * 2), .flags = 0x4000 };
+    asm volatile ("" ::: .{ .memory = true });
+    frames_in[next] = n;
+    // A halted controller goes on by itself when the last valid index moves.
+    io.outb(nabm_base + PO_LVI, next);
+    next = (next + 1) % BDL_ENTRIES;
+    if (!started) {
+        io.outb(nabm_base + PO_CR, 0x01); // run
+        started = true;
     }
-}
-
-/// Generate triangle wave (smoother than square). Returns sample count.
-fn generateTriangle(offset: u32, freq: u32, duration_ms: u32, volume: i16) u32 {
-    if (freq == 0) return 0;
-    const num = SAMPLE_RATE * duration_ms / 1000;
-    const period = SAMPLE_RATE / freq;
-    if (period == 0) return 0;
-    const half = period / 2;
-    if (half == 0) return 0;
-    const samples: [*]i16 = @ptrFromInt(paging.physToVirt(buf_phys));
-    const max_samples = BUF_PAGES * 4096 / 4; // 16KB / 4 bytes per stereo sample
-    var i: u32 = 0;
-    while (i < num and (offset / 4 + i) < max_samples) : (i += 1) {
-        const phase = i % period;
-        const vol32: i32 = volume;
-        const val: i16 = if (phase < half)
-            @intCast(@divTrunc(vol32 * (2 * @as(i32, @intCast(phase)) - @as(i32, @intCast(half))), @as(i32, @intCast(half))))
-        else
-            @intCast(@divTrunc(vol32 * (3 * @as(i32, @intCast(half)) - 2 * @as(i32, @intCast(phase))), @as(i32, @intCast(half))));
-        const idx = offset / 2 + i * 2;
-        samples[idx] = val; // Left
-        samples[idx + 1] = val; // Right
-    }
-    return i;
-}
-
-/// Generate square wave. Returns sample count.
-fn generateSquare(offset: u32, freq: u32, duration_ms: u32, volume: i16) u32 {
-    if (freq == 0) {
-        // Silence
-        const num = SAMPLE_RATE * duration_ms / 1000;
-        const samples: [*]i16 = @ptrFromInt(paging.physToVirt(buf_phys));
-        const max_samples = BUF_PAGES * 4096 / 4;
-        var i: u32 = 0;
-        while (i < num and (offset / 4 + i) < max_samples) : (i += 1) {
-            const idx = offset / 2 + i * 2;
-            samples[idx] = 0;
-            samples[idx + 1] = 0;
-        }
-        return i;
-    }
-    const num = SAMPLE_RATE * duration_ms / 1000;
-    const half_period = SAMPLE_RATE / (freq * 2);
-    if (half_period == 0) return 0;
-    const samples: [*]i16 = @ptrFromInt(paging.physToVirt(buf_phys));
-    const max_samples = BUF_PAGES * 4096 / 4;
-    var i: u32 = 0;
-    while (i < num and (offset / 4 + i) < max_samples) : (i += 1) {
-        const phase = i % (half_period * 2);
-        const val: i16 = if (phase < half_period) volume else -volume;
-        const idx = offset / 2 + i * 2;
-        samples[idx] = val;
-        samples[idx + 1] = val;
-    }
-    return i;
-}
-
-// --- Sound Effects (same API as speaker.zig) ---
-
-pub fn startup() void {
-    const flags = lock.acquireIrqSave();
-    defer lock.releaseIrqRestore(flags);
-    var off: u32 = 0;
-    off += generateTriangle(off, 523, 100, 8000) * 4;
-    off += generateTriangle(off, 659, 100, 8000) * 4;
-    off += generateTriangle(off, 784, 150, 8000) * 4;
-    playBuffer(off / 4);
-}
-
-pub fn click() void {
-    const flags = lock.acquireIrqSave();
-    defer lock.releaseIrqRestore(flags);
-    const n = generateSquare(0, 1400, 15, 4000);
-    playBuffer(n);
-}
-
-pub fn open() void {
-    const flags = lock.acquireIrqSave();
-    defer lock.releaseIrqRestore(flags);
-    var off: u32 = 0;
-    off += generateTriangle(off, 600, 40, 6000) * 4;
-    off += generateTriangle(off, 900, 40, 6000) * 4;
-    playBuffer(off / 4);
-}
-
-pub fn close() void {
-    const flags = lock.acquireIrqSave();
-    defer lock.releaseIrqRestore(flags);
-    var off: u32 = 0;
-    off += generateTriangle(off, 800, 40, 6000) * 4;
-    off += generateTriangle(off, 500, 40, 6000) * 4;
-    playBuffer(off / 4);
-}
-
-pub fn err() void {
-    const flags = lock.acquireIrqSave();
-    defer lock.releaseIrqRestore(flags);
-    var off: u32 = 0;
-    off += generateSquare(off, 250, 60, 6000) * 4;
-    off += generateSquare(off, 0, 30, 0) * 4;
-    off += generateSquare(off, 200, 80, 6000) * 4;
-    playBuffer(off / 4);
-}
-
-pub fn notify() void {
-    const flags = lock.acquireIrqSave();
-    defer lock.releaseIrqRestore(flags);
-    var off: u32 = 0;
-    off += generateTriangle(off, 880, 50, 6000) * 4;
-    off += generateTriangle(off, 1100, 70, 6000) * 4;
-    playBuffer(off / 4);
+    return n;
 }

@@ -1,34 +1,28 @@
-// Intel HDA (High Definition Audio) controller driver — Phase 1.
+// Intel HDA (High Definition Audio) controller driver.
 //
 // Spec: Intel "High Definition Audio Specification" Rev 1.0a (2010).
 // Targets ICH6/ICH9-class controllers (PCI class 04.03). On QEMU, expose
 // via `-device intel-hda -device hda-duplex,audiodev=...`.
 //
-// Phase 1 scope (this file):
-//   - PCI probe + BAR map + bus master enable
-//   - Controller reset (GCTL.CRST toggle)
-//   - CORB / RIRB ring setup (codec verb path)
+//   - PCI probe + BAR map + bus master enable, controller reset
+//   - CORB / RIRB ring setup; verbs go through the immediate command registers
 //   - Codec discovery: vendor ID, audio function group, first DAC, first
 //     output pin
-//   - Self-test: program output stream descriptor with a 4 KB silence
-//     buffer cycling on a 2-entry BDL, run for 100 ms, verify LPIB (link
-//     position) advanced by ~19200 bytes (= 48 kHz × 2 ch × 2 B × 0.1 s).
+//   - One output stream, 48 kHz S16 stereo: a ring of memory the controller
+//     reads round and round while it runs. The mixer's frames are converted
+//     from 22050 Hz and go in behind what is queued; what has been played is
+//     cleared, so that a late mixer means silence and not an echo, and the
+//     stream stops a moment after it has played everything.
 //
-// The self-test is hardware-independent: LPIB is driven by the
-// controller's own clock, not by the host's audio backend. Works on QEMU
-// even with `audiodev=none` (no actual sound out).
-//
-// Phase 2+ (later): IRQ-driven completion, real PCM streaming via
-// writeSamples(), integration with sound.zig in front of/replacing AC97.
+// Polled, no interrupt: the mixer comes by every tick while there is sound.
 
+const mixer = @import("mixer.zig");
 const pci = @import("../bus/pci.zig");
 const pmm = @import("../../mm/pmm.zig");
-const Phys = @import("../../util/addr.zig").Phys;
 const paging = @import("../../mm/paging.zig");
 const debug = @import("../../debug/debug.zig");
 const Deadline = @import("../../util/deadline.zig").Deadline;
 const delay = @import("../../time/delay.zig");
-const SpinLock = @import("../../proc/spinlock.zig").SpinLock;
 const iommu = @import("../iommu.zig");
 
 var pci_bus: u8 = 0;
@@ -120,6 +114,7 @@ const PARAM_SUB_NODE_COUNT: u32 = 0x04;
 const PARAM_FUNC_GROUP_TYPE: u32 = 0x05;
 const PARAM_AUDIO_WIDGET_CAP: u32 = 0x09;
 const PARAM_PIN_CAP: u32 = 0x0C;
+const PARAM_OUT_AMP_CAP: u32 = 0x12;
 
 // Function group types
 const FG_AUDIO: u32 = 0x01;
@@ -149,25 +144,33 @@ var rirb_virt: [*]volatile u64 = undefined;
 var rirb_size: u16 = 0;
 var rirb_rp: u16 = 0;
 
-// --- Persistent output stream state (Phase 2) ---
-// Allocated once during init via streamSetup(); writeSamples() reuses the
-// same buffer/BDL/SD on every call. 64 KB cyclic buffer, two 32 KB BDL
-// halves. Stream tag 1 (arbitrary, must match SET_CHANNEL_STREAM_ID).
-const STREAM_PAGES: u32 = 16; // 64 KB
-const STREAM_TAG: u8 = 1;
+// --- Output stream ---
+const STREAM_PAGES: u32 = 16; // 64 KB, 341 ms
+const STREAM_BYTES: u32 = STREAM_PAGES * 4096;
+const STREAM_TAG: u8 = 1; // arbitrary, must match SET_CHANNEL_STREAM_ID
 const STREAM_FMT: u16 = 0x0011; // 48 kHz × 2 ch × 16-bit (verified via GET_CONVERTER_FORMAT)
+const STREAM_RATE: u32 = 48000;
+const RING: u32 = STREAM_BYTES / @sizeOf(mixer.Frame);
+/// The controller fetches ahead of LPIB: nothing is written this close to it.
+const AHEAD: u32 = 256;
+/// Silence it plays after the last frame before it is stopped: what it has
+/// fetched is not at the ear yet.
+const TAIL: u32 = STREAM_RATE / 10;
 
-var stream_active: bool = false;
 var stream_buf_phys: usize = 0;
-var stream_buf_virt: [*]u8 = undefined;
-var stream_buf_size: u32 = 0;
 var stream_bdl_phys: usize = 0;
 var stream_sd_idx: u8 = 0;
 
-// Serializes writeSamples vs concurrent calls. AC97 uses IrqSave for its
-// IRQ-driven tick(); HDA Phase 2 is polled-only with no IRQ handler, so
-// a plain acquire is sufficient.
-var lock: SpinLock = .{};
+// All under the mixer's lock. Counters of 48 kHz frames; ring positions are
+// taken modulo RING.
+var ring: [*]mixer.Frame = undefined;
+var written: u64 = 0;
+var played: u64 = 0;
+var running: bool = false;
+/// The conversion: the last frame that came in, and how far past it the next
+/// one to go out lies, 2^16 being the frame after it.
+var before: mixer.Frame = .{};
+var fraction: u32 = 0;
 
 // --- MMIO accessors ---
 inline fn r32(off: u32) u32 {
@@ -356,44 +359,38 @@ pub fn init() bool {
 
     if (!discoverWidgets()) return false;
 
-    if (!streamSetup()) {
-        debug.klog("[hda] streamSetup failed\n", .{});
-        return false;
-    }
+    if (!streamSetup()) return false;
 
     debug.klog("[hda] init OK (afg={d} dac={d} pin={d}, stream ready)\n", .{ afg_nid, dac_nid, pin_nid });
     bind.commit();
     return true;
 }
 
-// Permanent stream/buffer/BDL setup. Programs the SD and codec once with
-// 48 kHz × 2 ch × 16-bit. From here, writeSamples() just refills the
-// buffer and toggles RUN; no need to re-program format or pin every call.
+/// The stream's memory, registers and codec path, once; from here on it is
+/// only started and stopped. False when the controller does not play.
 fn streamSetup() bool {
-    stream_buf_phys = (pmm.allocForDevice(STREAM_PAGES, addr64) orelse return false).raw();
-    stream_buf_virt = @ptrFromInt(paging.physToVirt(stream_buf_phys));
-    _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, stream_buf_phys, STREAM_PAGES * 4096, .{});
-    stream_buf_size = STREAM_PAGES * 4096;
-    @memset(stream_buf_virt[0..stream_buf_size], 0);
-
+    const buf = pmm.allocForDevice(STREAM_PAGES, addr64) orelse return false;
     stream_bdl_phys = allocPage() orelse {
-        pmm.freeContiguous(Phys.of(stream_buf_phys), STREAM_PAGES);
+        pmm.freeContiguous(buf, STREAM_PAGES);
         return false;
     };
+    stream_buf_phys = buf.raw();
+    ring = buf.toVirt().ptr([*]mixer.Frame);
+    @memset(ring[0..RING], .{});
+    _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, stream_buf_phys, STREAM_BYTES, .{});
     _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, stream_bdl_phys, 4096, .{});
+    // Two entries, the fewest the controller takes.
     const bdl: [*]volatile u64 = @ptrFromInt(paging.physToVirt(stream_bdl_phys));
-    const half: u64 = stream_buf_size / 2;
-    bdl[0] = @as(u64, stream_buf_phys);
-    bdl[1] = half;
-    bdl[2] = @as(u64, stream_buf_phys) + half;
-    bdl[3] = half;
+    bdl[0] = stream_buf_phys;
+    bdl[1] = STREAM_BYTES / 2;
+    bdl[2] = stream_buf_phys + STREAM_BYTES / 2;
+    bdl[3] = STREAM_BYTES / 2;
 
     stream_sd_idx = iss; // first output SD
-
-    streamStop();
-
-    w32(sdOff(stream_sd_idx, SD_CBL), stream_buf_size);
-    w8(sdOff(stream_sd_idx, SD_LVI), 1);
+    streamReset();
+    // After the reset: it clears these too.
+    w32(sdOff(stream_sd_idx, SD_CBL), STREAM_BYTES);
+    w16(sdOff(stream_sd_idx, SD_LVI), 1);
     w16(sdOff(stream_sd_idx, SD_FMT), STREAM_FMT);
     w32(sdOff(stream_sd_idx, SD_BDPL), @truncate(stream_bdl_phys));
     w32(sdOff(stream_sd_idx, SD_BDPU), @truncate(stream_bdl_phys >> 32));
@@ -404,67 +401,112 @@ fn streamSetup() bool {
     _ = sendVerbRaw(buildVerbShort(first_codec, dac_nid, VERB_SET_CHANNEL_STREAM_ID, STREAM_TAG << 4));
     _ = sendVerbRaw(buildVerbLong(first_codec, dac_nid, VERB_SET_CONVERTER_FORMAT_4BIT, STREAM_FMT));
     _ = sendVerbRaw(buildVerbShort(first_codec, pin_nid, VERB_SET_PIN_WIDGET_CONTROL, PIN_CTL_OUT_ENABLE | PIN_CTL_HEADPHONE_AMP));
-    _ = sendVerbRaw(buildVerbLong(first_codec, dac_nid, VERB_SET_AMP_GAIN_MUTE_4BIT, 0xB07F));
-    _ = sendVerbRaw(buildVerbLong(first_codec, pin_nid, VERB_SET_AMP_GAIN_MUTE_4BIT, 0xB07F));
+    unmute(dac_nid);
+    unmute(pin_nid);
 
-    stream_active = true;
+    // Does it play? A stretch of silence, and the position has to move.
+    streamRun(true);
+    var d = Deadline.ms(200, "hda first dma");
+    while (position() == 0 and d.live()) asm volatile ("pause");
+    streamRun(false);
+    played = position();
+    written = played;
+    if (played == 0) {
+        debug.klog("[hda] the stream does not move: no sound from this controller\n", .{});
+        return false;
+    }
     return true;
 }
 
-fn streamStop() void {
-    w8(sdOff(stream_sd_idx, SD_CTL) + 0, 0); // clear RUN/IOCE/etc; preserve byte+2 (stream tag)
+/// Open the widget's output amplifier, both channels, at 0 dB: the step for
+/// that is in its capabilities, or in the function group's when it has none
+/// of its own. A widget without an amplifier has nothing to open.
+fn unmute(nid: u8) void {
+    const OUT_AMP: u32 = 1 << 2;
+    const OWN_AMP_CAP: u32 = 1 << 3;
+    const widget = getParameter(first_codec, nid, PARAM_AUDIO_WIDGET_CAP) orelse return;
+    if (widget & OUT_AMP == 0) return;
+    const cap = getParameter(first_codec, if (widget & OWN_AMP_CAP != 0) nid else afg_nid, PARAM_OUT_AMP_CAP) orelse return;
+    _ = sendVerbRaw(buildVerbLong(first_codec, nid, VERB_SET_AMP_GAIN_MUTE_4BIT, 0xB000 | (cap & 0x7F)));
+}
+
+fn streamReset() void {
+    streamRun(false);
+    for ([_]u8{ SDCTL_SRST, 0 }) |want| {
+        w8(sdOff(stream_sd_idx, SD_CTL), want);
+        var spins: u32 = 0;
+        while (r8(sdOff(stream_sd_idx, SD_CTL)) & SDCTL_SRST != want and spins < 10_000) : (spins += 1) {
+            asm volatile ("pause");
+        }
+    }
+}
+
+/// Start the stream where it stopped, or stop it there.
+fn streamRun(on: bool) void {
+    const want: u8 = if (on) SDCTL_RUN else 0;
+    w8(sdOff(stream_sd_idx, SD_CTL), want);
     var spins: u32 = 0;
-    while ((r8(sdOff(stream_sd_idx, SD_CTL)) & SDCTL_RUN) != 0 and spins < 10_000) : (spins += 1) {
+    while (r8(sdOff(stream_sd_idx, SD_CTL)) & SDCTL_RUN != want and spins < 10_000) : (spins += 1) {
         asm volatile ("pause");
     }
-    // Stream reset to drop LPIB back to 0.
-    w8(sdOff(stream_sd_idx, SD_CTL), SDCTL_SRST);
-    spins = 0;
-    while ((r8(sdOff(stream_sd_idx, SD_CTL)) & SDCTL_SRST) == 0 and spins < 10_000) : (spins += 1) {
-        asm volatile ("pause");
-    }
-    w8(sdOff(stream_sd_idx, SD_CTL), 0);
-    spins = 0;
-    while ((r8(sdOff(stream_sd_idx, SD_CTL)) & SDCTL_SRST) != 0 and spins < 10_000) : (spins += 1) {
-        asm volatile ("pause");
-    }
-    // Reapply the stream tag (it was zeroed by reset).
-    w8(sdOff(stream_sd_idx, SD_CTL) + 2, STREAM_TAG << 4);
+    running = on;
 }
 
-fn streamStart() void {
-    w8(sdOff(stream_sd_idx, SD_CTL), SDCTL_RUN);
+/// Where in the ring the controller reads.
+fn position() u32 {
+    return r32(sdOff(stream_sd_idx, SD_LPIB)) / @sizeOf(mixer.Frame) % RING;
 }
 
-/// Public streaming API. Matches the AC97 / virtio-snd contract: i16 stereo
-/// samples (= 2 i16 values per stereo frame), count is the number of
-/// stereo frames. Each call replaces the buffer contents and (re)starts
-/// playback — same one-shot model as ac97.writeSamples. For continuous
-/// streaming, call back-to-back with chunks of similar length.
-///
-/// Calls are bounded by the buffer size: anything beyond ~170 ms at 48 kHz
-/// stereo (= 64 KB) is silently truncated. Tail of buffer is zeroed so the
-/// codec doesn't replay stale samples after the new ones.
-pub fn writeSamples(src: [*]const i16, stereo_samples: u32) void {
-    if (!stream_active or stereo_samples == 0) return;
-    lock.acquire();
-    defer lock.release();
+pub const device = mixer.Device{ .queued = queued, .submit = submit };
 
-    streamStop();
-
-    const requested_bytes = stereo_samples * 4; // 2 ch × 2 bytes
-    const bytes = @min(requested_bytes, stream_buf_size);
-    const src_bytes: [*]const u8 = @ptrCast(src);
-    @memcpy(stream_buf_virt[0..bytes], src_bytes[0..bytes]);
-    if (bytes < stream_buf_size) {
-        @memset(stream_buf_virt[bytes..stream_buf_size], 0);
+fn queued() u32 {
+    if (!running) return 0;
+    // Less than a whole round since the last look: the mixer comes every tick.
+    var steps = (position() + RING - @as(u32, @intCast(played % RING))) % RING;
+    while (steps != 0) : (steps -= 1) {
+        ring[@intCast(played % RING)] = .{};
+        played += 1;
     }
-
-    streamStart();
+    if (played < written) return @intCast(((written - played) * mixer.RATE + STREAM_RATE - 1) / STREAM_RATE);
+    // Everything is out; what it reads now is silence. One frame, so that the
+    // mixer keeps coming until it is stopped.
+    if (played - written < TAIL) return 1;
+    streamRun(false);
+    before = .{};
+    fraction = 0;
+    return 0;
 }
 
-pub fn isReady() bool {
-    return stream_active;
+fn submit(frames: []const mixer.Frame) u32 {
+    const STEP = mixer.RATE * 0x1_0000 / STREAM_RATE;
+    if (!running) {
+        // It may have moved on a little before it stopped.
+        played += (position() + RING - @as(u32, @intCast(played % RING))) % RING;
+        written = played;
+    } else if (written < played + AHEAD) {
+        written = played + AHEAD;
+    }
+    for (frames, 0..) |now, taken| {
+        // One frame in is up to three out.
+        if (written - played + 3 > RING - AHEAD) return start(@intCast(taken));
+        while (fraction < 0x1_0000) : (fraction += STEP) {
+            ring[@intCast(written % RING)] = .{ .left = between(before.left, now.left), .right = between(before.right, now.right) };
+            written += 1;
+        }
+        fraction -= 0x1_0000;
+        before = now;
+    }
+    return start(@intCast(frames.len));
+}
+
+fn start(taken: u32) u32 {
+    asm volatile ("" ::: .{ .memory = true });
+    if (!running and written != played) streamRun(true);
+    return taken;
+}
+
+fn between(a: i16, b: i16) i16 {
+    return @intCast(a + ((@as(i32, b) - a) * @as(i32, @intCast(fraction >> 1)) >> 15));
 }
 
 fn setupCorbRirb() bool {
@@ -598,65 +640,4 @@ fn discoverWidgets() bool {
         return false;
     }
     return true;
-}
-
-// --- Self test (Phase 2) ---
-//
-// Generates a 1 kHz triangle wave at 48 kHz × 2 ch × 16-bit (~10 ms worth =
-// 480 stereo samples), pushes it through the public writeSamples() API,
-// and verifies LPIB advances. This exercises the same code path that
-// userspace audio uses, so a passing selfTest is a real proof of the
-// streaming API — not just direct register pokes.
-pub fn selfTest() bool {
-    if (!stream_active) {
-        debug.klog("[hda] selfTest: stream not initialized\n", .{});
-        return false;
-    }
-
-    // Generate ~50 ms of 1 kHz triangle wave (24000 stereo frames).
-    // Inline tiny generator — no static buffer required.
-    const tone_frames: u32 = 2400;
-    var tone: [tone_frames * 2]i16 = undefined;
-    var i: u32 = 0;
-    while (i < tone_frames) : (i += 1) {
-        // 1 kHz at 48 kHz sample rate → period = 48 frames.
-        const phase = i % 48;
-        const tri: i32 = if (phase < 24)
-            @intCast(@as(i32, @intCast(phase)) * 1000 - 12000)
-        else
-            @intCast(36000 - @as(i32, @intCast(phase)) * 1000);
-        tone[i * 2] = @intCast(tri); // L
-        tone[i * 2 + 1] = @intCast(tri); // R
-    }
-
-    const lpib_before = r32(sdOff(stream_sd_idx, SD_LPIB));
-    // TSC-based: an HPET-less machine read 0 - 0 < 100_000 here forever.
-    var d = Deadline.ms(100, "hda selftest dma");
-
-    writeSamples(@as([*]const i16, &tone), tone_frames);
-
-    // Watch DMA progress for 100 ms.
-    var milestone_ms: u64 = 25;
-    while (d.live()) {
-        const dt = d.elapsedMs();
-        if (dt >= milestone_ms) {
-            const lpib_now = r32(sdOff(stream_sd_idx, SD_LPIB));
-            debug.klog("[hda] selfTest: t={d}ms LPIB={d}\n", .{ dt, lpib_now });
-            milestone_ms += 25;
-        }
-        asm volatile ("pause");
-    }
-
-    const lpib_after = r32(sdOff(stream_sd_idx, SD_LPIB));
-    const advance = lpib_after -% lpib_before;
-
-    debug.klog("[hda] selfTest: elapsed={d} ms (+{d} ms host pause), LPIB advance={d} bytes\n", .{ d.elapsedMs(), d.pausedMs(), advance });
-
-    const ok = advance >= 1024 and advance < stream_buf_size;
-    if (ok) {
-        debug.klog("[hda] selfTest: PASS — writeSamples + DMA path functional\n", .{});
-    } else {
-        debug.klog("[hda] selfTest: FAIL — DMA didn't advance or buffer overran\n", .{});
-    }
-    return ok;
 }

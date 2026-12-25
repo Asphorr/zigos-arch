@@ -47,13 +47,33 @@ const E_PERM = common.E_PERM;
 const E_CHILD = common.E_CHILD;
 const E_INTR = common.E_INTR;
 
+/// audio_write(buf, frames): play 16-bit stereo sound at 22050 Hz. Returns once
+/// the last of it is in the mixer, which holds a fifth of a second: a program
+/// that has more to say than that is kept to the speed it is played at.
 pub fn sysAudioWrite(buf_ptr: u32, num_samples: u32) u32 {
-    if (num_samples == 0 or num_samples > 8192) return E_INVAL;
-    if (!validateUserPtrAligned(buf_ptr, num_samples * 4, 2)) return E_FAULT; // stereo i16 = 4 bytes/sample, 2-byte aligned
     const sound = @import("../driver.zig").sound;
+    const usercopy = @import("../cpu/arch/usercopy.zig");
+    if (num_samples == 0 or num_samples > 8192) return E_INVAL;
+    if (buf_ptr & 1 != 0) return E_FAULT;
     if (!sound.isReady()) return E_INVAL;
-    const src: [*]const i16 = @ptrFromInt(@as(usize, buf_ptr));
-    sound.writeSamples(src, num_samples);
+    const pcb = process.currentPCB() orelse return E_FAULT;
+    var chunk: [256]sound.Frame = undefined;
+    var done: u32 = 0;
+    var waited_ms: u32 = 0;
+    while (done < num_samples) {
+        const n = @min(num_samples - done, chunk.len);
+        // The mixer adds up under a lock, where a fault on the program's page
+        // can't be served.
+        if (!usercopy.copyFromUser(@import("std").mem.sliceAsBytes(chunk[0..n]), @as(usize, buf_ptr) + done * 4)) return E_FAULT;
+        const taken: u32 = @intCast(sound.write(pcb.tgid, chunk[0..n]));
+        done += taken;
+        if (taken == n) continue;
+        if (@import("../proc/signals.zig").interrupts(pcb)) return E_INTR;
+        // A device that plays nothing for a second will not play this either.
+        waited_ms = if (taken != 0) 0 else waited_ms + 10;
+        if (waited_ms > 1000) return E_AGAIN;
+        process.kernelSleepMs(10);
+    }
     return 0;
 }
 
