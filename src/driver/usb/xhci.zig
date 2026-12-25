@@ -121,6 +121,10 @@ const UAS_CMD_IU_OFF: usize = 0; // Command IU (32 B)
 const UAS_DATA_OFF: usize = 512; // data staging (<= 512 B / sector)
 const UAS_STATUS_IU_OFF: usize = 3072; // Sense/Ready IU (64 B)
 
+/// What run-uefi-ext2-iommu-uas.sh writes at LBA 0 of the image it creates.
+/// The boot-time write test runs on a disk that starts with it and no other.
+const UAS_TEST_SIGNATURE = "ZIGOS-UAS-DISK-SECTOR0\n";
+
 // USB request types
 const REQ_GET_DESCRIPTOR = 6;
 const REQ_SET_CONFIGURATION = 9;
@@ -203,7 +207,7 @@ var uas_dev: UasInfo = .{};
 var uas_lock: SpinLock = .{};
 
 // Per-device lock for the MSC bulk-transport path. mscScsiCommand shares
-// dev.data_phys (CBW@0/data@512/CSW@1024) + the device's bulk in/out rings,
+// dev.data_phys (CBW, CSW and data staging) + the device's bulk in/out rings,
 // AND the global event ring with pollHID — two CPUs reading from a USB MSC
 // disk via syscall would race on all three. pollHID itself is BSP-only so
 // the IRQ producer side is safe; this lock just serializes consumers.
@@ -413,7 +417,12 @@ fn ringEnqueue(ring: *Ring, trb: TRB) void {
 
     // When we reach the Link TRB position, update it and wrap
     if (ring.enqueue >= RING_SIZE - 1) {
-        // Write Link TRB with current cycle, TC=bit1
+        // Write Link TRB with current cycle, TC=bit1. The address goes in
+        // here too: initRing and the S3 resume leave the command ring zeroed,
+        // and a Link TRB with no address sends the controller to physical 0.
+        ring.trbs[RING_SIZE - 1].param_lo = @truncate(ring.phys);
+        ring.trbs[RING_SIZE - 1].param_hi = @truncate(ring.phys >> 32);
+        ring.trbs[RING_SIZE - 1].status = 0;
         asm volatile ("sfence" ::: .{ .memory = true });
         ring.trbs[RING_SIZE - 1].control = (TRB_LINK << 10) | (1 << 1) | // TC=bit1
             (if (ring.cycle) @as(u32, 1) else @as(u32, 0));
@@ -1516,10 +1525,10 @@ fn enumerateDevice(port: u8, speed: u8) void {
         }
         debug.klog("[xhci] MSC endpoints configured: IN DCI={d} OUT DCI={d}\n", .{ in_dci, out_dci });
 
-        // Allocate data buffer page for MSC
-        const msc_data_phys = (dmaFrames(1) orelse return).raw();
-        @memset(@as([*]u8, @ptrFromInt(paging.physToVirt(msc_data_phys)))[0..4096], 0);
-        _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, msc_data_phys, 4096, .{});
+        // Staging buffer for MSC: CBW + CSW in one frame, data in the next
+        const msc_data_phys = (dmaFrames(2) orelse return).raw();
+        @memset(@as([*]u8, @ptrFromInt(paging.physToVirt(msc_data_phys)))[0 .. 2 * 4096], 0);
+        _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, msc_data_phys, 2 * 4096, .{});
 
         const di = device_count;
         devices[di] = .{
@@ -1550,6 +1559,29 @@ const CSW_SIGNATURE: u32 = 0x53425355; // "USBS"
 const CBW_SIZE: u32 = 31;
 const CSW_SIZE: u32 = 13;
 
+// Offsets in the two-frame staging buffer (DeviceSlot.data_phys).
+const MSC_CSW_OFF: usize = 1024;
+const MSC_DATA_OFF: usize = 4096;
+/// One command moves at most this much: the data frame.
+const MSC_DATA_MAX: u32 = 4096;
+
+/// Number of blocks on a disk that answered READ CAPACITY(10), or null for
+/// one the driver cannot serve: sectors that do not fit the staging buffer,
+/// or a last LBA of FFFFFFFF, which means "past 2 TiB, ask with READ
+/// CAPACITY(16)". A disk cut short to fit would be worse than none — whoever
+/// writes a GPT to it puts the backup header in the middle of the data.
+fn servedBlocks(tag: []const u8, last_lba: u32, block_size: u32, max_block_size: u32) ?u32 {
+    if (block_size < 512 or block_size > max_block_size or block_size & (block_size - 1) != 0) {
+        debug.klog("[{s}] disk ignored: {d}-byte sectors are not supported\n", .{ tag, block_size });
+        return null;
+    }
+    if (last_lba == 0xFFFF_FFFF) {
+        debug.klog("[{s}] disk ignored: too large for 32-bit block addresses\n", .{tag});
+        return null;
+    }
+    return last_lba + 1;
+}
+
 fn mscProbe(dev_idx: u8) void {
     // SCSI INQUIRY
     var inquiry_buf: [36]u8 = [_]u8{0} ** 36;
@@ -1568,10 +1600,10 @@ fn mscProbe(dev_idx: u8) void {
     if (mscScsiCommand(dev_idx, &[_]u8{ 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, 10, &cap_buf, 8, true)) {
         const last_lba = @as(u32, cap_buf[0]) << 24 | @as(u32, cap_buf[1]) << 16 | @as(u32, cap_buf[2]) << 8 | @as(u32, cap_buf[3]);
         const block_size = @as(u32, cap_buf[4]) << 24 | @as(u32, cap_buf[5]) << 16 | @as(u32, cap_buf[6]) << 8 | @as(u32, cap_buf[7]);
-        devices[dev_idx].msc_block_count = last_lba + 1;
+        const blocks = servedBlocks("xhci", last_lba, block_size, MSC_DATA_MAX) orelse return;
+        devices[dev_idx].msc_block_count = blocks;
         devices[dev_idx].msc_block_size = block_size;
-        const size_mb = (last_lba + 1) / (1048576 / block_size);
-        debug.klog("[xhci] MSC disk: {d} blocks x {d} bytes = {d} MB\n", .{ last_lba + 1, block_size, size_mb });
+        debug.klog("[xhci] MSC disk: {d} blocks x {d} bytes = {d} MB\n", .{ blocks, block_size, (@as(u64, blocks) * block_size) / (1024 * 1024) });
     } else {
         debug.klog("[xhci] MSC READ CAPACITY failed\n", .{});
     }
@@ -1579,6 +1611,7 @@ fn mscProbe(dev_idx: u8) void {
 
 /// Send a SCSI command via Bulk-Only Transport (CBW/Data/CSW).
 fn mscScsiCommand(dev_idx: u8, cdb: []const u8, cdb_len: u8, data: ?[*]u8, data_len: u32, data_in: bool) bool {
+    if (data_len > MSC_DATA_MAX) return false;
     msc_locks[dev_idx].acquire();
     defer msc_locks[dev_idx].release();
     // Block pollHID from draining MSC TRANSFER events before our
@@ -1644,7 +1677,7 @@ fn mscScsiCommand(dev_idx: u8, cdb: []const u8, cdb_len: u8, data: ?[*]u8, data_
 
     // Data phase (if any)
     if (data_len > 0) {
-        const data_buf_phys = data_phys + 512; // Data at offset 512 in data page
+        const data_buf_phys = data_phys + MSC_DATA_OFF;
         if (data_in) {
             // Bulk IN
             const in_ring = &(dev.tr_ring orelse return false);
@@ -1687,7 +1720,7 @@ fn mscScsiCommand(dev_idx: u8, cdb: []const u8, cdb_len: u8, data: ?[*]u8, data_
     }
 
     // CSW phase — read via Bulk IN
-    const csw_phys = data_phys + 1024; // CSW at offset 1024
+    const csw_phys = data_phys + MSC_CSW_OFF;
     const in_ring = &(dev.tr_ring orelse return false);
     const csw_trb = TRB{
         .param_lo = @truncate(csw_phys),
@@ -1998,14 +2031,19 @@ fn uasProbe() void {
     if (uasScsiCommand(&[_]u8{ 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, 10, &cap, 8, true)) {
         const last_lba = @as(u32, cap[0]) << 24 | @as(u32, cap[1]) << 16 | @as(u32, cap[2]) << 8 | cap[3];
         const bs = @as(u32, cap[4]) << 24 | @as(u32, cap[5]) << 16 | @as(u32, cap[6]) << 8 | cap[7];
-        uas_dev.block_count = last_lba +% 1;
+        // uasReadOneSector / uasWriteOneSector move exactly 512 bytes.
+        uas_dev.block_count = servedBlocks("uas", last_lba, bs, 512) orelse return;
         uas_dev.block_size = bs;
         debug.klog("[uas] READ CAPACITY: {d} blocks x {d} bytes ({d} MiB)\n", .{ uas_dev.block_count, bs, (@as(u64, uas_dev.block_count) * bs) / (1024 * 1024) });
     } else debug.klog("[uas] READ CAPACITY failed\n", .{});
 
     // Verification read: LBA 0 carries a known signature in the test image.
     var sec: [512]u8 = [_]u8{0} ** 512;
+    var is_test_image = false;
     if (uasReadOneSector(0, &sec)) {
+        is_test_image = for (UAS_TEST_SIGNATURE, sec[0..UAS_TEST_SIGNATURE.len]) |want, got| {
+            if (want != got) break false;
+        } else true;
         var txt: [24]u8 = undefined;
         for (0..24) |i| {
             const c = sec[i];
@@ -2017,8 +2055,9 @@ fn uasProbe() void {
     // Write round-trip self-test: write a known pattern to the LAST block
     // (leaves the LBA0 signature intact for the read verify above), read it
     // back, and confirm it matches — exercises the OUT data stream + the
-    // WRITE_READY IU path end-to-end. The UAS image is a scratch test disk.
-    if (uas_dev.block_count > 1 and uas_dev.block_size == 512) {
+    // WRITE_READY IU path end-to-end. Only on the scratch image: on anybody
+    // else's disk the last block is the backup GPT header.
+    if (is_test_image and uas_dev.block_count > 1) {
         const scratch_lba: u32 = uas_dev.block_count - 1;
         var wbuf: [512]u8 = undefined;
         for (0..512) |i| wbuf[i] = @truncate(0x55 ^ (i *% 7));
@@ -2198,20 +2237,19 @@ pub fn usbWriteSectors(lba: u32, count: u16, buf: [*]const u8) bool {
     };
 }
 
-/// Read `count` sectors starting at `lba` into `buf`. mscScsiCommand uses
-/// a 512-byte staging area at offset 512..1024 of the per-device data page
-/// (with CSW at 1024), so we issue one READ(10) per sector — anything more
-/// would overflow the staging area into the CSW slot. Slow but correct;
-/// can be sped up later by enlarging the data buffer to span more sectors.
-pub fn mscReadSectors(lba: u32, count: u16, buf: [*]u8) bool {
-    var dev_idx: ?u8 = null;
+/// The first BOT disk whose capacity mscProbe accepted.
+fn mscDisk() ?u8 {
     for (0..device_count) |i| {
-        if (devices[i].active and devices[i].is_msc) {
-            dev_idx = @intCast(i);
-            break;
-        }
+        if (devices[i].active and devices[i].is_msc and devices[i].msc_block_count != 0) return @intCast(i);
     }
-    const di = dev_idx orelse return false;
+    return null;
+}
+
+/// Read `count` sectors starting at `lba` into `buf`, one READ(10) per
+/// sector. Slow but correct; the staging buffer has room for up to
+/// MSC_DATA_MAX bytes per command.
+pub fn mscReadSectors(lba: u32, count: u16, buf: [*]u8) bool {
+    const di = mscDisk() orelse return false;
     const block_size = devices[di].msc_block_size;
 
     var i: u16 = 0;
@@ -2233,24 +2271,14 @@ pub fn mscReadSectors(lba: u32, count: u16, buf: [*]u8) bool {
 }
 
 pub fn hasMscDevice() bool {
-    for (0..device_count) |i| {
-        if (devices[i].active and devices[i].is_msc) return true;
-    }
-    return false;
+    return mscDisk() != null;
 }
 
 /// Write `count` blocks starting at `lba` from `buf`. Mirror of
 /// mscReadSectors using SCSI WRITE(10) (opcode 0x2A) instead of READ(10).
 /// Returns true on success.
 pub fn mscWriteSectors(lba: u32, count: u16, buf: [*]const u8) bool {
-    var dev_idx: ?u8 = null;
-    for (0..device_count) |i| {
-        if (devices[i].active and devices[i].is_msc) {
-            dev_idx = @intCast(i);
-            break;
-        }
-    }
-    const di = dev_idx orelse return false;
+    const di = mscDisk() orelse return false;
     const block_size = devices[di].msc_block_size;
     const total_bytes = @as(u32, count) * block_size;
 
@@ -2271,17 +2299,11 @@ pub fn mscWriteSectors(lba: u32, count: u16, buf: [*]const u8) bool {
 }
 
 pub fn getMscBlockSize() u32 {
-    for (0..device_count) |i| {
-        if (devices[i].active and devices[i].is_msc) return devices[i].msc_block_size;
-    }
-    return 0;
+    return devices[mscDisk() orelse return 0].msc_block_size;
 }
 
 pub fn getMscBlockCount() u32 {
-    for (0..device_count) |i| {
-        if (devices[i].active and devices[i].is_msc) return devices[i].msc_block_count;
-    }
-    return 0;
+    return devices[mscDisk() orelse return 0].msc_block_count;
 }
 
 fn intervalToExponent(ms_interval: u8) u32 {
