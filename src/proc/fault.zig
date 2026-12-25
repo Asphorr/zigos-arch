@@ -20,6 +20,7 @@ const pte_mod = @import("../mm/pte.zig");
 const smp = @import("../cpu/smp.zig");
 
 const process = @import("process.zig");
+const race_delay = @import("../debug/race_delay.zig");
 const PCB = process.PCB;
 const MAX_PROCS = process.MAX_PROCS;
 const leader = process.leader;
@@ -368,6 +369,7 @@ fn handleCowFault(pml4: [*]align(4096) u64, lead: *PCB, cr2: usize) bool {
         // between our PTE read and this write. Loser returns resolved:
         // the winner's transition stands (and did the markDirty below);
         // if anything is still wrong the retried instruction re-faults.
+        race_delay.point();
         if (@cmpxchgStrong(u64, pte_p, pte, pte_mod.cowPromote(pte), .seq_cst, .seq_cst) != null) {
             return true;
         }
@@ -402,6 +404,7 @@ fn handleCowFault(pml4: [*]align(4096) u64, lead: *PCB, cr2: usize) bool {
         // CAS for the same reason as the copy path below — a peer thread of
         // this AS can resolve this PTE between our read and the store. The
         // loser's intended value is identical, so just take the winner's.
+        race_delay.point();
         _ = @cmpxchgStrong(u64, pte_p, pte, pte_mod.cowPromote(pte), .seq_cst, .seq_cst);
         asm volatile ("invlpg (%[addr])"
             :
@@ -441,6 +444,7 @@ fn handleCowFault(pml4: [*]align(4096) u64, lead: *PCB, cr2: usize) bool {
     // returns resolved — the winner's mapping satisfies the retried write.
     // (Same CAS discipline reclaimViaSwap's A-bit aging already adopted
     // after its own pre-CAS 2x-eviction race.)
+    race_delay.point();
     if (@cmpxchgStrong(u64, pte_p, pte, pte_mod.cowBreakTo(pte, new_phys), .seq_cst, .seq_cst) != null) {
         pmm.freeFrame(new_phys);
         return true;

@@ -11,6 +11,7 @@ const swap = @import("swap.zig");
 const tlb = @import("../cpu/mmu/tlb.zig");
 const pte_mod = @import("pte.zig");
 const Phys = @import("../util/addr.zig").Phys;
+const race_delay = @import("../debug/race_delay.zig");
 
 const PRESENT: u64 = paging.PRESENT;
 const READ_WRITE: u64 = paging.READ_WRITE;
@@ -277,6 +278,7 @@ pub fn installUserPage(pml4: [*]align(4096) u64, virt: usize, phys: Phys, flags:
             // AlreadyMapped.
             if ((old_pte & PAGE_MASK) != (paddr & PAGE_MASK)) return error.AlreadyMapped;
             if (old_pte == new_pte) return false; // already exactly what we want
+            race_delay.point();
             if (@cmpxchgStrong(u64, &pt[pt_idx], old_pte, new_pte, .seq_cst, .seq_cst) != null) continue;
             invlpg(virt);
             installed = false;
@@ -293,6 +295,7 @@ pub fn installUserPage(pml4: [*]align(4096) u64, virt: usize, phys: Phys, flags:
             // caller's retried access resolve through the swap-in path.
             return error.AlreadyMapped;
         }
+        race_delay.point();
         if (@cmpxchgStrong(u64, &pt[pt_idx], 0, new_pte, .seq_cst, .seq_cst) != null) continue;
         break;
     }
@@ -326,6 +329,7 @@ fn resolveOrAlloc(table: [*]u64, idx: u64) MapError![*]u64 {
     // it leaked (the mapping silently vanished; the page re-faulted later
     // with a new frame). Exactly one installer wins the CAS; the loser frees
     // its table and continues through the winner's.
+    race_delay.point();
     if (@cmpxchgStrong(u64, &table[idx], cur, new, .acq_rel, .acquire)) |winner| {
         pmm.freeFrame(alloc.phys);
         // A non-present rewrite (munmap's empty-table reclaim racing us) —
@@ -841,6 +845,7 @@ pub fn reprotectUserRange(pml4: [*]align(4096) u64, start: usize, end: usize, fl
                 {
                     new = (new & ~READ_WRITE) | paging.COW;
                 }
+                race_delay.point();
                 if (@cmpxchgStrong(u64, &pt[i], pte, new, .seq_cst, .seq_cst) == null) break;
             }
         }
@@ -1131,6 +1136,7 @@ pub fn cloneAddressSpace(parent_pml4: [*]align(4096) u64, parent_pcid: u16, phys
                         // PTE moved since the sample, undo the ref and
                         // re-decide from fresh state.
                         const cow_pte = (parent_pte & ~READ_WRITE) | paging.COW;
+                        race_delay.point();
                         if (@cmpxchgStrong(u64, &parent_pt[pt_i], parent_pte, cow_pte, .seq_cst, .seq_cst) != null) {
                             pmm.releaseFrame(phys);
                             continue;

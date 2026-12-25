@@ -192,6 +192,7 @@ fn kernelMain(boot_info: *const boot_info_mod.BootInfo) noreturn {
     // or from QEMU's fw_cfg, Multiboot path: from `-append`. cmdline.find and
     // cmdline.value drive runtime config that would otherwise need a recompile.
     @import("boot/cmdline.zig").init(boot_info);
+    @import("debug/race_delay.zig").init();
     if (boot_info.cmdline_len > 0) {
         serial.print("[boot] cmdline=\"{s}\"\n", .{boot_info.cmdline[0..boot_info.cmdline_len]});
     }

@@ -21,6 +21,7 @@ const pmm = @import("pmm.zig");
 const heap = @import("heap.zig");
 const debug = @import("../debug/debug.zig");
 const Phys = @import("../util/addr.zig").Phys;
+const race_delay = @import("../debug/race_delay.zig");
 
 pub const MAX_SHM_REGIONS: u32 = 4096;
 /// 4 GiB an object: a directory of 2048 leaves.
@@ -162,6 +163,7 @@ fn fill(slot: *u64) ?u64 {
     if (there != 0) return there;
     const fresh = pmm.allocFrameUser() orelse return null;
     @memset(fresh.toVirt().ptr([*]u8)[0..4096], 0);
+    race_delay.point();
     if (@cmpxchgStrong(u64, slot, 0, fresh.raw(), .acq_rel, .acquire)) |winner| {
         pmm.freeFrame(fresh);
         return winner;

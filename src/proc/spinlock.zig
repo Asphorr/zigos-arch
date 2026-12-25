@@ -93,6 +93,7 @@ const debug = @import("../debug/debug.zig"); // kwarn only (mightSleep)
 const symbols = @import("../debug/symbols.zig");
 const kdbg = @import("../debug/kdbg.zig");
 const perf = @import("../debug/perf.zig");
+const race_delay = @import("../debug/race_delay.zig");
 const smi = @import("../time/smi.zig");
 
 /// SpinLock.holder_cpu value meaning "held by nobody".
@@ -171,6 +172,7 @@ pub const SpinLock = struct {
     /// (the SpinLock-held-across-schedule deadlock class).
     pub fn acquire(self: *SpinLock) void {
         const ra = @returnAddress();
+        race_delay.point();
         // Pin BEFORE taking the ticket so there is no instant at which we
         // own (or are committed to owning) the lock while still parkable.
         // The id-read + increment pair must be IRQ-atomic: an IRQ between

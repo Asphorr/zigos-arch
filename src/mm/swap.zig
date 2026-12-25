@@ -27,6 +27,7 @@ const spinlock = @import("../proc/spinlock.zig");
 const Guarded = @import("../util/guarded.zig").Guarded;
 const Phys = @import("../util/addr.zig").Phys;
 const pte_mod = @import("pte.zig");
+const race_delay = @import("../debug/race_delay.zig");
 
 /// The serial number of a disk that is swap (`-device nvme,serial=…` in the
 /// run scripts).
@@ -413,6 +414,7 @@ pub fn teardownNonPresent(pte_ptr: *u64) bool {
         if (cur == 0) return false;
         if ((cur & paging.PRESENT) != 0) return false; // caller handles
         if (!pteIsSwapped(cur) and !pteIsInflight(cur)) return false;
+        race_delay.point();
         if (@cmpxchgStrong(u64, pte_ptr, cur, 0, .seq_cst, .seq_cst) != null) {
             continue; // CAS lost — re-read
         }
@@ -493,6 +495,7 @@ pub fn evictFrame(pte_ptr: *u64, va: usize, pcid: u16) bool {
     // check_and_preempt_dynirq calls schedule() from the stub epilogue; no
     // spinlock is held across swap I/O by design, so the pin is otherwise 0.
     const pin1 = spinlock.pinPreemption();
+    race_delay.point();
     if (@cmpxchgStrong(u64, pte_ptr, original, inflight, .seq_cst, .seq_cst)) |_| {
         // Lost the race — another CPU evicted, the page was unmapped, or it
         // got modified between the read and the CAS. Bail with no side effects
@@ -524,6 +527,7 @@ pub fn evictFrame(pte_ptr: *u64, va: usize, pcid: u16) bool {
         // PRESENT-branch race) wiped our in-flight entry while we were in
         // writePage, they already freed the frame and the back-CAS fails —
         // bail without double-freeing.
+        race_delay.point();
         if (@cmpxchgStrong(u64, pte_ptr, inflight, original, .seq_cst, .seq_cst) == null) {
             tlb.shootdownPage(pcid, va);
         }
@@ -565,6 +569,7 @@ pub fn evictFrame(pte_ptr: *u64, va: usize, pcid: u16) bool {
     // rather than dropping it.
     const pin3 = spinlock.pinPreemption();
     process.clearInflightSlot();
+    race_delay.point();
     if (@cmpxchgStrong(u64, pte_ptr, inflight, makeSwapPte(slot), .seq_cst, .seq_cst)) |_| {
         // Phase-3 CAS failed → PTE was cleared by either teardownNonPresent or
         // unmapUserRange's PRESENT-branch race (which already freed the frame).
@@ -635,6 +640,7 @@ pub fn discardFrame(pte_ptr: *u64, va: usize, pcid: u16) bool {
     // try to free the frame. Loser of the race returns false without touching
     // anything. PTE = 0 returns the slot to the "never-faulted" state;
     // handleUserPageFault will reload from `source` on next touch.
+    race_delay.point();
     if (@cmpxchgStrong(u64, pte_ptr, original, 0, .seq_cst, .seq_cst)) |_| {
         return false;
     }
@@ -713,6 +719,7 @@ pub fn swapInFrame(pte_ptr: *u64, va: usize, flags: u64, pcid: u16) bool {
     // second owner.
     const pin_in = spinlock.pinPreemption();
     process.clearInflightFrame();
+    race_delay.point();
     if (@cmpxchgStrong(u64, pte_ptr, original, new_pte, .seq_cst, .seq_cst)) |_| {
         pmm.freeFrame(frame);
         spinlock.unpinPreemption(pin_in);

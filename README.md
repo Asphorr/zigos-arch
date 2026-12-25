@@ -70,6 +70,11 @@ A boot mode, or anything else in the kernel's command line, comes from QEMU:
 mode in it the boot menu stays away. `gop=1600x1200` asks the firmware for that
 screen mode (the menu's `E` sets the same line on a real machine).
 
+Races show when a CPU stops at the wrong moment. `race=64` makes the kernel do
+that on purpose, one short pause in 64 passages of a lock, a wake-up or a page
+table change (`src/debug/race_delay.zig`):
+`CMDLINE="race=64" bash tools/mode_battery.sh full`.
+
 ### Linux programs and the self-build
 
 The Linux userland is not part of the repository; scripts in `tools/`

@@ -69,6 +69,7 @@ const SpinLock = spinlock.SpinLock;
 
 const process = @import("process.zig");
 const hrtimer = @import("hrtimer.zig");
+const race_delay = @import("../debug/race_delay.zig");
 const wakelat = @import("../debug/wakelat.zig");
 const PCB = process.PCB;
 const State = process.State;
@@ -944,6 +945,7 @@ pub fn classifySchedLock(addr: usize, idx_out: *usize) ?[]const u8 {
 // caller's caller in the traces and [stategraph] lines.
 pub noinline fn setState(pid: usize, new_state: State) void {
     _ = transition(pid, null, new_state, @returnAddress());
+    race_delay.point(); // a sleeper before its last look, a waker before its next step
 }
 
 /// setState only while `pid` is still in `from` at the CAS; true if it
@@ -2128,6 +2130,7 @@ pub fn schedule() void {
     }
 
     if (next_opt) |next| {
+        race_delay.point(); // claimed, and nobody's current_pid yet
         wakelat.noteRun(next);
         // Self-switch guard (task #235). When pickNext falls back to own
         // idle and idle is already current, `next == current_pid`. Skip
@@ -3396,6 +3399,7 @@ pub fn wakeFutexAt(obj: u64, tgid: u8, addr: usize, max: u32) u32 {
         // wake_pending before the claim: a waiter still enrolling sees it
         // in its Race B re-check, and one backing out learns it was woken.
         _ = @atomicRmw(bool, &t.wake_pending, .Xchg, true, .seq_cst);
+        race_delay.point();
         if (!claimFutexWait(t)) continue; // timed out, backed out, or another waker's
         wakelat.hintWakeDefault(@intCast(i), .explicit);
         if (@atomicLoad(u8, @as(*const u8, @ptrCast(&t.state)), .acquire) == @intFromEnum(State.sleeping))
@@ -3421,6 +3425,7 @@ pub fn wake(pid: u8) void {
     // state. A plain store can sit in the store buffer past that state load
     // (x86 StoreLoad), so each side would read the other's old value.
     _ = @atomicRmw(bool, &process.procs[pid].wake_pending, .Xchg, true, .seq_cst);
+    race_delay.point();
     if (process.procs[pid].is_idle) kickIdleWaiter(process.procs[pid].idle_cpu);
     wakelat.hintWakeDefault(pid, .explicit);
     // Its wait stays as it is until the CAS that ends it (transition clears
