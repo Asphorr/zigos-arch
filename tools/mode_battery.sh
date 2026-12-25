@@ -39,6 +39,7 @@
 #   WHOLE=1          build the kernel as it ships, not with -Dfast-kernel
 #   LINUX_IMG=file   the ext2 image for mode 19 (tools/add_rootfs_to_image.sh)
 #   CMDLINE="..."    more words for the kernel
+#   NIC=card         QEMU's network card: e1000 (default), e1000e, virtio-net-pci
 #   ONCE=1           no second boot for a mode that failed
 cd "$(dirname "$(readlink -f "$0")")/.." || exit 1
 
@@ -123,7 +124,7 @@ run_mode() {
         -device nvme,drive=nvm_swap,serial=zigos-swap \
         -drive file="$target",format=raw,if=none,id=nvm_install \
         -device nvme,drive=nvm_install,serial=zigos-install \
-        -device e1000,netdev=n0 -netdev user,id=n0 \
+        -device "${NIC:-e1000}",netdev=n0 -netdev user,id=n0 \
         -serial "file:$log" 2> "$dir/qemu.txt" &
     qpid=$!
     while [ $(( (${EPOCHREALTIME/[.,]/} - t0) / 1000000 )) -lt "$TIMEOUT" ]; do

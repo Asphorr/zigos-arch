@@ -1,8 +1,8 @@
-// DHCPv4 client — boot-time only. RFC 2131 short-form: DISCOVER → OFFER →
-// REQUEST → ACK, no T1/T2 renewal, no DHCPDECLINE on conflict. We trust the
-// first OFFER, lock the lease, and never re-acquire — if the lease expires
-// at runtime everything silently breaks. Good enough for now because most
-// LAN leases are >= 1 hour and ZigOS doesn't yet run unattended that long.
+// DHCPv4 client. RFC 2131 short-form: DISCOVER → OFFER → REQUEST → ACK, no
+// DHCPDECLINE on conflict; we trust the first OFFER. A renewal (dhcpd in
+// main.zig decides when) is the same exchange once more, with a DISCOVER that
+// asks for the address we have. One that nobody answers leaves that address in
+// use past the lease's end: better than none on a network with one server.
 //
 // Implementation notes:
 //   - Sends use `net.udpSendBroadcast` (no ARP, src = 0.0.0.0). The L2 dst
@@ -100,6 +100,7 @@ fn buildDiscover(buf: []u8, mac: [6]u8, xid: u32) usize {
     buildBootpHeader(buf, mac, xid);
     var off: usize = BOOTP_HDR_SIZE;
     off = writeOption(buf, off, 53, &[_]u8{DHCPDISCOVER});
+    if (net.dhcp_configured) off = writeOption(buf, off, 50, &net.local_ip);
     off = writeOption(buf, off, 55, &PARAM_REQ_LIST);
     off = writeOption(buf, off, 12, HOSTNAME);
     off = writeOptionEnd(buf, off);
@@ -265,6 +266,6 @@ pub fn acquire(total_deadline_tick: u64) bool {
         return true;
     }
 
-    debug.klog("[dhcp] giving up after 3 attempts, keeping SLIRP defaults\n", .{});
+    debug.klog("[dhcp] giving up after 3 attempts\n", .{});
     return false;
 }

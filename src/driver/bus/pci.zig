@@ -463,6 +463,17 @@ fn classifyName(class: u8, subclass: u8) []const u8 {
     };
 }
 
+/// The bridge or root port `dev` sits behind; null on the root bus.
+pub fn upstreamPort(dev: PciDevice) ?PciDevice {
+    if (dev.bus == 0) return null;
+    for (allDevices()) |d| {
+        if (d.class_code != 0x06 or d.subclass != 0x04) continue;
+        // Its secondary bus number, the second byte at 0x18.
+        if (configRead16(d.bus, d.dev, d.func, 0x18) >> 8 == dev.bus) return d;
+    }
+    return null;
+}
+
 /// Total cached device count. Mainly for diagnostics / sanity checks.
 pub fn deviceCount() usize {
     return device_count;

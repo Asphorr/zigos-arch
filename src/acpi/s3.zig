@@ -284,6 +284,8 @@ pub fn suspendToRam() u32 {
     if (not_parked != 0)
         serial.print("[s3] {d} AP(s) did not quiesce — suspending anyway (busy-suspend hazard remains for those)\n", .{not_parked});
 
+    @import("../driver.zig").nic.suspendForS3();
+
     // setjmp: 0 = first pass (arm + suspend). On S3 wake the trampoline ->
     // s3ResumeEntry -> reinitForS3Resume -> s3_longjmp makes this "return" 1 and
     // execution falls through to the resume branch below.
@@ -313,6 +315,7 @@ pub fn suspendToRam() u32 {
         smp.offlineApsForS3Resume();
         smp.reonlineApsForS3Resume(resume_cr3);
         removeLowIdentity();
+        _ = @import("../driver.zig").nic.resumeFromS3();
         asm volatile ("sti");
         return common.E_BUSY;
     }
@@ -383,6 +386,10 @@ pub fn suspendToRam() u32 {
         serial.print("[s3] resumed: xhci re-initialized — USB input restored\n", .{});
     } else {
         serial.print("[s3] resumed: xhci re-init failed — USB input stays dead\n", .{});
+    }
+
+    if (!@import("../driver.zig").nic.resumeFromS3()) {
+        serial.print("[s3] resumed: the network card did not come back\n", .{});
     }
 
     if (!@import("../driver.zig").sound.resumeFromS3()) {

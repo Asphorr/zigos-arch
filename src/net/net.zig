@@ -119,19 +119,29 @@ pub var dhcp_lease_secs: u32 = 0;
 var gateway_mac: [6]u8 = .{ 0, 0, 0, 0, 0, 0 };
 var gateway_mac_valid: bool = false;
 
-/// Called by the DHCP module on a successful lease. Replaces the active
-/// triple; also invalidates the cached gateway MAC because the new gateway
-/// might be on a different L2 host. Subnet mask is stored for future
-/// route-table work but unused today (we route everything via the gateway).
+/// nic.link() when the gateway's MAC was asked for.
+var gateway_link: u32 = 0;
+
+/// Called by the DHCP module on a successful lease, the first or a renewed
+/// one. Replaces the active triple. Another gateway, or another link, which
+/// may be another network with the same addresses, has the MAC asked for
+/// anew; else it stays, and with it the connections there are. Subnet mask is
+/// stored for future route-table work but unused today (we route everything
+/// via the gateway).
 pub fn applyDhcpLease(new_ip: [4]u8, new_gw: [4]u8, new_mask: [4]u8, new_dns: [4]u8, lease_secs: u32) void {
+    const lk = net_lock.acquireIrqSave();
+    defer netUnlock(lk);
+    const same_gateway = std.mem.eql(u8, &new_gw, &gateway_ip) and nic.link() == gateway_link;
     local_ip = new_ip;
     gateway_ip = new_gw;
     subnet_mask = new_mask;
     dns_ip = new_dns;
     dhcp_configured = true;
     dhcp_lease_secs = lease_secs;
+    if (same_gateway) return;
+    gateway_link = nic.link();
     gateway_mac_valid = false;
-    gateway_mac = .{ 0, 0, 0, 0, 0, 0 };
+    arpRequestGateway();
 }
 
 // IP identification counter
@@ -1258,10 +1268,13 @@ fn emitSegment(conn: *TcpConn, seq: u32, flags: u8, payload: ?[]const u8) bool {
     // function also runs in NIC-IRQ context (ACK/SYN-ACK synthesis off the
     // RX path), where arpResolveGateway's kernelSleepMs would schedule from
     // an IRQ — and its poll() would self-deadlock on net_lock besides. Fire
-    // one request so the cache warms by the peer's retransmit.
-    if (!loop and !gateway_mac_valid) {
+    // one request so the cache warms by the peer's retransmit. A SYN or FIN
+    // is built all the same and left to the retransmit timer: its sequence
+    // number is spent.
+    const no_way = !loop and !gateway_mac_valid;
+    if (no_way) {
         arpRequestGateway();
-        return false;
+        if (flags & (TCP_SYN | TCP_FIN) == 0) return false;
     }
     var pkt: [1514]u8 = undefined;
     const src_mac = nic.getMac();
@@ -1318,6 +1331,7 @@ fn emitSegment(conn: *TcpConn, seq: u32, flags: u8, payload: ?[]const u8) bool {
     if ((payload != null and payload.?.len > 0) or flags & (TCP_SYN | TCP_FIN) != 0) {
         conn.last_send_tick = process.tick_count;
     }
+    if (no_way) return false;
     // Every segment with ACK set answers all that came. Before the send: a
     // local peer's reply is processed inside it.
     if (flags & TCP_ACK != 0) conn.ack_due = 0;
@@ -2690,7 +2704,15 @@ fn tcpTick() void {
                 goBackN(c);
                 if (persist) probeWindow(c) else flushSnd(c);
             } else if (c.last_tx_len > 0) {
-                // Control segment (SYN / SYN-ACK / FIN) retransmit.
+                // Control segment (SYN / SYN-ACK / FIN) retransmit, to the
+                // gateway there is now.
+                if (!isLocal(c.remote_ip)) {
+                    if (!gateway_mac_valid) {
+                        arpRequestGateway();
+                        continue;
+                    }
+                    @memcpy(c.last_tx[0..6], &gateway_mac);
+                }
                 _ = dispatchPacket(c.remote_ip, c.last_tx[0..c.last_tx_len]);
             }
         }

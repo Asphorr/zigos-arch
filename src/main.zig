@@ -1056,32 +1056,54 @@ fn netdEntry() callconv(.c) noreturn {
     }
 }
 
-/// dhcpd kernel-thread entry. Runs the DHCP DISCOVER→OFFER→REQUEST→ACK exchange
-/// in the BACKGROUND so boot no longer blocks on the ~1 s lease (it was 32% of a
-/// ~3.1 s boot — QEMU's polled e1000/SLIRP is slow to answer the first DISCOVER,
-/// and nothing at boot needs the IP). waitForReply self-drives net.poll() and
-/// yields via kernelSleepMs, so the task doesn't hog its CPU; net_lock serializes
-/// the poll against the desktop/app network paths. One-shot: a 24 h SLIRP lease
-/// needs no near-term renewal for this workload, so after it lands (or fails to)
-/// the task parks. On failure the static SLIRP defaults in net.zig stay in force.
+/// dhcpd kernel-thread entry: keeps a DHCP lease. In the background, so boot
+/// does not wait for it (it was 1 s of a 3.1 s boot, and nothing at boot needs
+/// the address). It asks once there is a link: agreeing on a speed takes a
+/// real switch seconds, and a DISCOVER sent before that is lost. It asks again
+/// after half the lease; when the link has been away, which may be another
+/// network now (a sleep counts too); and, while nobody answers, now and then.
+/// Until the first lease the static SLIRP defaults in net.zig are in force.
 // ctx: lock-ok — dhcp.acquire takes a lease, not a lock
 fn dhcpdEntry() callconv(.c) noreturn {
     const dhcp = @import("net/dhcp.zig");
     const net = @import("net/net.zig");
-    const proc = @import("proc/process.zig");
     const sched = @import("proc/sched.zig");
+    const process = @import("proc/process.zig");
     const klog = @import("debug/debug.zig").klog;
-    if (dhcp.acquire(proc.tick_count + 500)) {
-        klog("[dhcp] background lease OK — {d}.{d}.{d}.{d} via {d}.{d}.{d}.{d}\n", .{
-            net.local_ip[0],   net.local_ip[1],   net.local_ip[2],   net.local_ip[3],
-            net.gateway_ip[0], net.gateway_ip[1], net.gateway_ip[2], net.gateway_ip[3],
-        });
-    } else {
-        klog("[dhcp] background acquire failed — keeping static SLIRP defaults\n", .{});
+
+    const start = process.tick_count;
+    var published = false;
+    while (true) {
+        const link = nic.link();
+        if (link != 0 and dhcp.acquire(process.tick_count + 500)) {
+            klog("[dhcp] background lease OK — {d}.{d}.{d}.{d} via {d}.{d}.{d}.{d}\n", .{
+                net.local_ip[0],   net.local_ip[1],   net.local_ip[2],   net.local_ip[3],
+                net.gateway_ip[0], net.gateway_ip[1], net.gateway_ip[2], net.gateway_ip[3],
+            });
+            published = true;
+            @import("net/resolv_conf.zig").publish(net.dns_ip);
+            const renew = process.tick_count + @as(u64, @max(net.dhcp_lease_secs, 60)) * 100 / 2;
+            while (process.tick_count < renew and nic.link() == link) sched.kernelSleepMs(DHCP_LINK_MS);
+            continue;
+        }
+        if (!published and (link != 0 or process.tick_count > start + DHCP_FIRST_LINK_TICKS)) {
+            published = true;
+            klog("[dhcp] {s} — static SLIRP defaults for now\n", .{if (link == 0) "no link" else "nobody answers"});
+            @import("net/resolv_conf.zig").publish(net.dns_ip);
+        }
+        if (link == 0) {
+            sched.kernelSleepMs(if (published) DHCP_LINK_MS else 250);
+        } else {
+            const again = process.tick_count + DHCP_RETRY_TICKS;
+            while (process.tick_count < again and nic.link() == link) sched.kernelSleepMs(DHCP_LINK_MS);
+        }
     }
-    @import("net/resolv_conf.zig").publish(net.dns_ip);
-    while (true) sched.kernelSleepMs(3_600_000); // one-shot; park (lease is 24 h)
 }
+/// How often a link that went or came is noticed.
+const DHCP_LINK_MS: u32 = 2000;
+/// How long the first link may take before programs get the defaults.
+const DHCP_FIRST_LINK_TICKS: u64 = 600;
+const DHCP_RETRY_TICKS: u64 = 3000;
 
 /// acpid kernel-thread entry (dynamic-ACPI Slice A). Polls the power-button flag
 /// the SCI handler sets (sci.takePowerOffRequest) and, on a press, runs the same
