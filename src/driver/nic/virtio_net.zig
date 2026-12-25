@@ -7,9 +7,8 @@
 // as virtio_gpu and virtio_sound — all three share virtio.zig.
 //
 // What we negotiate: VIRTIO_NET_F_MAC, VIRTIO_NET_F_STATUS, VIRTIO_F_VERSION_1.
-// What we explicitly DON'T negotiate: VIRTIO_NET_F_MRG_RXBUF — would change
-// the per-packet header from 10 bytes to 12, complicating both RX and TX
-// for no benefit at our packet rates.
+// What we explicitly DON'T negotiate: VIRTIO_NET_F_MRG_RXBUF — a frame then
+// may come in several buffers, for no benefit at our packet rates.
 //
 // Probe order: 0x1041 (modern non-transitional) first, 0x1000 (transitional)
 // second. Both expose the modern PCI caps so the same code path drives both;
@@ -43,8 +42,10 @@ const VIRTIO_NET_F_STATUS: u6 = 16;
 const VIRTIO_NET_F_MRG_RXBUF: u6 = 15;
 // VIRTIO_F_VERSION_1 lives at bit 32 — i.e. bit 0 of feature word 1.
 
-// Packet header in front of every TX/RX buffer (10 bytes when MRG_RXBUF=0).
-const VIRTIO_NET_HDR_SIZE: u32 = 10;
+// Packet header in front of every TX/RX buffer: 12 bytes with VERSION_1,
+// num_buffers at the end of it whether MRG_RXBUF is on or not (§5.1.6). The 10
+// bytes of old are the legacy interface's.
+const VIRTIO_NET_HDR_SIZE: u32 = 12;
 const MTU: u32 = 1514;
 const BUF_SIZE: u32 = VIRTIO_NET_HDR_SIZE + MTU;
 const MAX_QUEUE_SIZE: u16 = 64;
@@ -73,6 +74,10 @@ var device_cfg: usize = 0;
 
 pub var mac: [6]u8 = .{ 0, 0, 0, 0, 0, 0 };
 var initialized: bool = false;
+/// Between suspendForS3 and the resume, when `initialized` is off.
+var asleep: bool = false;
+/// See nic.link: this driver counts the sleeps only.
+var link_count: u32 = 1;
 var rx_vq: Virtqueue = .{};
 var tx_vq: Virtqueue = .{};
 var rx_bufs: [MAX_QUEUE_SIZE]usize = .{0} ** MAX_QUEUE_SIZE;
@@ -87,6 +92,8 @@ pub var irq_count: u64 = 0;
 /// this mode — the IRQ handler exclusively owns the RX ring and drains+
 /// refills inline. Mirrors e1000.zig.
 var irq_driven: bool = false;
+var armed: ?msix.ArmedVector = null;
+var bars: pci.SavedBars = .{};
 
 // --- MMIO helpers (use module-global common_cfg) ---
 
@@ -236,6 +243,84 @@ pub fn init() bool {
         device_cfg = db + device_cap.offset;
     }
 
+    if (!handshake()) return false;
+
+    // Set up RX (queue 0) and TX (queue 1).
+    if (!rx_vq.init(common_cfg, RX_QUEUE, MAX_QUEUE_SIZE)) {
+        debug.klog("[virtio-net] RX queue init failed\n", .{});
+        ccWrite8(virtio.CC_DEVICE_STATUS, virtio.STATUS_FAILED);
+        return false;
+    }
+    if (!tx_vq.init(common_cfg, TX_QUEUE, MAX_QUEUE_SIZE)) {
+        debug.klog("[virtio-net] TX queue init failed\n", .{});
+        ccWrite8(virtio.CC_DEVICE_STATUS, virtio.STATUS_FAILED);
+        return false;
+    }
+
+    // Map the per-virtqueue ring pages — desc/avail share one frame
+    // (desc_phys), used ring lives on its own frame (used_phys). The
+    // device DMA-reads/writes both during normal queue operation.
+    _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, rx_vq.desc_phys, 4096, .{});
+    _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, rx_vq.used_phys, 4096, .{});
+    _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, tx_vq.desc_phys, 4096, .{});
+    _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, tx_vq.used_phys, 4096, .{});
+
+    for (0..@min(NUM_RX_BUFS, rx_vq.queue_size)) |i| {
+        const phys = (pmm.allocFrame() orelse break).raw();
+        _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, phys, 4096, .{});
+        rx_bufs[i] = phys;
+    }
+
+    bars = pci.SavedBars.of(dev_found);
+    // MSI-X for IRQ-driven RX: queue 0 → table entry 0.
+    armed = msix.armOne(dev_found, 0, virtioNetIrqHandler);
+    const rx_count = start();
+    debug.klog("[virtio-net] Ready ({d} RX buffers, {s})\n", .{ rx_count, if (irq_driven) "MSI-X" else "polled" });
+    bind.commit();
+    return true;
+}
+
+pub fn link() u32 {
+    return @atomicLoad(u32, &link_count, .monotonic);
+}
+
+/// The machine is about to sleep: nothing is sent from here to the resume.
+/// The other CPUs run again before the device's turn comes.
+pub fn suspendForS3() void {
+    const flags = tx_lock.acquireIrqSave();
+    defer tx_lock.releaseIrqRestore(flags);
+    if (!initialized) return;
+    asleep = true;
+    initialized = false;
+}
+
+/// S3 took the device's power: set it up again, in the memory it has. Runs on
+/// the BSP with interrupts off.
+pub fn resumeFromS3() bool {
+    const flags = tx_lock.acquireIrqSave();
+    defer tx_lock.releaseIrqRestore(flags);
+    if (!asleep) return true;
+    asleep = false;
+    @atomicStore(u32, &link_count, link() + 1, .monotonic);
+    const dev = for (pci.allDevices()) |d| {
+        if (d.bus == pci_bus and d.dev == pci_dev and d.func == pci_func) break d;
+    } else return false;
+    bars.restore(dev);
+    var bind = pci.bindDevice(dev);
+    defer bind.deinit();
+    if (!handshake()) return false;
+    if (!rx_vq.reprogram(common_cfg, RX_QUEUE) or !tx_vq.reprogram(common_cfg, TX_QUEUE)) return false;
+    if (armed) |a| {
+        msix.writeEntry(a.entry_addr, a.vector.addr, a.vector.data, false);
+        msix.enable(dev, a.cap);
+    }
+    _ = start();
+    bind.commit();
+    return true;
+}
+
+/// Reset the device and agree on features; the queues are next.
+fn handshake() bool {
     // Reset → ACK → DRIVER (per virtio §3.1.1).
     ccWrite8(virtio.CC_DEVICE_STATUS, 0);
     var d_reset = Deadline.ms(100, "virtio-net reset drain");
@@ -261,9 +346,12 @@ pub fn init() bool {
         driver_features_0 |= @as(u32, 1) << VIRTIO_NET_F_STATUS;
     }
 
-    var driver_features_1: u32 = 0;
     // VIRTIO_F_VERSION_1 = bit 32 = bit 0 of word 1. Mandatory for modern.
-    if (dev_features_1 & 1 != 0) driver_features_1 |= 1;
+    if (dev_features_1 & 1 == 0) {
+        debug.klog("[virtio-net] no VERSION_1 (legacy-only device unsupported)\n", .{});
+        return false;
+    }
+    const driver_features_1: u32 = 1;
 
     ccWrite32(virtio.CC_DRIVER_FEATURE_SELECT, 0);
     ccWrite32(virtio.CC_DRIVER_FEATURE, driver_features_0);
@@ -279,29 +367,6 @@ pub fn init() bool {
     // Disable global config-change MSI-X vector (we only care about per-queue).
     ccWrite16(virtio.CC_MSIX_CONFIG, 0xFFFF);
 
-    // Set up RX (queue 0) and TX (queue 1).
-    if (!rx_vq.init(common_cfg, RX_QUEUE, MAX_QUEUE_SIZE)) {
-        debug.klog("[virtio-net] RX queue init failed\n", .{});
-        ccWrite8(virtio.CC_DEVICE_STATUS, virtio.STATUS_FAILED);
-        return false;
-    }
-    if (!tx_vq.init(common_cfg, TX_QUEUE, MAX_QUEUE_SIZE)) {
-        debug.klog("[virtio-net] TX queue init failed\n", .{});
-        ccWrite8(virtio.CC_DEVICE_STATUS, virtio.STATUS_FAILED);
-        return false;
-    }
-
-    // Map the per-virtqueue ring pages — desc/avail share one frame
-    // (desc_phys), used ring lives on its own frame (used_phys). The
-    // device DMA-reads/writes both during normal queue operation.
-    _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, rx_vq.desc_phys, 4096, .{});
-    _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, rx_vq.used_phys, 4096, .{});
-    _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, tx_vq.desc_phys, 4096, .{});
-    _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, tx_vq.used_phys, 4096, .{});
-
-    // DRIVER_OK — device may now begin queue activity.
-    ccWrite8(virtio.CC_DEVICE_STATUS, virtio.STATUS_ACKNOWLEDGE | virtio.STATUS_DRIVER | virtio.STATUS_FEATURES_OK | virtio.STATUS_DRIVER_OK);
-
     // MAC lives at device_cfg+0..+5 (per virtio §5.1.4 net_config layout).
     if (driver_features_0 & (@as(u32, 1) << VIRTIO_NET_F_MAC) != 0) {
         for (0..6) |i| mac[i] = devRead8(@intCast(i));
@@ -309,50 +374,41 @@ pub fn init() bool {
     debug.klog("[virtio-net] MAC: {X:0>2}:{X:0>2}:{X:0>2}:{X:0>2}:{X:0>2}:{X:0>2}\n", .{
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
     });
+    return true;
+}
 
-    // Pre-populate RX queue with buffers. rx_vq.init left every descriptor
-    // chained on the free-list; we now move NUM_RX_BUFS of them into the
-    // avail ring as device-writable buffers, leaving the remainder free.
+/// With the queues empty and known to the device: let it run, hand it the
+/// receive buffers, bind the interrupt. Returns how many buffers.
+fn start() u16 {
+    // DRIVER_OK — device may now begin queue activity.
+    ccWrite8(virtio.CC_DEVICE_STATUS, virtio.STATUS_ACKNOWLEDGE | virtio.STATUS_DRIVER | virtio.STATUS_FEATURES_OK | virtio.STATUS_DRIVER_OK);
+
+    // Every descriptor is chained on the free-list; NUM_RX_BUFS of them move
+    // into the avail ring as device-writable buffers, the remainder stays.
     var rx_count: u16 = 0;
-    while (rx_count < NUM_RX_BUFS and rx_count < rx_vq.queue_size) : (rx_count += 1) {
-        const buf_phys = (pmm.allocFrame() orelse break).raw();
-        rx_bufs[rx_count] = buf_phys;
-        // Map the RX buf into the device's IOVA space so it can DMA the
-        // received packet into it. Device-writable only would suffice
-        // but we default to RW for simplicity (no harm — the buffer is
-        // ours).
-        _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, buf_phys, 4096, .{});
+    while (rx_count < rx_vq.queue_size and rx_bufs[rx_count] != 0) : (rx_count += 1) {
         const d = rx_vq.descPtr(rx_count);
-        d.addr = buf_phys;
+        d.addr = rx_bufs[rx_count];
         d.len = BUF_SIZE;
         d.flags = virtio.VRING_DESC_F_WRITE;
         d.next = 0;
         rx_vq.availRing(rx_count).* = rx_count;
     }
+    asm volatile ("" ::: .{ .memory = true });
     rx_vq.availIdx().* = rx_count;
     rx_vq.num_free = rx_vq.queue_size - rx_count;
     rx_vq.free_head = rx_count;
-    notifyVq(RX_QUEUE, &rx_vq);
 
-    // Try MSI-X for IRQ-driven RX. Bind queue 0 → MSI-X table entry 0.
     // Read-back of the queue MSI-X vector confirms the device accepted
     // (NO_VECTOR / 0xFFFF means the device couldn't bind it).
-    if (msix.armOne(dev_found, 0, virtioNetIrqHandler)) |armed| {
+    if (armed != null) {
         ccWrite16(virtio.CC_QUEUE_SELECT, RX_QUEUE);
         ccWrite16(virtio.CC_QUEUE_MSIX_VECTOR, 0);
-        const rb = ccRead16(virtio.CC_QUEUE_MSIX_VECTOR);
-        if (rb == 0) {
-            irq_driven = true;
-            debug.klog("[virtio-net] MSI-X armed: IDT vec=0x{x}\n", .{armed.vector.irq_vector});
-        } else {
-            debug.klog("[virtio-net] MSI-X bind rejected (rb=0x{x}), polled\n", .{rb});
-        }
+        irq_driven = ccRead16(virtio.CC_QUEUE_MSIX_VECTOR) == 0;
     }
-
-    initialized = true;
-    debug.klog("[virtio-net] Ready ({d} RX buffers)\n", .{rx_count});
-    bind.commit();
-    return true;
+    @atomicStore(bool, &initialized, true, .release);
+    notifyVq(RX_QUEUE, &rx_vq);
+    return rx_count;
 }
 
 pub fn isReady() bool {
@@ -361,13 +417,14 @@ pub fn isReady() bool {
 
 /// Send a raw ethernet frame (without virtio header — we prepend it).
 pub fn send(data: []const u8) bool {
-    if (!initialized or data.len > MTU) return false;
+    if (data.len > MTU) return false;
 
     // IrqSave: the IRQ handler may also call into send (ARP reply, TCP ACK
     // synthesised from net.handleRxFrame). Without disabling IF here, the
     // same-CPU IRQ would deadlock on tx_lock. Mirrors e1000.send().
     const flags = tx_lock.acquireIrqSave();
     defer tx_lock.releaseIrqRestore(flags);
+    if (!initialized) return false;
 
     reclaimTx();
     if (tx_vq.num_free == 0) return false;
@@ -390,7 +447,7 @@ pub fn send(data: []const u8) bool {
         _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, tx_bufs[di], 4096, .{});
     }
 
-    // virtio-net header (10 bytes, all zeros = no offload) + packet data.
+    // virtio-net header (all zeros = no offload) + packet data.
     const buf: [*]u8 = @ptrFromInt(paging.physToVirt(tx_bufs[di]));
     @memset(buf[0..VIRTIO_NET_HDR_SIZE], 0);
     @memcpy(buf[VIRTIO_NET_HDR_SIZE..][0..data.len], data);
