@@ -12,6 +12,8 @@
 //        Proves the worker submits all 4 to the device before any complete,
 //        and that IRQ-driven callbacks post CQEs without re-entering vfs.
 //
+//   s7 — the process ends while the worker is blocked in a read for it.
+//
 // "[iouringtest] OK" + exit 0xCAFE0115 on success.
 
 const libc = @import("libc");
@@ -429,6 +431,41 @@ export fn _start() linksection(".text.entry") callconv(.c) void {
 
         libc.close(rfd);
         libc.close(wfd);
+    }
+
+    // --- s7: the end of the process with a read under way that nothing will
+    // ever end: exitWith comes back to the parent all the same ---
+    {
+        const fds = libc.pipe() orelse {
+            libc.print("[iouringtest] FAIL s7: pipe() returned null\n");
+            libc.exitWith(0xDEAD0240);
+        };
+        var never: [16]u8 = undefined;
+        const sqe = ring.getSqe() orelse {
+            libc.print("[iouringtest] FAIL s7: getSqe null\n");
+            libc.exitWith(0xDEAD0241);
+        };
+        sqe.* = .{
+            .opcode = libc.IOURING_OP_READ,
+            .flags = 0,
+            ._pad1 = 0,
+            .fd = @intCast(fds[0]),
+            .off = 0,
+            .addr = @intFromPtr(&never),
+            .len = never.len,
+            .user_data = 0x7000,
+            ._pad2 = [_]u8{0} ** 28,
+        };
+        ring.submit(1);
+        _ = ring.enter(1, 0) orelse {
+            libc.print("[iouringtest] FAIL s7: enter null\n");
+            libc.exitWith(0xDEAD0242);
+        };
+        libc.sleep(20);
+        if (ring.reapCqe() != null) {
+            libc.print("[iouringtest] FAIL s7: a read of an empty pipe returned\n");
+            libc.exitWith(0xDEAD0243);
+        }
     }
 
     libc.print("[iouringtest] OK\n");

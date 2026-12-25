@@ -33,6 +33,7 @@
 
 const std = @import("std");
 const process = @import("../proc/process.zig");
+const signals = @import("../proc/signals.zig");
 const shm = @import("../mm/shm.zig");
 const paging = @import("../mm/paging.zig");
 const vfs = @import("../fs/vfs.zig");
@@ -914,7 +915,9 @@ fn workerLoop() callconv(.c) noreturn {
             }
         }
 
-        if (@atomicLoad(bool, &inst.exit_requested, .acquire)) break;
+        // Asked to end meanwhile: the top of the loop gives the instance back,
+        // which the owner's teardown waits for.
+        if (@atomicLoad(bool, &inst.exit_requested, .acquire)) continue;
 
         // Phase 3: park if there's nothing to do right now.
         const sq_head_post = @atomicLoad(u32, &hdr.sq_head, .acquire);
@@ -1166,6 +1169,9 @@ fn releaseOwnedBy(id: u32, group: bool) void {
             owned_slots[idx] = true;
             @atomicStore(bool, &it.exit_requested, true, .release);
             if (it.worker_pid < process.MAX_PROCS) {
+                // A signal, which the worker never gets to take: it ends the
+                // wait of a read or write that would go on for ever.
+                _ = signals.sendInfo(@intCast(it.worker_pid), signals.SIGKILL, .{});
                 process.wake(@intCast(it.worker_pid));
             }
             // Wake CQ waiters so they bail (their loop checks exit_requested).
