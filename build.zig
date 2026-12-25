@@ -31,19 +31,26 @@ pub fn build(b: *std.Build) void {
         @panic("-Dkasan and -Dkcsan are mutually exclusive");
     }
     const sanitizer: ?Sanitizer = if (kasan_enabled) .kasan else if (kcsan_enabled) .kcsan else null;
+    // The kernel's machine code made in parts, side by side, and only the
+    // parts an edit reached: tools/kernel_codegen.zig says how and what is
+    // different about the result. For the edit-and-test loop; needs the
+    // libLLVM the sanitizer builds need.
+    const fast_kernel = b.option(bool, "fast-kernel", "Compile the kernel in parallel parts with a cache (edit-and-test builds; needs libLLVM-20)") orelse
+        // For the run-*.sh scripts, which build with their own flags.
+        b.graph.env_map.hash_map.contains("ZIGOS_FAST_KERNEL");
+    if (fast_kernel and sanitizer != null) @panic("-Dfast-kernel does not go with a sanitizer");
 
     // --- BUILD ID ---
-    // Each `zig build` invocation gets a unique 64-bit ID. The kernel embeds
-    // it via build options; mktar writes the same value to BUILD.ID inside
+    // Each `zig build` invocation gets a unique 64-bit ID. The kernel links
+    // it in (buildIdObject); mktar writes the same value to BUILD.ID inside
     // disk.tar. At boot the kernel compares them and shouts if they don't
     // match — so we never silently run with a stale tar again.
     //
-    // We reuse the existing BUILD.ID (and so let the Zig compile cache hit
-    // for the kernel) when no source file is newer than the last build —
-    // that's the common dev-loop case. If anything under src/, lib/, or
-    // app/ has been touched, we mint a fresh timestamp. Without this every
-    // `zig build` triggers a 2-minute kernel re-link from scratch even when
-    // the change was confined to userspace.
+    // We reuse the existing BUILD.ID when no source file is newer than the
+    // last build — that's the common dev-loop case. If anything under src/
+    // or build.zig has been touched, we mint a fresh timestamp. Without this
+    // every `zig build` links the kernel and the loader again and rebuilds
+    // the images, even when the change was confined to userspace.
     const build_id_value: u64 = blk: {
         if (cachedBuildId(b)) |existing| break :blk existing;
         var ts: std.os.linux.timespec = undefined;
@@ -61,7 +68,6 @@ pub fn build(b: *std.Build) void {
     const debug_crash = b.option(bool, "debug-crash", "Answer crashtest.elf (sys 117): crash the kernel on request, to test the panic path") orelse false;
 
     const build_options = b.addOptions();
-    build_options.addOption(u64, "build_id", build_id_value);
     build_options.addOption(bool, "kasan_enabled", kasan_enabled);
     build_options.addOption(bool, "kcsan_enabled", kcsan_enabled);
     build_options.addOption(?u32, "forced_boot_mode", forced_boot_mode);
@@ -125,11 +131,11 @@ pub fn build(b: *std.Build) void {
     });
     kernel_code.addOptions("build_options", build_options);
 
-    // A plain build links that module itself. A sanitizer build links the
-    // object the pass made of it, under a root module with no source.
+    // A plain build links that module itself. A sanitizer or a fast build
+    // links the objects made of it, under a root module with no source.
     const kernel = b.addExecutable(.{
         .name = "kernel.elf",
-        .root_module = if (sanitizer == null) kernel_code else b.createModule(.{
+        .root_module = if (sanitizer == null and !fast_kernel) kernel_code else b.createModule(.{
             .target = target,
             .optimize = optimize,
             .code_model = .kernel,
@@ -141,7 +147,9 @@ pub fn build(b: *std.Build) void {
         .use_llvm = true,
     });
     kernel.setLinkerScript(b.path("src/linker.ld"));
+    kernel.root_module.addObject(buildIdObject(b, target, .kernel, build_id_value));
     if (sanitizer) |pass| kernel.root_module.addObjectFile(instrumentedObject(b, kernel_code, pass));
+    if (fast_kernel) for (partObjects(b, kernel_code)) |part| kernel.root_module.addObjectFile(part);
 
     // --- ASM LINTER ---
     // tools/asm_lint.zig reads src/ as text: stack alignment at every `call`
@@ -270,12 +278,30 @@ pub fn build(b: *std.Build) void {
     libc_heap_compile.addFileArg(b.path("lib/libc_heap.zig"));
     const libc_heap_a = libc_heap_compile.addPrefixedOutputFileArg("-femit-bin=", "libc_heap.a");
 
+    // The TLS client the same way: six programs speak HTTPS, and each took
+    // 20 s and more to compile it for itself.
+    const libtls_compile = b.addSystemCommand(&.{
+        "/opt/zig-x86_64-linux-0.15.2/zig",
+        "build-lib",
+        "-target",
+        "x86_64-freestanding-none",
+        "-mcpu",
+        "baseline",
+        "-O",
+        "ReleaseSafe",
+    });
+    libtls_compile.addFileArg(b.path("lib/libtls.zig"));
+    libtls_compile.addFileInput(b.path("lib/libc.zig"));
+    addTreeInputs(b, libtls_compile, "lib/tls");
+    const libtls_a = libtls_compile.addPrefixedOutputFileArg("-femit-bin=", "libtls.a");
+
     const libc_mod = b.createModule(.{
         .root_source_file = b.path("lib/libc.zig"),
         .target = target,
         .optimize = optimize,
     });
     libc_mod.addObjectFile(libc_heap_a);
+    libc_mod.addObjectFile(libtls_a);
     const font_mod = b.createModule(.{
         .root_source_file = b.path("lib/font.zig"),
         .target = target,
@@ -1210,7 +1236,7 @@ pub fn build(b: *std.Build) void {
     const lines_step = b.step("lines", "Generate KERNEL.LINE (DWARF line table)");
     lines_step.dependOn(&install_lines.step);
 
-    // --- Generate BUILD.ID file (matches the build_id option embedded in kernel) ---
+    // --- Generate BUILD.ID file (matches the build_id linked into the kernel) ---
     // Written as 16 ASCII hex chars (uppercase, no newline) so it parses identically
     // on the kernel side. Lives in zig-out/bin so mktar picks it up.
     const mk_buildid = b.addSystemCommand(&.{
@@ -1453,9 +1479,9 @@ pub fn build(b: *std.Build) void {
     });
     // Embed the same build_id into the bootloader so it can stamp every
     // BootInfo it produces. The kernel compares this to its own
-    // compile-time build_id at startup — divergence means kernel.elf
+    // build_id at startup — divergence means kernel.elf
     // and BOOTX64.efi came from different builds (one stale on disk).
-    bootloader.root_module.addOptions("build_options", build_options);
+    bootloader.root_module.addObject(buildIdObject(b, bootloader.root_module.resolved_target.?, .default, build_id_value));
     b.installArtifact(bootloader);
 
     // `zig build bootloader` — BOOTX64.efi alone, the loader's `zig build kernel`.
@@ -1595,6 +1621,21 @@ pub fn build(b: *std.Build) void {
 
 const Sanitizer = enum { kasan, kcsan };
 
+/// The build id as an object of one constant. Linked, not compiled in: a new
+/// id then costs a link and not the whole kernel.
+fn buildIdObject(b: *std.Build, target: std.Build.ResolvedTarget, code_model: std.builtin.CodeModel, id: u64) *std.Build.Step.Compile {
+    const source = b.addWriteFiles().add("build_id.zig", b.fmt("export const zigos_build_id: u64 = 0x{X};\n", .{id}));
+    return b.addObject(.{
+        .name = "build_id",
+        .root_module = b.createModule(.{
+            .root_source_file = source,
+            .target = target,
+            .optimize = .ReleaseSmall,
+            .code_model = code_model,
+        }),
+    });
+}
+
 /// The LLVM whose tools read what this compiler writes: Zig 0.15 emits IR
 /// for LLVM 20.
 const LLVM_TOOLS = "20";
@@ -1664,6 +1705,71 @@ fn instrumentedObject(b: *std.Build, kernel_code: *std.Build.Module, pass: Sanit
     return codegen.addOutputFileArg("kernel-instrumented.o");
 }
 
+/// How many parts tools/kernel_codegen.zig makes of the kernel. More of them
+/// leave less to compile after an edit and more to cut.
+const KERNEL_PARTS = 24;
+
+/// The kernel's Zig code as the objects of a -Dfast-kernel build.
+fn partObjects(b: *std.Build, kernel_code: *std.Build.Module) []const std.Build.LazyPath {
+    // The front end alone. A Compile step cannot be told to stop there: with
+    // bitcode as its output it still runs LLVM over the whole module.
+    const front = b.addSystemCommand(&.{
+        b.graph.zig_exe, "build-obj", "-fllvm", "-ferror-tracing", "-fno-emit-bin",
+        "--name",        "kernel",
+    });
+    front.setName("kernel front end");
+    const bitcode = front.addPrefixedOutputFileArg("--verbose-llvm-bc=", "kernel.bc");
+    const target = kernel_code.resolved_target.?;
+    const mode = b.fmt("-O{t}", .{kernel_code.optimize.?});
+    const triple = target.query.zigTriple(b.allocator) catch @panic("OOM");
+    const cpu = target.query.serializeCpuAlloc(b.allocator) catch @panic("OOM");
+    var it = kernel_code.import_table.iterator();
+    while (it.next()) |import| front.addArgs(&.{ "--dep", import.key_ptr.* });
+    front.addArgs(&.{ mode, "-target", triple, "-mcpu", cpu, "-mcmodel", "kernel" });
+    front.addPrefixedFileArg("-Mroot=", kernel_code.root_source_file.?);
+    it = kernel_code.import_table.iterator();
+    while (it.next()) |import| {
+        const module = import.value_ptr.*;
+        if (module.import_table.count() != 0) @panic("a module the kernel imports has imports of its own: name them in partObjects");
+        front.addArgs(&.{ mode, "-target", triple, "-mcpu", cpu });
+        front.addPrefixedFileArg(b.fmt("-M{s}=", .{import.key_ptr.*}), module.root_source_file.?);
+    }
+    front.addArgs(&.{ "--cache-dir", b.cache_root.path orelse ".", "--global-cache-dir", b.graph.global_cache_root.path orelse "." });
+    // Everything the kernel's code may import or embed.
+    addTreeInputs(b, front, "src");
+    addTreeInputs(b, front, "lib");
+
+    const codegen_exe = b.addExecutable(.{
+        .name = "kernel_codegen",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/kernel_codegen.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+            .link_libc = true,
+        }),
+    });
+    codegen_exe.root_module.linkSystemLibrary("LLVM-" ++ LLVM_TOOLS, .{});
+    const codegen = b.addRunArtifact(codegen_exe);
+    codegen.setName("kernel code generation");
+    codegen.addFileArg(bitcode);
+    codegen.addArg(b.cache_root.join(b.allocator, &.{"kernel-parts"}) catch @panic("OOM"));
+    codegen.addArg(b.fmt("{d}", .{std.Thread.getCpuCount() catch 4}));
+    const parts = b.allocator.alloc(std.Build.LazyPath, KERNEL_PARTS) catch @panic("OOM");
+    for (parts, 0..) |*part, i| part.* = codegen.addOutputFileArg(b.fmt("kernel-{d}.o", .{i}));
+    return parts;
+}
+
+/// Every file under `path` as an input of `run`.
+fn addTreeInputs(b: *std.Build, run: *std.Build.Step.Run, path: []const u8) void {
+    var dir = b.build_root.handle.openDir(path, .{ .iterate = true }) catch |e| std.debug.panic("{s}: {t}", .{ path, e });
+    defer dir.close();
+    var walker = dir.walk(b.allocator) catch @panic("OOM");
+    defer walker.deinit();
+    while (walker.next() catch |e| std.debug.panic("{s}: {t}", .{ path, e })) |entry| {
+        if (entry.kind == .file) run.addFileInput(b.path(b.pathJoin(&.{ path, entry.path })));
+    }
+}
+
 /// `bin` as `name`, stamped EI_OSABI=3 (ELFOSABI_LINUX): the loader routes
 /// OSABI 3 to the Linux syscall layer, and toolchains write 0 there.
 fn stampOsabi(b: *std.Build, bin: std.Build.LazyPath, name: []const u8) std.Build.LazyPath {
@@ -1680,9 +1786,9 @@ fn stampOsabi(b: *std.Build, bin: std.Build.LazyPath, name: []const u8) std.Buil
 /// app/, or build.zig itself is newer than the stored ID file. Returns the
 /// cached u64 on cache-hit, null otherwise (caller mints a fresh timestamp).
 ///
-/// Without this, `build_options.build_id` changes on every `zig build` →
-/// the kernel's compile cache misses → 2+ minute kernel re-link even when
-/// the edit was confined to a single user-space file.
+/// Without this, the build id changes on every `zig build`, and the kernel,
+/// the loader and the images are put together again even when the edit was
+/// confined to a single user-space file.
 fn cachedBuildId(b: *std.Build) ?u64 {
     _ = b; // kept for forward-compat (e.g. b.path() if we add more sources)
     const id_path = "zig-out/bin/BUILD.ID";

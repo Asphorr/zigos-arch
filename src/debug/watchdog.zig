@@ -366,9 +366,9 @@ fn fire(self: *smp.CpuLocal, peer: *smp.CpuLocal) void {
     // output below has exclusive serial-port access.
     {
         const nvram = @import("../boot/uefi_nvram.zig");
-        const bo = @import("build_options");
+        const build_id = @import("build_id.zig").get();
         const fp = "watchdog: peer wedged";
-        nvram.historyMarkCurrent(nvram.STATUS_CRASHED, bo.build_id, fp);
+        nvram.historyMarkCurrent(nvram.STATUS_CRASHED, build_id, fp);
         nvram.setBootStatus(nvram.STATUS_CRASHED);
         nvram.setCrashFp(fp);
     }

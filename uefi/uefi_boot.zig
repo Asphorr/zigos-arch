@@ -20,6 +20,9 @@ const kernel_image = @import("kernel_image.zig");
 const handoff = @import("handoff.zig");
 const FramebufferInfo = protocol.FramebufferInfo;
 
+/// Linked in by build.zig (buildIdObject), as in the kernel.
+extern const zigos_build_id: u64;
+
 // Output to serial COM1 (0x3F8) for debug — works before and after ExitBootServices
 fn serialPut(c: u8) void {
     // Wait for transmit buffer empty
@@ -368,8 +371,7 @@ pub fn main() uefi.Status {
     // build_id now; kernel will stamp `kernel_build_id` later. Mismatch
     // between the two on a single entry surfaces in About as build skew.
     {
-        const bo = @import("build_options");
-        nvram.historyPush(runtime_services, boot_mode, bo.build_id);
+        nvram.historyPush(runtime_services, boot_mode, zigos_build_id);
     }
 
     // --- 2. kernel.elf, into memory the firmware gives us ---
@@ -427,7 +429,7 @@ pub fn main() uefi.Status {
         .rsdp_addr = rsdp_addr,
         .boot_mode = boot_mode,
         .runtime_services_addr = @intFromPtr(runtime_services),
-        .bootloader_build_id = @import("build_options").build_id,
+        .bootloader_build_id = zigos_build_id,
         .cmdline_len = cmdline_bytes,
         .kernel_phys_offset = image.phys_offset,
         .boot_data_base = boot_data.base,

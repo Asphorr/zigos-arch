@@ -145,7 +145,7 @@ fn readAtLeast(fd: u32, out: []u8, want: usize, ticks: u32) usize {
 pub const Options = struct {
     /// Accept a self-signed server cert that is not in the trust store,
     /// without hostname or validity checks (what `curl -k` does). For a
-    /// development server; `httpsget -k` sets it, libc.tlsConnect does not.
+    /// development server: libc.tlsConnectInsecure sets it, `httpsget -k` asks.
     insecure_self_signed: bool = false,
 };
 

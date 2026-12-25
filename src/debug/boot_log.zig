@@ -109,8 +109,7 @@ inline fn s(c: Color, comptime fmt: []const u8, args: anytype) void {
 /// Extracted from banner() so it ends up as its own symbol — easier to
 /// verify the call actually fired by inspecting nm output.
 pub noinline fn printBootId() void {
-    const build_options = @import("build_options");
-    const build_id: u64 = build_options.build_id;
+    const build_id = @import("build_id.zig").get();
     const epoch = std.time.epoch;
     const es = epoch.EpochSeconds{ .secs = build_id };
     const year_day = es.getEpochDay().calculateYearDay();

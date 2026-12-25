@@ -177,7 +177,7 @@ fn kernelMain(boot_info: *const boot_info_mod.BootInfo) noreturn {
     // BOOTX64.efi or kernel.elf is stale on disk. We klog loudly but
     // don't halt — running stale-by-mistake is better than stuck-by-rule.
     {
-        const my_build_id = @import("build_options").build_id;
+        const my_build_id = @import("debug/build_id.zig").get();
         if (boot_info.bootloader_build_id != 0 and boot_info.bootloader_build_id != my_build_id) {
             serial.print("[boot] !!! BUILD ID MISMATCH !!!\n", .{});
             serial.print("[boot]   bootloader build_id = 0x{X:0>16}\n", .{boot_info.bootloader_build_id});
@@ -692,8 +692,8 @@ fn kernelMain(boot_info: *const boot_info_mod.BootInfo) noreturn {
     // path; uefi_nvram.init bailed if there's no RuntimeServices.
     {
         const nvram = @import("boot/uefi_nvram.zig");
-        const bo = @import("build_options");
-        nvram.historyMarkCurrent(nvram.STATUS_SUCCESS, bo.build_id, &.{});
+        const build_id = @import("debug/build_id.zig").get();
+        nvram.historyMarkCurrent(nvram.STATUS_SUCCESS, build_id, &.{});
         nvram.setBootStatus(nvram.STATUS_SUCCESS);
     }
 
@@ -835,7 +835,7 @@ pub fn panic(msg: []const u8, _: ?*std.builtin.StackTrace, ret_addr: ?usize) nor
     // crash-recovery hint on the next boot's menu becomes.
     {
         const nvram = @import("boot/uefi_nvram.zig");
-        const bo = @import("build_options");
+        const build_id = @import("debug/build_id.zig").get();
         // Cap msg to 240 bytes so there's room for the prefix and we stay
         // under the 256-byte NVRAM cap that uefi_nvram.setCrashFp enforces.
         var buf: [256]u8 = undefined;
@@ -847,7 +847,7 @@ pub fn panic(msg: []const u8, _: ?*std.builtin.StackTrace, ret_addr: ?usize) nor
         const fp = buf[0 .. prefix.len + msg_len];
         // Write to the ring first (canonical), then the legacy singletons
         // so the bootloader's pre-ring fallback also sees the crash.
-        nvram.historyMarkCurrent(nvram.STATUS_CRASHED, bo.build_id, fp);
+        nvram.historyMarkCurrent(nvram.STATUS_CRASHED, build_id, fp);
         nvram.setBootStatus(nvram.STATUS_CRASHED);
         nvram.setCrashFp(fp);
     }
@@ -1179,9 +1179,8 @@ fn acpidEntry() callconv(.c) noreturn {
 }
 
 fn verifyBuildId() void {
-    const build_options = @import("build_options");
     const vfs = @import("fs/vfs.zig");
-    const expected: u64 = build_options.build_id;
+    const expected: u64 = @import("debug/build_id.zig").get();
     var buf: [32]u8 align(4) = undefined;
     // Try ext2 root first (canonical post-migration), fall back to tarfs
     // so older images keep working during the transition.

@@ -1690,15 +1690,28 @@ pub fn tcpAccept(listener_fd: u32) ?u32 {
 // The client is in lib/tls: X25519 or P-256, ChaCha20-Poly1305 or AES-128-GCM,
 // RSA or ECDSA certificates, Mozilla's roots from /etc/ssl/cert.pem. It looks
 // just like the tcp* API but with handshake-blocking connect and encrypted
-// application data. A program that uses none of it carries none of it.
+// application data. It is a library of its own (lib/libtls.zig): a program
+// that uses none of it carries none of it.
 
-pub const tls = @import("tls/conn.zig");
+extern fn __tls_connect(ip: *const [4]u8, port: u16, sni: [*]const u8, sni_len: usize, insecure_self_signed: bool) i32;
+extern fn __tls_send(slot: u8, data: [*]const u8, len: usize) isize;
+extern fn __tls_recv(slot: u8, buf: [*]u8, len: usize) isize;
+extern fn __tls_close(slot: u8) void;
 
 /// Open a TLS 1.3 connection to `ip:port` with the given SNI hostname.
 /// Returns a slot id (0..3) or null on any failure; the reason is in the
 /// kernel log. Blocks for the full handshake.
 pub fn tlsConnect(ip: [4]u8, port: u16, sni: []const u8) ?u8 {
-    return tls.tlsConnect(ip, port, sni, .{});
+    const slot = __tls_connect(&ip, port, sni.ptr, sni.len, false);
+    return if (slot < 0) null else @intCast(slot);
+}
+
+/// tlsConnect to a server with a certificate of its own making: neither the
+/// name in it nor its dates nor who signed it is checked (what `curl -k`
+/// does). For a development server.
+pub fn tlsConnectInsecure(ip: [4]u8, port: u16, sni: []const u8) ?u8 {
+    const slot = __tls_connect(&ip, port, sni.ptr, sni.len, true);
+    return if (slot < 0) null else @intCast(slot);
 }
 
 /// Encrypt `data` and send it over the TLS conn. Returns bytes sent (=
@@ -1706,7 +1719,7 @@ pub fn tlsConnect(ip: [4]u8, port: u16, sni: []const u8) ?u8 {
 pub fn tlsSend(slot: u8, data: []const u8) ?usize {
     if (data.len == 0) return 0;
     if (data.len > 16 * 1024) return null;
-    const sent = tls.tlsSend(slot, data);
+    const sent = __tls_send(slot, data.ptr, data.len);
     return if (sent < 0) null else @intCast(sent);
 }
 
@@ -1718,13 +1731,13 @@ pub fn tlsSend(slot: u8, data: []const u8) ?usize {
 ///   null error (corrupt record, AEAD tag mismatch, etc.)
 pub fn tlsRecv(slot: u8, buf: []u8) ?usize {
     if (buf.len == 0) return 0;
-    const got = tls.tlsRecv(slot, buf);
+    const got = __tls_recv(slot, buf.ptr, buf.len);
     return if (got < 0) null else @intCast(got);
 }
 
 /// Send TLS close_notify alert + tear down TCP. Idempotent.
 pub fn tlsClose(slot: u8) void {
-    tls.tlsClose(slot);
+    __tls_close(slot);
 }
 
 // --- Process inspection ---

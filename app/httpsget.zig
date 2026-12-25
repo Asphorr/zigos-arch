@@ -94,7 +94,7 @@ export fn _start() linksection(".text.entry") callconv(.c) void {
     libc.printChar('\n');
 
     libc.print("Connecting + handshaking...\n");
-    const slot = libc.tls.tlsConnect(ip, port, sni, .{ .insecure_self_signed = insecure }) orelse {
+    const slot = (if (insecure) libc.tlsConnectInsecure(ip, port, sni) else libc.tlsConnect(ip, port, sni)) orelse {
         libc.print("\x1b[31mhttpsget: TLS connect failed\x1b[0m\n");
         libc.exit();
     };

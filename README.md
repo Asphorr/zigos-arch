@@ -52,6 +52,18 @@ scripts either add devices (nvdimm/pmem, USB-attached storage) or
 target degraded configurations (no IOMMU, SDL display, TCG-only) for
 bisecting host-side regressions.
 
+### The edit-and-test loop
+
+```sh
+zig build -Doptimize=ReleaseSafe -Dfast-kernel   # only the parts an edit reached
+```
+
+`-Dfast-kernel` splits the kernel into parts, compiles them side by side and
+keeps them in a cache (`tools/kernel_codegen.zig`). It needs libLLVM-20 on the
+build host. The result has line tables for debug information and no inlining
+from one part into another; a build without the option is the one to ship and
+to measure. `export ZIGOS_FAST_KERNEL=1` turns it on for the `run-*.sh` scripts.
+
 ### Linux programs and the self-build
 
 The Linux userland is not part of the repository; scripts in `tools/`

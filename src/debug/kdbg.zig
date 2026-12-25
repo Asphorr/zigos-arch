@@ -1467,8 +1467,7 @@ fn printPanicCallSite(rip: u64) void {
 }
 
 pub fn crashSummary(opts: AutopsyOpts) void {
-    const build_options = @import("build_options");
-    const build_id = build_options.build_id;
+    const build_id = @import("build_id.zig").get();
     const cpu_id: u32 = opts.cpu_id orelse @as(u32, @intCast(@import("../irq/apic.zig").getLapicId()));
 
     serial.print("\n[kdbg] ====== CRASH SUMMARY ======\n", .{});
