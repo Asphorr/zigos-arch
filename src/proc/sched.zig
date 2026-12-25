@@ -1065,9 +1065,11 @@ fn transition(pid: usize, from: ?State, new_state: State, ra: usize) bool {
     if (was_ready and !is_ready) rqLeave(pid);
     if (new_state == .zombie or new_state == .unused) wakelat.drop(pid);
     // A queued task never keeps a wait: the pickers skip one that has it.
-    // wake() clears it before its CAS, but a stale wake's CAS can land on
-    // a later sleep the task enrolled for since — ready, and never picked.
-    if (from_sleep and is_ready) clearWait(pcb);
+    // Those who claim one (futex, deadlines) have ended it before.
+    if (from_sleep and is_ready) {
+        pcb.futex_cut = inFutexWait(pcb);
+        clearWait(pcb);
+    }
     if (!was_ready and is_ready) {
         if (from_sleep and !pcb.is_idle) {
             const target = pcb.assigned_cpu;
@@ -3310,10 +3312,11 @@ pub fn blockOnFutexAt(obj: u64, addr: usize, word: *const volatile u32, val: u32
     if (deadline != 0 and process.tick_count >= deadline) return futexBackOut(pcb, cur, deadline, .timed_out);
 
     @import("sched_asm.zig").softYield(); // self-accounts the descheduled span
-    // Whoever readied us ended the wait; the claim only catches a wake()
-    // that got here first through clearWait.
-    _ = claimFutexWait(pcb);
+    // Whoever readied us ended the wait.
     disarmFutexDeadline(pcb, deadline);
+    // A FUTEX_WAKE has counted this waiter. A signal that came as well does
+    // not hide that: the wake would be lost to the others who wait.
+    if (!pcb.futex_cut and @atomicLoad(bool, &pcb.wake_pending, .acquire)) return .woke;
     if (hasPendingDeliverable(pcb)) return .signalled;
     // A waker sets wake_pending before it claims the wait; wakeExpired
     // claims it without.
@@ -3409,9 +3412,9 @@ pub fn wakeFutexAt(obj: u64, tgid: u8, addr: usize, max: u32) u32 {
 /// blocked in waitpid.
 pub fn wake(pid: u8) void {
     if (pid >= MAX_PROCS) return;
-    // Set wake_pending BEFORE clearing wait_kind / setStating .ready so a
-    // racing blockOn (running on the target's own CPU between its wait_kind
-    // store and its setState) can detect us via the re-check after setState.
+    // Set wake_pending BEFORE setStating .ready so a racing blockOn (running
+    // on the target's own CPU between its wait_kind store and its setState)
+    // can detect us via the re-check after setState.
     // Without this, the wake is silently lost and the task sleeps forever.
     // An exchange, not a store: the sleeper sets .sleeping with a locked CAS
     // and then reads wake_pending; we set wake_pending and then read its
@@ -3420,7 +3423,9 @@ pub fn wake(pid: u8) void {
     _ = @atomicRmw(bool, &process.procs[pid].wake_pending, .Xchg, true, .seq_cst);
     if (process.procs[pid].is_idle) kickIdleWaiter(process.procs[pid].idle_cpu);
     wakelat.hintWakeDefault(pid, .explicit);
-    clearWait(&process.procs[pid]);
+    // Its wait stays as it is until the CAS that ends it (transition clears
+    // both). This task may have been woken already and be in its next wait:
+    // cleared from here, that one had no waker left who would find it.
     // pipe.read / pipe.write park themselves with state=.sleeping so the
     // int $0x20 yield actually reschedules (idt's yielded_from_kernel check
     // requires state != .running). Flip back to .ready here so the next

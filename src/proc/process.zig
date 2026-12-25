@@ -541,6 +541,10 @@ pub const PCB = struct {
     // What backs the word of that wait when processes share its memory
     // (futex_addr is then the offset in it); 0 for a word in private memory.
     futex_obj: u64 = 0, // (a)
+    // The last .futex wait was still nobody's when the task was made ready: a
+    // signal's wake() ended it, not a FUTEX_WAKE that counted it. Written by
+    // sched.transition before the task can run, read by the task after.
+    futex_cut: bool = false,
     // Per-thread snapshot of `per_cpu_user_rsp[cpu]`. The syscall entry
     // stub stashes the user RSP into the per-CPU slot; if this thread is
     // preempted mid-syscall and another thread on the same CPU enters its
