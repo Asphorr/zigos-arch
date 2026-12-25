@@ -401,27 +401,23 @@ static void check_waits_cut_short(void) {
     CHECK(read(fds[0], &c, 1) == 1 && c == 'x' && seen_count == 1, "with SA_RESTART the read goes on after the handler");
     child_status(p);
 
-    // waitpid for a child that is still running.
+    // waitpid for a child that is still running: it ends once there is a
+    // byte for it.
     install(SIGUSR1, record, 0);
     pid_t slow = fork();
-    if (slow == 0) {
-        nap_ms(300);
-        _exit(6);
-    }
+    if (slow == 0) _exit(read(fds[0], &c, 1) == 1 ? 6 : 1);
     p = signal_me_later(SIGUSR1, 50, -1);
     errno = 0;
     CHECK(waitpid(slow, &st, 0) == -1 && errno == EINTR, "a handler cuts waitpid short");
     install(SIGUSR1, record, SA_RESTART);
     kill(me, SIGUSR1);
+    CHECK(write(fds[1], "x", 1) == 1, "the child may end");
     CHECK(waitpid(slow, &st, 0) == slow && WEXITSTATUS(st) == 6, "waitpid again reaps the child");
     child_status(p);
     slow = fork();
-    if (slow == 0) {
-        nap_ms(300);
-        _exit(7);
-    }
+    if (slow == 0) _exit(read(fds[0], &c, 1) == 1 ? 7 : 1);
     seen_count = 0;
-    p = signal_me_later(SIGUSR1, 50, -1);
+    p = signal_me_later(SIGUSR1, 50, fds[1]);
     CHECK(waitpid(slow, &st, 0) == slow && WEXITSTATUS(st) == 7 && seen_count == 1, "with SA_RESTART waitpid waits on");
     child_status(p);
 

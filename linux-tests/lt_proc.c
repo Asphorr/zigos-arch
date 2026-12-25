@@ -653,11 +653,14 @@ static void check_waits_across(void) {
 static void check_cpu_time(void) {
     struct timespec a, b;
     clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &a);
-    long long until = now_ms() + 300;
-    volatile unsigned long spin = 0;
-    while (now_ms() < until) spin++;
-    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &b);
-    long long used = (b.tv_sec - a.tv_sec) * 1000LL + (b.tv_nsec - a.tv_nsec) / 1000000;
+    // Until it was charged enough: a machine that stands still for a while
+    // charges nobody.
+    long long until = now_ms() + 5000, used;
+    do {
+        for (volatile int spin = 0; spin < 100000; spin++) {}
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &b);
+        used = (b.tv_sec - a.tv_sec) * 1000LL + (b.tv_nsec - a.tv_nsec) / 1000000;
+    } while (used < 100 && now_ms() < until);
     CHECK(used >= 100, "a busy loop is charged its CPU time");
 }
 
@@ -666,10 +669,14 @@ static void *nap_then_end(void *arg) {
     return NULL;
 }
 
+// Ends once it had `arg` ms of CPU time.
 static void *spin_then_end(void *arg) {
-    long long until = now_ms() + (long)arg;
-    volatile unsigned long spin = 0;
-    while (now_ms() < until) spin++;
+    long long until = now_ms() + 5000;
+    struct timespec t;
+    do {
+        for (volatile int spin = 0; spin < 100000; spin++) {}
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    } while (t.tv_sec * 1000LL + t.tv_nsec / 1000000 < (long)arg && now_ms() < until);
     return NULL;
 }
 
@@ -690,7 +697,7 @@ static void check_threaded(void) {
     pthread_join(th, NULL);
 
     long long before = cpu_ms();
-    CHECK(pthread_create(&th, NULL, spin_then_end, (void *)300L) == 0, "a thread that spins");
+    CHECK(pthread_create(&th, NULL, spin_then_end, (void *)150L) == 0, "a thread that spins");
     pthread_join(th, NULL);
     CHECK(cpu_ms() - before >= 100, "a thread that ended stays in the process's CPU time");
 
