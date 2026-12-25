@@ -1,9 +1,10 @@
 // lt_thread — Linux threads through musl's pthreads: clone, futex (wait,
 // wake, timeouts), the clear-tid word pthread_join waits on, TLS per thread,
 // one fd table for every thread, detached threads, thread churn, 90 threads
-// alive at once (pids past 64), and exit_group taking down threads that
-// sleep, spin or nanosleep. Exit 0 = every check passed, else the number of
-// the first failed check.
+// alive at once (pids past 64), pages that leave under a syscall, page faults
+// beside threads that unmap, FUTEX_WAKE beside signals, and exit_group taking
+// down threads that sleep, spin or nanosleep. Exit 0 = every check passed,
+// else the number of the first failed check.
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -477,6 +478,113 @@ static void check_pages_leaving(void) {
     munmap(leaving, LEAVING_LEN);
 }
 
+// --- Taking turns -------------------------------------------------------------
+
+#define TURN_PAGES 16
+#define TURN_LEN (TURN_PAGES * 4096)
+
+static char *turned;
+static atomic_int turns_over;
+
+static void *one_page_dropper(void *arg) {
+    for (long i = (long)arg; !atomic_load(&turns_over); i++) madvise(turned + i % TURN_PAGES * 4096, 4096, MADV_DONTNEED);
+    return NULL;
+}
+
+static void *pipe_drain(void *arg) {
+    static char sink[TURN_LEN];
+    while (read(*(int *)arg, sink, sizeof sink) > 0) {
+    }
+    return NULL;
+}
+
+// Three threads change the address space without a pause. The one that needs
+// its pages back gets them in between, however often they go, and the calls
+// that read them never answer EFAULT.
+static void check_turns(void) {
+    int p[2];
+    turned = mmap(NULL, TURN_LEN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int fd = open("/ltthread.turns", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    CHECK(turned != MAP_FAILED && fd >= 0 && pipe(p) == 0, "a buffer, a file and a pipe for the turns");
+    pthread_t drain, drop[3];
+    CHECK(pthread_create(&drain, NULL, pipe_drain, &p[0]) == 0, "pthread_create pipe_drain");
+    for (long i = 0; i < 3; i++) CHECK(pthread_create(&drop[i], NULL, one_page_dropper, (void *)(i * 5)) == 0, "pthread_create one_page_dropper");
+    struct timespec a, b;
+    int rounds = 0, bad = 0;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    do {
+        if (pwrite(fd, turned, TURN_LEN, 0) != TURN_LEN) bad++;
+        if (write(p[1], turned, TURN_LEN) != TURN_LEN) bad++;
+        rounds++;
+        clock_gettime(CLOCK_MONOTONIC, &b);
+    } while (ns_between(&a, &b) < 1000000000LL);
+    atomic_store(&turns_over, 1);
+    for (int i = 0; i < 3; i++) CHECK(pthread_join(drop[i], NULL) == 0, "pthread_join one_page_dropper");
+    close(p[1]);
+    CHECK(pthread_join(drain, NULL) == 0, "pthread_join pipe_drain");
+    CHECK(bad == 0, "writes of a buffer whose pages three threads keep dropping");
+    CHECK(rounds >= 30, "page faults get their turn beside threads that unmap all the time");
+    close(p[0]);
+    close(fd);
+    CHECK(unlink("/ltthread.turns") == 0, "unlink the turns' file");
+    munmap(turned, TURN_LEN);
+}
+
+// --- A wake and a signal at once ----------------------------------------------
+
+static atomic_int struck_word, struck_tid, strikes_over;
+static atomic_long struck_woken;
+
+static void struck(int sig) { (void)sig; }
+
+static void *struck_waiter(void *arg) {
+    (void)arg;
+    atomic_store(&struck_tid, (int)gettid_raw());
+    while (!atomic_load(&strikes_over)) {
+        if (futex(&struck_word, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, 0, NULL, 0) == 0) atomic_fetch_add(&struck_woken, 1);
+    }
+    return NULL;
+}
+
+static void *striker(void *arg) {
+    (void)arg;
+    while (!atomic_load(&strikes_over)) {
+        syscall(SYS_tgkill, getpid(), atomic_load(&struck_tid), SIGUSR1);
+        for (volatile int i = 0; i < 300; i++) {
+        }
+    }
+    return NULL;
+}
+
+// FUTEX_WAKE says how many it woke. A waiter it counted returns 0 even when a
+// signal hits it in the same moment: an EINTR would lose the wake to those
+// who wait beside it.
+static void check_wake_beside_signals(void) {
+    struct sigaction sa = {.sa_handler = struck}, old;
+    CHECK(sigaction(SIGUSR1, &sa, &old) == 0, "a handler for the strikes");
+    pthread_t w, k;
+    CHECK(pthread_create(&w, NULL, struck_waiter, NULL) == 0, "pthread_create struck_waiter");
+    while (atomic_load(&struck_tid) == 0) nap_ms(1);
+    CHECK(pthread_create(&k, NULL, striker, NULL) == 0, "pthread_create striker");
+    struct timespec a, b;
+    long counted = 0;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    do {
+        long r = futex(&struck_word, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, NULL, 0);
+        if (r > 0) counted += r;
+        for (volatile int i = 0; i < 200; i++) {
+        }
+        clock_gettime(CLOCK_MONOTONIC, &b);
+    } while (ns_between(&a, &b) < 1000000000LL);
+    atomic_store(&strikes_over, 1);
+    CHECK(pthread_join(k, NULL) == 0, "pthread_join striker");
+    atomic_store(&struck_word, 1);
+    counted += futex(&struck_word, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, NULL, 0);
+    CHECK(pthread_join(w, NULL) == 0, "pthread_join struck_waiter");
+    CHECK(counted > 0 && atomic_load(&struck_woken) >= counted, "every wake FUTEX_WAKE counts comes back from a FUTEX_WAIT");
+    CHECK(sigaction(SIGUSR1, &old, NULL) == 0, "the old handler back");
+}
+
 // --- exit_group with live peers ---------------------------------------------
 
 static void *sleeper(void *arg) {
@@ -508,6 +616,8 @@ int main(void) {
     check_crowd();
     check_fork_beside_writers();
     check_pages_leaving();
+    check_turns();
+    check_wake_beside_signals();
 
     // Returning from main is exit_group: these must go with the process.
     pthread_t t;
