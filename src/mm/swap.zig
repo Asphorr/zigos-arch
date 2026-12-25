@@ -774,12 +774,14 @@ pub fn swapInFrame(pte_ptr: *u64, va: usize, flags: u64, space: Space) bool {
         // more spot those sweeps missed.
         return true;
     }
+    // Before the unpin too: the entry names the slot no more, only this
+    // frame does, and a kill would leave it taken for good.
+    freeSlot(slot);
     spinlock.unpinPreemption(pin_in);
     trace("swapIn CAS_WON shootdown va=0x{X}", .{va});
     // Flush peers and this CPU so the freshly-installed frame is visible
     // at once on the faulting CPU.
     tlb.flushPage(.{ .space = space }, va);
-    freeSlot(slot);
     trace("swapIn DONE", .{});
     const in_n = @atomicRmw(u64, &pages_in, .Add, 1, .monotonic) + 1;
     if (in_n == 1 or in_n % 4096 == 0)
