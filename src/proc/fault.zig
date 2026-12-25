@@ -138,32 +138,12 @@ fn mapShmPageReclaiming(pd: [*]align(4096) u64, lead: *PCB, r: process.LazyRegio
     return res;
 }
 
-/// Walk PML4→PT for `va` and return a writable pointer to its 4 KB PTE,
-/// or null if the path is missing or the address is covered by a huge page.
-/// Used by the COW handler to mutate the PTE in place after copying.
-fn findUserPte(pml4: [*]align(4096) u64, va: usize) ?*u64 {
-    const paging = @import("../mm/paging.zig");
-    const PRESENT_F: u64 = 1;
-    const PAGE_SIZE_F: u64 = 1 << 7;
-    const MASK: u64 = 0x000FFFFFFFFFF000;
-
-    if (pml4[(va >> 39) & 0x1FF] & PRESENT_F == 0) return null;
-    const pdpt: [*]u64 = @ptrFromInt(paging.physToVirt(pml4[(va >> 39) & 0x1FF] & MASK));
-    const pdpte = pdpt[(va >> 30) & 0x1FF];
-    if (pdpte & PRESENT_F == 0 or pdpte & PAGE_SIZE_F != 0) return null;
-    const pd: [*]u64 = @ptrFromInt(paging.physToVirt(pdpte & MASK));
-    const pde = pd[(va >> 21) & 0x1FF];
-    if (pde & PRESENT_F == 0 or pde & PAGE_SIZE_F != 0) return null;
-    const pt: [*]u64 = @ptrFromInt(paging.physToVirt(pde & MASK));
-    return &pt[(va >> 12) & 0x1FF];
-}
-
 /// The page at `cr2` is one handleCowFault copies: when it declined all the
 /// same, only a frame was missing.
 fn cowLacksFrame(pml4: [*]align(4096) u64, lead: *PCB, cr2: usize) bool {
     const paging = @import("../mm/paging.zig");
     const va_aligned = cr2 & ~@as(usize, 0xFFF);
-    const pte = (findUserPte(pml4, va_aligned) orelse return false).*;
+    const pte = (vmm.userPtePtr(pml4, va_aligned) orelse return false).*;
     if (pte & paging.PRESENT == 0 or pte & paging.COW == 0) return false;
     if (lead.regions.find(va_aligned)) |rp| {
         if (rp.prot & process.PROT_WRITE == 0) return false;
@@ -342,7 +322,7 @@ fn residentPages(lead: *PCB, nr: u32) usize {
 fn handleCowFault(pml4: [*]align(4096) u64, lead: *PCB, cr2: usize) bool {
     const paging = @import("../mm/paging.zig");
     const va_aligned = cr2 & ~@as(usize, 0xFFF);
-    const pte_p = findUserPte(pml4, va_aligned) orelse return false;
+    const pte_p = vmm.userPtePtr(pml4, va_aligned) orelse return false;
     const pte = pte_p.*;
     if (pte & paging.COW == 0) return false;
     // mprotect keeps COW on a page it makes read-only (so a later PROT_WRITE
@@ -724,7 +704,7 @@ pub fn handleKernelUserFault(cr2: usize, error_code: u64, saved_rflags: u64, sav
         var attempt: u8 = 0;
         while (attempt < 10) : (attempt += 1) {
             breakCow(pd, lead, page);
-            const pte = if (findUserPte(pd, page)) |pte_ptr| pte_ptr.* else 0;
+            const pte = if (vmm.userPtePtr(pd, page)) |pte_ptr| pte_ptr.* else 0;
             resolved = pte & user_rw == user_rw;
             if (resolved or !cowLacksFrame(pd, lead, page)) break;
             // Still copy-on-write: no frame for the copy. Shed cache pages
@@ -1083,7 +1063,7 @@ fn resolveFault(cur: usize, pcb: *PCB, pd: [*]align(4096) u64, lead: *PCB, cr2: 
         // at 255. Returning false routes to the #PF→SIGSEGV path (idt/
         // exception.zig, si_code SEGV_ACCERR) — the correct answer for writing
         // read-only memory.
-        if (findUserPte(pd, cr2 & ~@as(usize, 0xFFF))) |pte_ptr| {
+        if (vmm.userPtePtr(pd, cr2 & ~@as(usize, 0xFFF))) |pte_ptr| {
             const pte = pte_ptr.*;
             if ((pte & paging.PRESENT) != 0 and (pte & paging.READ_WRITE) == 0) return .unhandled;
             // Already writable: a stale read-only entry, left on this CPU when
@@ -1120,7 +1100,7 @@ fn resolveFault(cur: usize, pcb: *PCB, pd: [*]align(4096) u64, lead: *PCB, cr2: 
     // stale entry on this CPU; the rest is refused (a fetch from an NX page,
     // a reserved-bit or PK fault).
     if (error_code & 1 != 0) {
-        if (findUserPte(pd, va_aligned)) |pte_ptr| {
+        if (vmm.userPtePtr(pd, va_aligned)) |pte_ptr| {
             const pte = @atomicLoad(u64, pte_ptr, .acquire);
             if (pte & paging.PRESENT != 0) {
                 const plain = error_code & 0xFFFF & ~@as(u64, 0x17) == 0;
@@ -1533,7 +1513,7 @@ fn breakCow(pd: [*]align(4096) u64, lead: *PCB, p: usize) void {
     var tries: u8 = 0;
     while (tries < 4) : (tries += 1) {
         _ = handleCowFault(pd, lead, p);
-        const pte_ptr = findUserPte(pd, p) orelse return;
+        const pte_ptr = vmm.userPtePtr(pd, p) orelse return;
         if (pte_ptr.* & paging.COW == 0) return;
     }
 }
@@ -1550,11 +1530,11 @@ fn ensureUserRangeFor(owner_pcb: *process.PCB, va: usize, len: usize, need_write
         if (vmm.resolveUserPhys(pd, p) != null) {
             // Parked by PROT_NONE: not the kernel's to touch for the
             // program either.
-            const leaf = findUserPte(pd, p) orelse return false;
+            const leaf = vmm.userPtePtr(pd, p) orelse return false;
             if (leaf.* & paging.USER == 0) return false;
             if (need_write) {
                 breakCow(pd, lead, p);
-                const pte_ptr = findUserPte(pd, p) orelse return false;
+                const pte_ptr = vmm.userPtePtr(pd, p) orelse return false;
                 if (pte_ptr.* & paging.READ_WRITE == 0) return false;
                 // A peer thread's promote flushed only its own CPU; this one
                 // may still hold the read-only entry, and the caller's kernel
@@ -1596,7 +1576,7 @@ fn ensureUserRangeFor(owner_pcb: *process.PCB, va: usize, len: usize, need_write
             // text/rodata, PROT_READ mmap) stays read-only, and the caller's
             // write would kernel-mode #PF into it.
             if (need_write) {
-                const pte_ptr = findUserPte(pd, p) orelse return false;
+                const pte_ptr = vmm.userPtePtr(pd, p) orelse return false;
                 if (pte_ptr.* & paging.READ_WRITE == 0) return false;
             }
         }
@@ -1604,34 +1584,10 @@ fn ensureUserRangeFor(owner_pcb: *process.PCB, va: usize, len: usize, need_write
     return true;
 }
 
-/// Walk PML4→PDPT→PD→PT and report whether `va` resolves through a 4K PTE
-/// with the USER bit set (i.e. an honest per-process mapping). Returns false
-/// if the address falls through an inherited 2MB / 1GB page or isn't mapped.
+/// Whether a page is present at `va` and the program may touch it: not one
+/// PROT_NONE has parked.
 fn pageHasRealMapping(pml4: [*]align(4096) u64, va: usize) bool {
-    const PRESENT: u64 = 1;
-    const USER: u64 = 1 << 2;
-    const PAGE_SIZE_FLAG: u64 = 1 << 7;
-    const MASK: u64 = 0x000FFFFFFFFFF000;
     const paging = @import("../mm/paging.zig");
-
-    const pml4_idx = (va >> 39) & 0x1FF;
-    const e1 = pml4[pml4_idx];
-    if (e1 & PRESENT == 0) return false;
-    const pdpt: [*]const u64 = @ptrFromInt(paging.physToVirt(e1 & MASK));
-
-    const pdpt_idx = (va >> 30) & 0x1FF;
-    const e2 = pdpt[pdpt_idx];
-    if (e2 & PRESENT == 0) return false;
-    if (e2 & PAGE_SIZE_FLAG != 0) return false; // 1GB page — inherited
-    const pd: [*]const u64 = @ptrFromInt(paging.physToVirt(e2 & MASK));
-
-    const pd_idx = (va >> 21) & 0x1FF;
-    const e3 = pd[pd_idx];
-    if (e3 & PRESENT == 0) return false;
-    if (e3 & PAGE_SIZE_FLAG != 0) return false; // 2MB page — inherited
-    const pt: [*]const u64 = @ptrFromInt(paging.physToVirt(e3 & MASK));
-
-    const pt_idx = (va >> 12) & 0x1FF;
-    const e4 = pt[pt_idx];
-    return (e4 & PRESENT != 0) and (e4 & USER != 0);
+    const pte = (vmm.userPtePtr(pml4, va) orelse return false).*;
+    return pte & paging.PRESENT != 0 and pte & paging.USER != 0;
 }

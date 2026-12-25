@@ -105,9 +105,8 @@ pub const LINUX_MMAP_FLOOR: u64 = 0x100000000; // 4 GB
 pub const LINUX_STACK_RESERVE: u64 = 0x10000000; // 256 MB
 
 /// Data/stack/code ceiling (exclusive) for every process: mapUserPage rejects
-/// >= this. Exactly PML4[0]'s 512 GB — the user page-table walkers
-/// (vmm.destroyAddressSpace, cloneAddressSpace, forEachUserPage, the
-/// empty-table cascade in unmapUserRange) only walk that slot.
+/// >= this. Exactly PML4[0]'s 512 GB: user_tables.Spans, which fork, teardown
+/// and the page counts go by, walks that slot only.
 pub const USER_SPACE_END: u64 = 0x80_0000_0000; // 512 GB
 
 // ── Comptime verification ──────────────────────────────────────────────────

@@ -359,7 +359,7 @@ inline fn pmmCanaryCheck(phys: usize, callsite: []const u8, alloc_ra: usize) voi
             }
         }
         if (!found) serial.print("[pmm-canary]   no freer event in ring for this phys (rotated out)\n", .{});
-        @import("vmm.zig").reportUafFrame(phys);
+        @import("../debug/unmap_trace.zig").report(phys);
     }
 }
 
@@ -1216,7 +1216,7 @@ fn quarantineCheck(s: QuarSlot) void {
         s.phys, bad, first * 8, page[first], page[@min(first + 1, 511)], page[@min(first + 2, 511)], page[@min(first + 3, 511)],
     });
     if (symbols.resolveKernel(s.ra)) |r| serial.print("{s}+0x{X}\n", .{ r.name, r.offset }) else serial.print("0x{X}\n", .{s.ra});
-    @import("vmm.zig").reportUafFrame(s.phys);
+    @import("../debug/unmap_trace.zig").report(s.phys);
 }
 
 /// Free `count` contiguous frames starting at phys_addr. Single lock acquisition,

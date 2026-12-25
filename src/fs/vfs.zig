@@ -796,7 +796,7 @@ pub fn reportCacheCorruption() void {
         } else {
             serial.print("[pc-verify]   no free of this frame in the ring\n", .{});
         }
-        @import("../mm/vmm.zig").reportUafFrame(fp);
+        @import("../debug/unmap_trace.zig").report(fp);
     }
 }
 

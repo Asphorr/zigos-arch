@@ -1,0 +1,1 @@
+pub const VMALLOC_BASE: usize = 0xFFFF810000000000;

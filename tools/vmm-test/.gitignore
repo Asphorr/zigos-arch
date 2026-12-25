@@ -1,0 +1,3 @@
+# Put together by run.sh: the live sources and the stubs. Not source of
+# truth - never commit it.
+src/

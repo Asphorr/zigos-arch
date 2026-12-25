@@ -1314,10 +1314,10 @@ fn copyToMappedPages(pd: [*]align(4096) u64, virt_start: usize, src: [*]const u8
     var offset: usize = 0;
     while (offset < len) {
         const virt = virt_start + offset;
-        const phys = resolvePhys(pd, virt) orelse return;
+        const phys = vmm.resolveUserPhys(pd, virt) orelse return;
         const page_offset = virt & (PAGE_SIZE - 1);
         const chunk = @min(PAGE_SIZE - page_offset, len - offset);
-        const dest: [*]u8 = @ptrFromInt(paging.physToVirt(phys + page_offset));
+        const dest = phys.add(page_offset).toVirt().ptr([*]u8);
         @memcpy(dest[0..chunk], src[offset..][0..chunk]);
         offset += chunk;
     }
@@ -1328,47 +1328,13 @@ fn zeroMappedPages(pd: [*]align(4096) u64, virt_start: usize, len: usize) void {
     var offset: usize = 0;
     while (offset < len) {
         const virt = virt_start + offset;
-        const phys = resolvePhys(pd, virt) orelse return;
+        const phys = vmm.resolveUserPhys(pd, virt) orelse return;
         const page_offset = virt & (PAGE_SIZE - 1);
         const chunk = @min(PAGE_SIZE - page_offset, len - offset);
-        const dest: [*]u8 = @ptrFromInt(paging.physToVirt(phys + page_offset));
+        const dest = phys.add(page_offset).toVirt().ptr([*]u8);
         @memset(dest[0..chunk], 0);
         offset += chunk;
     }
-}
-
-/// Resolve virtual address to physical address using 4-level page tables (PML4→PDPT→PD→PT).
-pub fn resolvePhys(pml4: [*]align(4096) u64, virt: usize) ?usize {
-    const MASK: u64 = 0x000FFFFFFFFFF000;
-    const v: u64 = @intCast(virt);
-
-    // PML4 → PDPT
-    const pml4_idx = (v >> 39) & 0x1FF;
-    const pml4e = pml4[pml4_idx];
-    if (pml4e & 1 == 0) return null;
-    const pdpt: [*]const u64 = @ptrFromInt(paging.physToVirt(pml4e & MASK));
-
-    // PDPT → PD
-    const pdpt_idx = (v >> 30) & 0x1FF;
-    const pdpte = pdpt[pdpt_idx];
-    if (pdpte & 1 == 0) return null;
-    const pd: [*]const u64 = @ptrFromInt(paging.physToVirt(pdpte & MASK));
-
-    // PD → PT (check for 2MB page)
-    const pd_idx = (v >> 21) & 0x1FF;
-    const pde = pd[pd_idx];
-    if (pde & 1 == 0) return null;
-    if (pde & 0x80 != 0) {
-        // 2MB page
-        return @intCast((pde & MASK) + (v & 0x1FFFFF));
-    }
-    const pt: [*]const u64 = @ptrFromInt(paging.physToVirt(pde & MASK));
-
-    // PT → physical page
-    const pt_idx = (v >> 12) & 0x1FF;
-    const pte = pt[pt_idx];
-    if (pte & 1 == 0) return null;
-    return @intCast(pte & MASK);
 }
 
 // (enterUserMode / returnToKernel / returnToKernelHere removed.
