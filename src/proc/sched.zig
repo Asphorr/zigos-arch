@@ -292,9 +292,13 @@ pub fn assignInitialCpu(pid: usize) void {
 /// dead/already-there pids.
 ///
 /// If pid is .ready (in the source rq), it's removed and pushed to the
-/// target rq's matching priority queue. For other states (.running,
-/// .sleeping, .loading), only assigned_cpu is updated — the next
-/// state→.ready transition will rqEnter on the new cpu.
+/// target rq's matching priority queue. For .sleeping and .loading only
+/// assigned_cpu is updated — the next state→.ready transition will rqEnter
+/// on the new cpu. A .running task stays where it is.
+///
+/// Runs under the task's setstate lock: a claim in progress on another CPU
+/// (schedule) sees the task where it was or where it goes, not in between.
+/// The caller holds neither that lock nor a runqueue's.
 ///
 /// Returns true on a state-affecting move, false otherwise.
 pub fn migrate(pid: u8, new_cpu: u8) bool {
@@ -308,6 +312,8 @@ pub fn migrate(pid: u8, new_cpu: u8) bool {
     // balancer respects pinning, but sysSetAffinity sets pinned_cpu first
     // and then calls migrate() to move the task to its pin.
     if (pcb.pinned_cpu != 0xFF and pcb.pinned_cpu != new_cpu) return false;
+    const ss_flags = setstate_locks[pid].acquireIrqSave();
+    defer setstate_locks[pid].releaseIrqRestore(ss_flags);
     const old_cpu = pcb.assigned_cpu;
     if (old_cpu == new_cpu) return false;
     if (old_cpu == 0xFF or old_cpu >= smp.MAX_CPUS) return false;
@@ -330,6 +336,8 @@ pub fn migrate(pid: u8, new_cpu: u8) bool {
     const state_byte = @atomicLoad(u8, @as(*const u8, @ptrCast(&pcb.state)), .acquire);
     if (state_byte == @intFromEnum(State.unused) or
         state_byte == @intFromEnum(State.zombie)) return false;
+    // Claimed, and on its way onto the CPU that claimed it.
+    if (state_byte == @intFromEnum(State.running)) return false;
 
     // Cross-CPU dispatch race fix (task #713). Refuse migration if any CPU
     // still has `pid` as `current_pid` — that CPU may be mid-schedule,
@@ -446,16 +454,25 @@ pub fn setAffinity(pid: u8, cpu_id: u8) bool {
     // old_cpu == new_cpu. Stomping assigned_cpu here would make migrate
     // a no-op; the pid would stay in its real (old) rq with assigned_cpu
     // pointing at the new (uninhabited-by-it) CPU. For .ready, migrate
-    // itself updates assigned_cpu under both rq locks. For other states
-    // there's no rq membership to move — write directly after the branch.
-    const state_byte = @atomicLoad(u8, @as(*const u8, @ptrCast(&pcb.state)), .acquire);
-    if (state_byte == @intFromEnum(State.ready)) {
-        _ = migrate(pid, cpu_id);
-    } else if (state_byte == @intFromEnum(State.running)) {
-        pcb.assigned_cpu = cpu_id;
+    // itself updates assigned_cpu under both rq locks.
+    // The state holds still under the setstate lock.
+    const state: State = while (true) {
+        const f = setstate_locks[pid].acquireIrqSave();
+        const now = pcb.state;
+        // Not .ready: no rq membership to move. The next →.ready transition
+        // (the demote in schedule, a wake) enters the new CPU's queue.
+        if (now != .ready) pcb.assigned_cpu = cpu_id;
+        setstate_locks[pid].releaseIrqRestore(f);
+        if (now != .ready) break now;
+        if (pcb.assigned_cpu == cpu_id or migrate(pid, cpu_id)) return true;
+        // Refused while its last CPU is switching away from it: again. Or
+        // another thread has pinned it elsewhere since, and that stands.
+        if (pcb.pinned_cpu != cpu_id) return true;
+        std.atomic.spinLoopHint();
+    };
+    if (state == .running) {
         // pid is dispatched somewhere — find that CPU and IPI it so its
-        // schedule runs sooner. The prev demote in schedule will see the
-        // updated assigned_cpu via setState→rqEnter.
+        // schedule runs sooner.
         for (&smp.cpus) |*c| {
             if (!c.alive) continue;
             if (c.cpu_id == cpu_id) continue;
@@ -469,11 +486,6 @@ pub fn setAffinity(pid: u8, cpu_id: u8) bool {
                 }
             }
         }
-    } else {
-        // .sleeping / .loading / .zombie / .unused — no rq membership to
-        // move, no IPI to send. Write assigned_cpu directly so the next
-        // state→.ready transition's rqEnter lands on the new CPU.
-        pcb.assigned_cpu = cpu_id;
     }
     return true;
 }
@@ -1551,6 +1563,16 @@ pub fn consumeGatedPickSkip(cpu_id: u8) bool {
     return true;
 }
 
+/// Another CPU is still on `pid`'s kernel stack: it runs the task, or has not
+/// finished saving it. Exact for a .ready task under its setstate lock, a
+/// hint without (PCB.on_cpu).
+fn heldByOtherCpu(pid: usize, my_id: u8) bool {
+    return @atomicLoad(bool, &process.procs[pid].on_cpu, .acquire) and process.procs[pid].last_cpu != my_id;
+}
+
+/// Picks refused at the claim because the task had been elsewhere since.
+var stale_picks: u32 = 0;
+
 /// Linear scan of a single priority queue picking the pid with the
 /// smallest `vruntime`, skipping any that are doomed (exit_requested),
 /// blocked (wait_kind != .none), or match `exclude_pid`. Returns null
@@ -1583,9 +1605,8 @@ fn pickMinVruntime(q: *const runqueue.PriQueue, exclude_pid: ?u8) ?u8 {
         // going idle over a gated pid can't tickless-stretch 100ms —
         // per-CPU latch instead of the global deadline cache because APs
         // deliberately ignore that cache (deadlines are BSP work).
-        if (@atomicLoad(bool, &process.procs[pid].on_cpu, .acquire) and
-            process.procs[pid].last_cpu != my_id)
-        {
+        // Only a filter: schedule() asks again when it claims the pick.
+        if (heldByOtherCpu(pid, my_id)) {
             if (my_id < smp.MAX_CPUS) gated_pick_skip[my_id] = true;
             continue;
         }
@@ -2032,6 +2053,18 @@ pub fn schedule() void {
         // .running→.sleeping skips rqLeave (was_ready=false), pinning
         // cand in rq as .sleeping forever. Caught 2026-05-19 by audit.
         const ss_flags = setstate_locks[cand].acquireIrqSave();
+        // The pick is some time old: rq.lock was let go, and a host pause here
+        // lasts milliseconds. Another CPU may have taken the task over, run it
+        // and had it woken again, so that it is .ready as it was, but on that
+        // CPU's queue, perhaps with that CPU still on its kernel stack. The
+        // CAS below can't tell. Under this lock neither changes: the state
+        // is written and the task is moved between queues only with it held.
+        if (process.procs[cand].assigned_cpu != cpu.cpu_id or heldByOtherCpu(cand, cpu.cpu_id)) {
+            setstate_locks[cand].releaseIrqRestore(ss_flags);
+            const n = @atomicRmw(u32, &stale_picks, .Add, 1, .monotonic) + 1;
+            if (n & (n - 1) == 0) debug.klog("[sched] pid={d} was elsewhere since cpu{d} picked it, picked again ({d} so far)\n", .{ cand, cpu.cpu_id, n });
+            continue;
+        }
         // dispatching_in_pid bracket: declare intent to flip cand to
         // .running BEFORE the CAS, so any cross-CPU pcb_invariants scan
         // that observes state==.running sees a non-empty bracket and
