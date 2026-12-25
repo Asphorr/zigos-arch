@@ -2,8 +2,8 @@
 // compositor records changed regions; the dispatcher at end-of-frame
 // flushes only those regions to the host instead of the whole screen.
 //
-// Algorithm: divide the screen into a fixed 64×64 tile grid (30 × 17
-// at 1080p; smaller resolutions ignore the unused tiles). `add(rect)`
+// Algorithm: divide the screen into a grid of 64×64 tiles (30 × 17 of
+// them at 1080p; a smaller screen leaves the rest unused). `add(rect)`
 // sets the dirty bit for every tile the rect overlaps — O(tiles), no
 // rect-list math, no overlap tests, no merge cascades. At iterate
 // time, the bitmap is converted to coalesced rectangles: per row,
@@ -27,18 +27,18 @@
 const std = @import("std");
 const gfx = @import("../gfx.zig");
 
-// Tile geometry. Sized statically for 1920×1080 (rounded up to a
-// multiple of 64 → 1920×1088) so the grid covers max resolution with
-// one fixed allocation. At lower resolutions some tiles are simply
-// never set; iteration stops at gfx.screen_h.
+// Tile geometry. One fixed grid for every screen the boot loader may pick:
+// its limit is on the area (1920×1080), so 1600×1200 and a panel standing on
+// its side, 1080×1920, are as good to it as 1080p. A screen that is larger
+// still is repainted whole, see `add`.
 pub const TILE_W: u32 = 64;
 pub const TILE_H: u32 = 64;
-const SCREEN_MAX_W: u32 = 1920;
-const SCREEN_MAX_H: u32 = 1088; // 17 × 64 — covers 1080p with one row of overhang
-const TILES_X: u32 = SCREEN_MAX_W / TILE_W; // 30
-const TILES_Y: u32 = SCREEN_MAX_H / TILE_H; // 17
-const TOTAL_TILES: u32 = TILES_X * TILES_Y; // 510
-const TILE_WORDS: u32 = (TOTAL_TILES + 63) / 64; // 8
+const GRID_W: u32 = 2560;
+const GRID_H: u32 = 1920;
+const TILES_X: u32 = GRID_W / TILE_W; // 40
+const TILES_Y: u32 = GRID_H / TILE_H; // 30
+const TOTAL_TILES: u32 = TILES_X * TILES_Y; // 1200
+const TILE_WORDS: u32 = (TOTAL_TILES + 63) / 64; // 19
 // Max non-adjacent dirty runs per row: alternating set/clear → ceil(TILES_X/2).
 // +1 slack for safety.
 const ACTIVE_CAP: u32 = TILES_X / 2 + 2;
@@ -71,6 +71,8 @@ pub fn add(x: u32, y: u32, w: u32, h: u32) void {
     if (full) return;
     if (w == 0 or h == 0) return;
     if (x >= gfx.screen_w or y >= gfx.screen_h) return;
+    // Part of the screen has no tiles: what changed there could not be told.
+    if (gfx.screen_w > GRID_W or gfx.screen_h > GRID_H) return markFull();
     rects_built = false;
 
     // Clamp rect to screen, then compute tile range.
@@ -78,8 +80,8 @@ pub fn add(x: u32, y: u32, w: u32, h: u32) void {
     const eff_h = @min(h, gfx.screen_h - y);
     const tx0 = x / TILE_W;
     const ty0 = y / TILE_H;
-    const tx1 = @min((x + eff_w - 1) / TILE_W, TILES_X - 1);
-    const ty1 = @min((y + eff_h - 1) / TILE_H, TILES_Y - 1);
+    const tx1 = (x + eff_w - 1) / TILE_W;
+    const ty1 = (y + eff_h - 1) / TILE_H;
 
     var ty = ty0;
     while (ty <= ty1) : (ty += 1) {
@@ -105,7 +107,10 @@ pub fn isFull() bool {
     return full;
 }
 
+/// How many rects there are. 0 when the whole screen is dirty: the ones
+/// added before `markFull` are not all there is to flush.
 pub fn rectCount() u8 {
+    if (full) return 0;
     if (!rects_built) buildRects();
     return rect_count;
 }
