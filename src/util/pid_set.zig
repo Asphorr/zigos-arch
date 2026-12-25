@@ -38,6 +38,14 @@ pub const PidSet = struct {
         for (&self.words) |*w| any |= w.*;
         return any == 0;
     }
+
+    /// Everyone in `from` is here now, and there no longer.
+    pub fn take(self: *PidSet, from: *PidSet) void {
+        for (&self.words, &from.words) |*to, *w| {
+            to.* |= w.*;
+            w.* = 0;
+        }
+    }
 };
 
 pub const AtomicPidSet = struct {
