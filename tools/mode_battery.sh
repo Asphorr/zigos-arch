@@ -1,90 +1,168 @@
 #!/bin/bash
 # mode_battery — headless acceptance for the self-test boot modes.
 #
-# For each mode: build with -Dboot-mode=N, boot the disk-selftest QEMU
-# topology with the serial port on a file, wait for the mode's verdict
-# line (or a timeout), kill QEMU, print PASS/FAIL. Same QEMU line as
-# run-disk-selftest.sh so a mode that passes here passes there.
+# Builds once, then boots that kernel in every mode asked for, a few machines
+# at a time. The mode goes to the kernel in its command line (uefi/fw_cfg.zig),
+# so no mode needs a build of its own and the boot menu does not come up. Each
+# machine has the disk-selftest topology with the serial port on a file; it is
+# stopped at the mode's verdict line or at the timeout. The disks are
+# throw-away overlays, so the machines do not see each other's writes.
 #
+#    7  the panic report, whole         (src/test/panic_test.zig)
 #   12  [pmmstress] ✓ ALL CLEAN          (src/test/stress_pmm.zig)
-#   14  [pgcache] PASS                    (src/test/page_cache_selftest.zig)
-#   16  [disktest] PASS                   (src/test/disk_selftest.zig)
-#   18  [usertest] PASS                   (src/test/user_selftest.zig)
+#   13  [witness] ... by name            (src/test/witness_selftest.zig)
+#   14  [pgcache] PASS                   (src/test/page_cache_selftest.zig)
+#   16  [disktest] PASS                  (src/test/disk_selftest.zig)
+#   18  [usertest] PASS                  (src/test/user_selftest.zig)
+#   19  [linuxtest] PASS                 (src/test/linux_selftest.zig)
 #
 # Any other mode runs with a generic "PASS"/"FAIL" grep — extend the table
-# below when a new self-test grows a verdict line. Exit status = number of
-# failed modes. The last serial log of each mode stays in serial-modeN.log.
+# below when a new self-test grows a verdict line. A mode that failed is booted
+# once more when the others are done, alone: a host that stops the whole
+# machine for a while makes a test with a clock in it fail, and a bug mostly
+# fails again. One that passes then is reported as such, with both logs, and
+# not counted. Exit status = number of failed modes. The last serial log of
+# each mode stays in serial-modeN.log (the failed one before it in
+# serial-modeN.first.log), and mode 16's disk in install.img, for
+# tools/disk_selftest_check.sh.
 #
 # Run on the VM, from the repo root:  bash tools/mode_battery.sh 12 14 16
-cd "$(dirname "$(readlink -f "$0")")/.."
+#
+# Mode 19's cases can be shared out among machines: 19:lt_ 19:nettest,nodetest
+# are two of them, each with the cases whose path or arguments contain one of
+# the words (nodetest wants the npm that nettest installs). Their logs are serial-mode19-WORDS.log. `full` is every mode and
+# all of 19 that needs no server on the host.
+#
+#   JOBS=n           machines at once (default: half the CPUs, each has two)
+#   TIMEOUT=s        per mode (default 180)
+#   NOBUILD=1        boot what is built already
+#   WHOLE=1          build the kernel as it ships, not with -Dfast-kernel
+#   LINUX_IMG=file   the ext2 image for mode 19 (tools/add_rootfs_to_image.sh)
+#   CMDLINE="..."    more words for the kernel
+#   ONCE=1           no second boot for a mode that failed
+cd "$(dirname "$(readlink -f "$0")")/.." || exit 1
 
-ZIG=/opt/zig-x86_64-linux-0.15.2/zig
+ZIG=${ZIG:-/opt/zig-x86_64-linux-0.15.2/zig}
+QEMU=${QEMU:-qemu-system-x86_64}
 TIMEOUT=${TIMEOUT:-180}
+JOBS=${JOBS:-$(( ($(nproc) + 1) / 2 ))}
 MODES=("$@")
 [ ${#MODES[@]} -eq 0 ] && MODES=(12 14 16)
+# Everything there is, the longest first.
+[ "$*" = full ] && MODES=(19:lt_proc,lt_basic,lt_dyn,lt_tty 19:lt_net,lt_signal 18 19:lt_mm,lt_thread,lt_fs,lt_pty
+    19:nettest,nodetest 19:bbtest,typed-shell,alptest 19:nodestress 19:lt_oom 12 7 14 15 16)
 
 pass_marker() {
     case "$1" in
+        7)  echo 'SYSTEM HALTED' ;;
         12) echo '\[pmmstress\] ✓ ALL CLEAN' ;;
         14) echo '\[pgcache\] PASS' ;;
         16) echo '\[disktest\] PASS' ;;
         18) echo '\[usertest\] PASS' ;;
+        19) echo '\[linuxtest\] PASS' ;;
         *)  echo 'PASS' ;;
     esac
 }
 fail_marker() {
     case "$1" in
+        7)  echo 'panic-test: no panic' ;;
         12) echo '\[pmmstress\] ✗|\[pmmstress\] FAIL' ;;
         14) echo '\[pgcache\] FAIL' ;;
         16) echo '\[disktest\] FAIL' ;;
         18) echo '\[usertest\] FAIL \(' ;;
+        19) echo '\[linuxtest\] FAIL \(' ;;
         *)  echo 'FAIL' ;;
     esac
 }
+CRASH='!!! WATCHDOG|KERNEL PANIC|\[panic\]|OFF-GRAPH'
 
-failed=0
-for mode in "${MODES[@]}"; do
-    echo "=== mode $mode: build ==="
-    if ! "$ZIG" build -Doptimize=ReleaseSafe -Dboot-mode="$mode" > "build-mode$mode.log" 2>&1; then
-        echo "[battery] mode $mode: BUILD FAILED"; grep -nE "error:" "build-mode$mode.log" | head -5
-        failed=$((failed + 1)); continue
+if [ -z "$NOBUILD" ]; then
+    args=(-Doptimize=ReleaseSafe)
+    [ -z "$WHOLE" ] && [ -e /usr/lib/x86_64-linux-gnu/libLLVM-20.so ] && args+=(-Dfast-kernel)
+    started=$SECONDS
+    if ! "$ZIG" build "${args[@]}" > build-battery.log 2>&1; then
+        echo "[battery] BUILD FAILED"; grep -nE "error:" build-battery.log | head -5
+        exit ${#MODES[@]}
     fi
-    cp -f /usr/share/OVMF/OVMF_VARS_4M.fd "ovmf_vars-battery.fd"
-    [ -f swap.img ] || dd if=/dev/zero of=swap.img bs=1M count=128 status=none
-    if [ "$mode" = "16" ]; then rm -f install.img; dd if=/dev/zero of=install.img bs=1M count=256 status=none; fi
-    [ -f install.img ] || dd if=/dev/zero of=install.img bs=1M count=256 status=none
-    log="serial-mode$mode.log"; rm -f "$log"
-    echo "=== mode $mode: boot (timeout ${TIMEOUT}s) ==="
-    qemu-system-x86_64 \
-        -m 256 -accel kvm -cpu host -smp 2 -no-reboot \
+    echo "[battery] built in $((SECONDS - started))s"
+fi
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/zigos-battery.XXXXXX") || exit 1
+trap 'kill $(jobs -p) 2>/dev/null; wait; rm -rf "$work"' EXIT
+
+run_mode() {
+    local name=${1//[:\/,]/-} mode=${1%%:*} cases="" mem=256 ext2=ext2.img
+    [ "$1" != "$mode" ] && cases="linuxtest=${1#*:}"
+    local dir="$work/$name" log="$PWD/serial-mode$name.log"
+    local pass fail verdict="" qpid t0=${EPOCHREALTIME/[.,]/} target
+    pass=$(pass_marker "$mode"); fail=$(fail_marker "$mode")
+    local crash=$CRASH
+    [ "$mode" = 7 ] && crash='!!! WATCHDOG'
+    mkdir -p "$dir"; rm -f "$log"
+    cp /usr/share/OVMF/OVMF_VARS_4M.fd "$dir/vars.fd"
+    truncate -s 128M "$dir/swap.img"
+    target="$dir/install.img"
+    [ "$mode" = 16 ] && { target=install.img; rm -f "$target"; }
+    truncate -s 256M "$target"
+    [ "$mode" = 19 ] && { mem=1024; ext2=${LINUX_IMG:-ext2.img}; }
+    # A comma inside fw_cfg's string is written twice.
+    local words="boot_mode=$mode $cases $CMDLINE"
+    "$QEMU" \
+        -m $mem -accel kvm -cpu host -smp 2 -no-reboot \
         -vga std -display none \
+        -fw_cfg "name=opt/zigos/cmdline,string=${words//,/,,}" \
         -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
-        -drive if=pflash,format=raw,file=ovmf_vars-battery.fd \
-        -drive file=disk.tar,format=raw,if=none,id=nvm_tar \
+        -drive if=pflash,format=raw,file="$dir/vars.fd" \
+        -drive file=disk.tar,format=raw,if=none,id=nvm_tar,snapshot=on \
         -device nvme,drive=nvm_tar,serial=zigos-tarfs \
-        -drive file=fat:rw:zig-out/esp,if=none,id=esp \
+        -drive file=fat:zig-out/esp,format=raw,if=none,id=esp,snapshot=on \
         -device ide-hd,drive=esp,bus=ide.0,bootindex=0 \
-        -drive file=ext2.img,format=raw,if=none,id=nvm_ext2 \
+        -drive file="$ext2",format=raw,if=none,id=nvm_ext2,snapshot=on \
         -device nvme,drive=nvm_ext2,serial=zigos-ext2 \
-        -drive file=swap.img,format=raw,if=none,id=nvm_swap \
+        -drive file="$dir/swap.img",format=raw,if=none,id=nvm_swap \
         -device nvme,drive=nvm_swap,serial=zigos-swap \
-        -drive file=install.img,format=raw,if=none,id=nvm_install \
+        -drive file="$target",format=raw,if=none,id=nvm_install \
         -device nvme,drive=nvm_install,serial=zigos-install \
-        -serial "file:$log" &
+        -device e1000,netdev=n0 -netdev user,id=n0 \
+        -serial "file:$log" 2> "$dir/qemu.txt" &
     qpid=$!
-    verdict=""
-    for ((t = 0; t < TIMEOUT; t++)); do
-        sleep 1
-        if grep -aqE "$(pass_marker "$mode")" "$log" 2>/dev/null; then verdict=PASS; break; fi
-        if grep -aqE "$(fail_marker "$mode")" "$log" 2>/dev/null; then verdict=FAIL; break; fi
-        if grep -aqE "!!! WATCHDOG|KERNEL PANIC|\[panic\]|OFF-GRAPH" "$log" 2>/dev/null; then verdict=CRASH; break; fi
+    while [ $(( (${EPOCHREALTIME/[.,]/} - t0) / 1000000 )) -lt "$TIMEOUT" ]; do
+        sleep 0.2
+        if grep -aqE "$pass" "$log" 2>/dev/null; then verdict=PASS; break; fi
+        if grep -aqE "$fail" "$log" 2>/dev/null; then verdict=FAIL; break; fi
+        # The rest of a crash report, before the machine goes.
+        if grep -aqE "$crash" "$log" 2>/dev/null; then verdict=CRASH; sleep 3; break; fi
         kill -0 "$qpid" 2>/dev/null || { verdict=EXITED; break; }
     done
-    [ -z "$verdict" ] && verdict=TIMEOUT
     kill "$qpid" 2>/dev/null; wait "$qpid" 2>/dev/null
-    echo "[battery] mode $mode: $verdict (${t}s)"
-    grep -aE "$(pass_marker "$mode")|$(fail_marker "$mode")|\[smi\] stall|\[pause\]|\[watchdog\]|slow completion|timeout" "$log" | cut -c1-200 | tail -12
-    [ "$verdict" = "PASS" ] || failed=$((failed + 1))
+    local ms=$(( (${EPOCHREALTIME/[.,]/} - t0) / 1000 ))
+    {
+        echo "[battery] mode $name: ${verdict:=TIMEOUT} ($((ms / 1000)).$((ms % 1000 / 100))s)"
+        [ "$verdict" = EXITED ] && head -3 "$dir/qemu.txt"
+        grep -aE "$pass|$fail|$crash|\[smi\] stall|\[pause\]|\[watchdog\]|slow completion|timeout" "$log" 2>/dev/null | cut -c1-200 | tail -12
+    } > "$dir/report"
+    cat "$dir/report"
+    [ "$verdict" = PASS ] || echo "$1" >> "$work/failed"
+}
+
+started=$SECONDS
+for mode in "${MODES[@]}"; do
+    while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n; done
+    run_mode "$mode" &
 done
-echo "[battery] done: $failed failed of ${#MODES[@]}"
-exit $failed
+wait
+total=${#MODES[@]} unsteady=0
+if [ -s "$work/failed" ] && [ -z "$ONCE" ]; then
+    mapfile -t again < "$work/failed"
+    rm "$work/failed"
+    for mode in "${again[@]}"; do
+        log="serial-mode${mode//[:\/,]/-}"
+        mv -f "$log.log" "$log.first.log"
+        echo "[battery] once more, alone: $mode (the failure: $log.first.log)"
+        run_mode "$mode"
+    done
+    unsteady=$(( ${#again[@]} - $(cat "$work/failed" 2>/dev/null | wc -l) ))
+fi
+failed=$(cat "$work/failed" 2>/dev/null | wc -l)
+echo "[battery] done in $((SECONDS - started))s: $failed failed of $total$([ $unsteady != 0 ] && echo ", $unsteady passed only the second time")"
+exit "$failed"

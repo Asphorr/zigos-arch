@@ -6,7 +6,7 @@
 # wget. A measurement: it prints "netspeed: ..." lines and always exits 0.
 #
 # In the image as /etc/netspeed.sh (tools/add_rootfs_to_image.sh); a mode-19
-# case, picked alone with -Dlinuxtest-only=netspeed.
+# case, picked alone with linuxtest=netspeed in the kernel's command line.
 
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 # Applets by name: alone, before alptest's apk run, the image has no links

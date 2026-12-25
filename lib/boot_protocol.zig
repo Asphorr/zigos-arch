@@ -78,8 +78,9 @@ pub const BootInfo = extern struct {
     /// or inside `boot_data`.
     pml4_phys: u64,
     rsdp_addr: u64,
-    /// The menu's choice: 0 normal, 1 verbose, 2 safe, 3.. tests. 0 on
-    /// Multiboot unless the command line says `boot_mode=N`.
+    /// The menu's choice: 0 normal, 1 verbose, 2 safe, 3.. tests. Without a
+    /// menu (Multiboot, a command line from QEMU) what `boot_mode=N` in the
+    /// command line says, 0 when it does not.
     boot_mode: u32,
     _reserved: u32 = 0,
     /// The UEFI RuntimeServices table, 0 on Multiboot.
@@ -99,3 +100,13 @@ pub const BootInfo = extern struct {
     boot_data_base: u64 = 0,
     boot_data_size: u64 = 0,
 };
+
+/// N of a `boot_mode=N` in the command line.
+pub fn bootModeOf(cmdline: []const u8) ?u32 {
+    const key = "boot_mode=";
+    var words = std.mem.tokenizeScalar(u8, cmdline, ' ');
+    while (words.next()) |word| {
+        if (std.mem.startsWith(u8, word, key)) return std.fmt.parseInt(u32, word[key.len..], 10) catch null;
+    }
+    return null;
+}

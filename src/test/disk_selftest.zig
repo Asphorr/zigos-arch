@@ -16,7 +16,7 @@
 // A checker written by the same hand as the writer agrees with its own
 // mistakes; those three do not. `tools/disk_selftest_check.sh` runs them.
 //
-// Run: zig build -Dboot-mode=16 && ./run-disk-selftest.sh
+// Run: ./run-disk-selftest.sh, or tools/mode_battery.sh 16
 // PASS criterion: "[disktest] PASS" appears in serial.log.
 
 const serial = @import("../debug/serial.zig");

@@ -11,6 +11,7 @@ const SimpleFileSystem = uefi.protocol.SimpleFileSystem;
 const File = uefi.protocol.File;
 const menu = @import("menu.zig");
 const nvram = @import("nvram.zig");
+const fw_cfg = @import("fw_cfg.zig");
 const error_screen = @import("error_screen.zig");
 
 // The handoff to the kernel: what it is (lib/boot_protocol.zig, shared with
@@ -217,9 +218,14 @@ pub fn main() uefi.Status {
     // Cmdline read once here so it's available when filling BootInfo
     // post-handoff. Persists across reboots via NVRAM.
     var cmdline_buf: [256]u8 = [_]u8{0} ** 256;
-    const cmdline_len: usize = nvram.getCmdline(runtime_services, &cmdline_buf);
+    // A command line from QEMU's own goes before the one kept in NVRAM, and
+    // only it may skip the menu: a boot mode left in NVRAM would lock the
+    // user out of every other.
+    const from_qemu = fw_cfg.read(fw_cfg.CMDLINE, &cmdline_buf);
+    const cmdline_len: usize = from_qemu orelse nvram.getCmdline(runtime_services, &cmdline_buf);
+    const mode_from_qemu = if (from_qemu) |n| protocol.bootModeOf(cmdline_buf[0..n]) else null;
     if (cmdline_len > 0) {
-        serialPrint("[nvram] cmdline=");
+        serialPrint(if (from_qemu != null) "[fw_cfg] cmdline=" else "[nvram] cmdline=");
         var ci: usize = 0;
         while (ci < cmdline_len and ci < cmdline_buf.len) : (ci += 1) {
             if (cmdline_buf[ci] >= 0x20 and cmdline_buf[ci] < 0x7F) serialPut(cmdline_buf[ci]);
@@ -341,7 +347,10 @@ pub fn main() uefi.Status {
     }
 
     var boot_mode: u32 = 0;
-    if (gop_result) |gop_for_menu| {
+    if (mode_from_qemu) |mode| {
+        serialPrint("[uefi] boot_mode from the command line, no menu\n");
+        boot_mode = mode;
+    } else if (gop_result) |gop_for_menu| {
         if (system_table.con_in) |stin| {
             serialPrint("[uefi] Showing boot menu...\n");
             // menu.show returns the chosen boot_mode directly. Sentinel values

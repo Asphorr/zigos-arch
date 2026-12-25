@@ -2,11 +2,7 @@
 # QEMU launcher for the graphical installer (boot_mode 17).
 #
 # The installer is picked from the UEFI boot menu ("Install ZigOS to
-# disk..."), NOT baked in with -Dboot-mode=17: a forced boot mode is
-# comptime-baked into kernel.elf, and THAT kernel is what /boot stages and
-# the installer copies to the target — a 17-forced build installs a disk
-# that can only ever boot back into the installer. The plain build's menu
-# reaches everything.
+# disk...").
 #
 # The installer runs on a plain stdvga scanout, 2D only — no Venus, no
 # virtio-gl, no memfd backing — so this script deliberately does NOT carry

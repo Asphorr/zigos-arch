@@ -3,7 +3,8 @@
 #
 # Every other run script opens an SDL window and boots to the desktop, which
 # makes them unusable over ssh and unusable from a script. This one boots
-# straight into src/test/disk_selftest.zig via -Dboot-mode=16, runs with no
+# straight into src/test/disk_selftest.zig (boot_mode=16 in the command line
+# QEMU hands the loader), runs with no
 # display, and exits on a timeout — so a CI-shaped "build, run, grep the log,
 # check the image with host tools" sequence works.
 #
@@ -22,7 +23,7 @@ TIMEOUT=${1:-60}
 # has no stale entries to prefer, so the removable-media fallback wins.
 cp -f /usr/share/OVMF/OVMF_VARS_4M.fd ovmf_vars-disktest.fd
 
-"$ZIG" build -Doptimize=ReleaseSafe -Dboot-mode=16 || { echo "[disk-selftest] build failed"; exit 1; }
+"$ZIG" build -Doptimize=ReleaseSafe || { echo "[disk-selftest] build failed"; exit 1; }
 
 [ -f swap.img ] || dd if=/dev/zero of=swap.img bs=1M count=128 status=none
 
@@ -38,6 +39,7 @@ rm -f serial-disktest.log
 timeout "$TIMEOUT" qemu-system-x86_64 \
     -m 256 -accel kvm -cpu host -smp 2 -no-reboot \
     -vga std -display none \
+    -fw_cfg name=opt/zigos/cmdline,string=boot_mode=16 \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
     -drive if=pflash,format=raw,file=ovmf_vars-disktest.fd \
     -drive file=disk.tar,format=raw,if=none,id=nvm_tar \

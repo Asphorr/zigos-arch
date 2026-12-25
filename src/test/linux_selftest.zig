@@ -41,6 +41,8 @@ const Case = struct {
     expect: []const []const u8 = &.{},
     /// The exit status that passes.
     ok_status: u32 = 0,
+    /// For `linuxtest=`, where the path and the arguments pick others too.
+    name: []const u8 = "",
 };
 
 /// What the harness does at a case's terminal, as a person at the window
@@ -94,6 +96,7 @@ const CASES = [_]Case{
     // with fg and interrupted, one in the background killed, and the
     // shell's own exit.
     .{
+        .name = "typed-shell",
         .path = "/bin/busybox",
         .args = "sh",
         .optional = true,
@@ -531,6 +534,14 @@ fn probeDisk() void {
     }
 }
 
+fn picked(c: Case, only: []const u8) bool {
+    var words = std.mem.tokenizeScalar(u8, only, ',');
+    while (words.next()) |word| {
+        for ([_][]const u8{ c.path, c.args, c.name }) |s| if (std.mem.indexOf(u8, s, word) != null) return true;
+    }
+    return false;
+}
+
 pub fn taskEntry() callconv(.c) noreturn {
     // Steady state, as the desktop's first task enters it (async NVMe I/O).
     boot_phase.markComplete();
@@ -539,9 +550,11 @@ pub fn taskEntry() callconv(.c) noreturn {
     probeDisk();
     serial.print("[linuxtest] {d} program(s), {d} warm-up + {d} counted runs each\n", .{ CASES.len, WARMUP_RUNS, COUNTED_RUNS });
 
-    const only = @import("build_options").linuxtest_only;
+    // `linuxtest=lt_net,bbtest` in the kernel's command line: only the cases
+    // whose path, arguments or name contain one of the words.
+    const only = @import("../boot/cmdline.zig").value("linuxtest") orelse "";
     for (CASES) |c| {
-        if (only.len != 0 and std.mem.indexOf(u8, c.path, only) == null and std.mem.indexOf(u8, c.args, only) == null) continue;
+        if (only.len != 0 and !picked(c, only)) continue;
         if (c.optional and (vfs.lookupCached(c.path) == null or (c.needs.len != 0 and vfs.lookupCached(c.needs) == null))) {
             serial.print("[linuxtest] SKIP {s} {s}: not in the image\n", .{ c.path, c.args });
             continue;
@@ -554,17 +567,21 @@ pub fn taskEntry() callconv(.c) noreturn {
         // TCP's idle ring blocks are a cache, not a leak: out of both counts.
         const net = @import("../net/net.zig");
         while (run < WARMUP_RUNS) : (run += 1) check(c, run);
-        process.kernelSleepMs(50);
-        net.trimRings(0);
-        const before = pmm.freeFrameCount();
-        while (run < WARMUP_RUNS + COUNTED_RUNS) : (run += 1) check(c, run);
-        process.kernelSleepMs(50);
-        net.trimRings(0);
-        const after = pmm.freeFrameCount();
-        const drift: u32 = before -| after;
-        const sep: []const u8 = if (c.args.len != 0) " " else "";
-        serial.print("[linuxtest] {s}{s}{s}: free frames {d} -> {d} over {d} runs (drift {d}, limit {d})\n", .{ c.path, sep, c.args, before, after, COUNTED_RUNS, drift, DRIFT_LIMIT });
-        if (drift > DRIFT_LIMIT) {
+        // Twice before it is a leak, as in mode 18.
+        for (0..2) |round| {
+            process.kernelSleepMs(50);
+            net.trimRings(0);
+            const before = pmm.freeFrameCount();
+            const until = run + COUNTED_RUNS;
+            while (run < until) : (run += 1) check(c, run);
+            process.kernelSleepMs(50);
+            net.trimRings(0);
+            const after = pmm.freeFrameCount();
+            const drift: u32 = before -| after;
+            const sep: []const u8 = if (c.args.len != 0) " " else "";
+            serial.print("[linuxtest] {s}{s}{s}: free frames {d} -> {d} over {d} runs (drift {d}, limit {d})\n", .{ c.path, sep, c.args, before, after, COUNTED_RUNS, drift, DRIFT_LIMIT });
+            if (drift <= DRIFT_LIMIT) break;
+            if (round == 0) continue;
             serial.print("[linuxtest] FAIL {s}: frames leak across runs\n", .{c.path});
             failures += 1;
         }

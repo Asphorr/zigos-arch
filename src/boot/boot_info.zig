@@ -52,15 +52,16 @@ pub fn fromMultiboot(info: *multiboot.MultibootInfo) BootInfo {
     // boot.asm's tables: the address in CR3, without its low flag bits.
     const pml4_phys = cr.cr3.read() & paging.PAGE_MASK;
 
-    // Multiboot1 cmdline: bit 2 of flags set => info.cmdline is the
-    // physical address of a NUL-terminated string. We honour
-    // `boot_mode=N` so QEMU `-append "boot_mode=8"` can pick stress
-    // harnesses without re-editing source. Out-of-range / absent →
-    // default 0 (normal desktop).
-    var parsed_mode: u32 = 0;
+    // Multiboot1 cmdline: bit 2 of flags set => info.cmdline is the physical
+    // address of a NUL-terminated string, QEMU's `-append`. `boot_mode=N` in
+    // it picks the mode the UEFI path asks its menu for.
+    var cmdline: [256]u8 = @splat(0);
+    var cmdline_len: u32 = 0;
     if ((info.flags & (1 << 2)) != 0 and info.cmdline != 0) {
-        const cmdline_va: [*]const u8 = @ptrFromInt(paging.physToVirt(@as(u64, info.cmdline)));
-        parsed_mode = parseBootModeArg(cmdline_va);
+        const given: [*]const u8 = @ptrFromInt(paging.physToVirt(@as(u64, info.cmdline)));
+        while (cmdline_len < cmdline.len and given[cmdline_len] != 0) : (cmdline_len += 1) {
+            cmdline[cmdline_len] = given[cmdline_len];
+        }
     }
 
     return .{
@@ -70,35 +71,8 @@ pub fn fromMultiboot(info: *multiboot.MultibootInfo) BootInfo {
         .framebuffer = .{ .base = 0, .width = 0, .height = 0, .stride = 0, .format = .unknown },
         .pml4_phys = pml4_phys,
         .rsdp_addr = 0,
-        .boot_mode = parsed_mode,
+        .boot_mode = protocol.bootModeOf(cmdline[0..cmdline_len]) orelse 0,
+        .cmdline = cmdline,
+        .cmdline_len = cmdline_len,
     };
-}
-
-/// Find `boot_mode=N` in a NUL-terminated cmdline (max 256 bytes scanned)
-/// and return N. Returns 0 if absent or unparseable. Tiny & free of any
-/// allocator dependency so it's safe to call this early in boot.
-fn parseBootModeArg(s: [*]const u8) u32 {
-    const key = "boot_mode=";
-    var i: usize = 0;
-    while (i < 256) : (i += 1) {
-        if (s[i] == 0) return 0;
-        // Match `key` at position i.
-        var j: usize = 0;
-        while (j < key.len) : (j += 1) {
-            if (s[i + j] != key[j]) break;
-        }
-        if (j == key.len) {
-            var v: u32 = 0;
-            var k: usize = i + key.len;
-            var any: bool = false;
-            while (k < i + key.len + 4) : (k += 1) {
-                const c = s[k];
-                if (c < '0' or c > '9') break;
-                v = v * 10 + @as(u32, c - '0');
-                any = true;
-            }
-            return if (any) v else 0;
-        }
-    }
-    return 0;
 }

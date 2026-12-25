@@ -21,7 +21,7 @@
 // long enough to see, and a step whose label goes up only *after* it finishes
 // leaves the screen frozen on the previous step for the whole write.
 //
-// Run: zig build -Dboot-mode=17 && ./run-installer.sh
+// Run: ./run-installer.sh, or boot_mode=17 in the kernel's command line
 
 const std = @import("std");
 const logfmt = @import("../util/logfmt.zig");
@@ -908,7 +908,7 @@ const CURSOR_H: u32 = 16;
 
 /// The desktop's arrow (1 = black outline, 2 = white fill), same pixels as
 /// ui/desktop.zig's cursor_sprite. Duplicated rather than imported: pulling
-/// desktop.zig into the forced -Dboot-mode builds' module set would reshuffle
+/// desktop.zig into the installer's module set would reshuffle
 /// bitcode emission order, and that is the dice roll behind the LLVM
 /// "Invalid type" linker fault. Keep the two arrays in sync by hand.
 const cursor_sprite = [CURSOR_H][CURSOR_W]u8{

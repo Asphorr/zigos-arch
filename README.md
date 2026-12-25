@@ -56,6 +56,7 @@ bisecting host-side regressions.
 
 ```sh
 zig build -Doptimize=ReleaseSafe -Dfast-kernel   # only the parts an edit reached
+bash tools/mode_battery.sh 12 14 16 18           # builds once, boots every mode
 ```
 
 `-Dfast-kernel` splits the kernel into parts, compiles them side by side and
@@ -63,6 +64,10 @@ keeps them in a cache (`tools/kernel_codegen.zig`). It needs libLLVM-20 on the
 build host. The result has line tables for debug information and no inlining
 from one part into another; a build without the option is the one to ship and
 to measure. `export ZIGOS_FAST_KERNEL=1` turns it on for the `run-*.sh` scripts.
+
+A boot mode, or anything else in the kernel's command line, comes from QEMU:
+`-fw_cfg name=opt/zigos/cmdline,string="boot_mode=19 linuxtest=nettest"`. With a
+mode in it the boot menu stays away.
 
 ### Linux programs and the self-build
 
@@ -80,7 +85,9 @@ image):
   tree; `zig build kernel` then builds the kernel inside ZigOS (the
   image needs room for the build caches: `-Dext2-mb=2048`).
 
-Boot mode 19 runs whichever of these checks the image carries.
+Boot mode 19 runs whichever of these checks the image carries;
+`tools/mode_battery.sh 19:lt_ 19:nettest,nodetest` shares them out among
+machines.
 
 ## What's in it
 

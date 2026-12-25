@@ -189,8 +189,8 @@ fn kernelMain(boot_info: *const boot_info_mod.BootInfo) noreturn {
     }
 
     // Phase 3: cmdline plumbing. UEFI path: comes from NVRAM `ZigOSCmdline`.
-    // Multiboot path: empty. cmdline.find/value drives runtime config that
-    // would otherwise need a recompile.
+    // or from QEMU's fw_cfg, Multiboot path: from `-append`. cmdline.find and
+    // cmdline.value drive runtime config that would otherwise need a recompile.
     @import("boot/cmdline.zig").init(boot_info);
     if (boot_info.cmdline_len > 0) {
         serial.print("[boot] cmdline=\"{s}\"\n", .{boot_info.cmdline[0..boot_info.cmdline_len]});
@@ -729,10 +729,10 @@ fn kernelMain(boot_info: *const boot_info_mod.BootInfo) noreturn {
     const desktop_mod = @import("ui/desktop.zig");
     // From the module global (set at the top of kernelMain), not through
     // `boot_info`: that is a low-identity pointer, and the window goes.
-    // -Dboot-mode=N overrides the menu selection. Absent (the normal build),
-    // the menu's choice stands — so this cannot change a user-facing boot,
-    // only a build someone deliberately asked to be scripted.
-    const live_mode = @import("build_options").forced_boot_mode orelse boot_info_mod.boot_mode;
+    // A script picks the mode with `boot_mode=N` in the kernel's command line
+    // (QEMU: `-fw_cfg name=opt/zigos/cmdline,string=...`), so that one kernel
+    // runs every test.
+    const live_mode = boot_info_mod.boot_mode;
 
     // Verify the zBPF builtin in the live kernel before any syscall can run it
     // (M3a). Off-target the harness proves the verifier's logic; this proves the
@@ -753,7 +753,7 @@ fn kernelMain(boot_info: *const boot_info_mod.BootInfo) noreturn {
         13 => @intFromPtr(&@import("test/witness_selftest.zig").taskEntry),
         14 => @intFromPtr(&@import("test/page_cache_selftest.zig").taskEntry),
         15 => @intFromPtr(&@import("test/bpf_verifier_selftest.zig").taskEntry),
-        // Used to be gated behind -Dboot-mode: with disk_selftest.zig and
+        // Used to be compiled in on request only: with disk_selftest.zig and
         // the desktop in one binary, Zig 0.15.2 + LLVM 20.1.2 aborted the
         // link with "Invalid TYPE table: Only named structs can be forward
         // referenced". The culprit turned out to be anonymous struct types

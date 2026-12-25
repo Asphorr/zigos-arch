@@ -11,6 +11,7 @@
 
 const debug = @import("../debug/debug.zig");
 const serial = @import("../debug/serial.zig");
+const process = @import("../proc/process.zig");
 
 const TriggerKind = enum {
     panic_msg, // @panic — exercises panic_screen with int_no=255
@@ -22,10 +23,8 @@ const TRIGGER_KIND: TriggerKind = .panic_msg;
 
 pub fn taskEntry() callconv(.c) noreturn {
     serial.print("[panic-test] settling for 200ms before trigger...\n", .{});
-    // Brief delay so the framebuffer + serial reach steady state. ~200M
-    // pause iters ≈ 200ms on a typical CPU.
-    var spins: u64 = 0;
-    while (spins < 200_000_000) : (spins += 1) asm volatile ("pause");
+    // Brief delay so the framebuffer + serial reach steady state.
+    process.kernelSleepMs(200);
 
     serial.print("[panic-test] triggering controlled crash (kind={s})\n", .{@tagName(TRIGGER_KIND)});
 
