@@ -415,6 +415,15 @@ fn handleCowFault(pml4: [*]align(4096) u64, lead: *PCB, cr2: usize) bool {
     // aware allocator: a runaway COW fault storm during memory pressure
     // shouldn't be allowed to deplete the kernel's emergency pool.
     const new_phys = pmm.allocFrameUser() orelse return false;
+    // A peer thread may have broken this COW since the PTE was read and, as
+    // the old frame's last owner, freed it — and it can be the very frame we
+    // were just given. There is nothing to copy then: the retried write finds
+    // the peer's mapping. (Given another frame we copy whatever the old one
+    // holds by now, and the CAS below throws the copy away.)
+    if (new_phys.raw() == old_phys.raw()) {
+        pmm.freeFrame(new_phys);
+        return true;
+    }
     const src = old_phys.toVirt().ptr([*]const u8);
     const dst = new_phys.toVirt().ptr([*]u8);
     @memcpy(dst[0..0x1000], src[0..0x1000]);
