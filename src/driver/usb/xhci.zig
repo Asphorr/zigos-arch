@@ -9,6 +9,7 @@ const mouse = @import("../input/mouse.zig");
 const msix = @import("../../irq/msix.zig");
 const Deadline = @import("../../util/deadline.zig").Deadline;
 const iommu = @import("../iommu.zig");
+const hid_report = @import("hid_report.zig");
 
 // PCI BDF captured at init for per-device-attach iommu.dmaMap calls.
 var pci_bus: u8 = 0;
@@ -75,6 +76,7 @@ const DESC_CONFIGURATION = 2;
 const DESC_INTERFACE = 4;
 const DESC_ENDPOINT = 5;
 const DESC_HID = 0x21;
+const DESC_HID_REPORT = 0x22;
 
 // USB HID class
 const USB_CLASS_HID = 3;
@@ -135,7 +137,8 @@ const REQ_SET_IDLE = 0x0A;
 const CTX_SIZE: u32 = 32;
 const MAX_DEVICES: u8 = 8;
 
-// Per-device state
+// Per-device state. A USB device with several HID interfaces has an entry for
+// each: they share the slot and differ in ep_dci.
 const NUM_INTR_TRBS: u32 = 127; // Half of usable ring (255/2)
 
 const DeviceSlot = struct {
@@ -144,13 +147,18 @@ const DeviceSlot = struct {
     speed: u8 = 0,
     active: bool = false,
     is_keyboard: bool = false,
-    is_mouse: bool = false,
-    is_tablet: bool = false, // USB tablet (absolute coordinates)
+    is_mouse: bool = false, // any pointer
     is_msc: bool = false, // Mass Storage Class
     dev_ctx_phys: usize = 0,
     tr_ring: ?Ring = null, // Interrupt IN ring (HID) or Bulk IN ring (MSC)
     ep_dci: u8 = 0, // IN endpoint DCI
     data_phys: usize = 0, // Per-device data buffer page
+    // HID-specific
+    pointer: ?hid_report.Pointer = null, // report layout; null = boot protocol
+    report_len: u16 = 8, // what each queued transfer has room for
+    prev_keys: [6]u8 = [_]u8{0} ** 6, // keys down in the last keyboard report
+    halted: bool = false, // the endpoint stopped on an error; see recoverHid
+    errors: u8 = 0, // in a row
     // MSC-specific
     bulk_out_ring: ?Ring = null,
     bulk_out_dci: u8 = 0,
@@ -914,11 +922,10 @@ fn scanAndEnumerate() void {
         const portsc = readReg(portscAddr(port));
         if (portsc & PORTSC_CCS == 0) continue; // Not connected
 
-        const speed = @as(u8, @truncate((portsc & PORTSC_SPEED_MASK) >> 10));
-        debug.klog("[xhci] Port {d}: connected, speed={d}\n", .{ port + 1, speed });
-
-        // Reset port
+        // Reset port. Only the reset tells a USB2 port the device's speed.
         if (!resetPort(port)) continue;
+        const speed = @as(u8, @truncate((readReg(portscAddr(port)) & PORTSC_SPEED_MASK) >> 10));
+        debug.klog("[xhci] Port {d}: connected, speed={d}\n", .{ port + 1, speed });
 
         // Enumerate device
         enumerateDevice(port, speed);
@@ -961,7 +968,14 @@ fn resetPort(port: u8) bool {
     }
 
     debug.klog("[xhci] Port {d} reset OK, enabled\n", .{port + 1});
+    settle(10); // USB 2.0 7.1.7.5: the device may ignore us this long
     return true;
+}
+
+/// A pause the USB specification grants the device.
+fn settle(ms: u32) void {
+    var d = Deadline.ms(ms, "usb settle");
+    while (d.live()) asm volatile ("pause");
 }
 
 // --- Command ring helpers ---
@@ -977,6 +991,25 @@ fn sendCommand(trb: TRB) ?TRB {
     // Ring doorbell 0 (host controller) target 0
     ringDoorbell(0, 0);
     return waitForEvent(TRB_EVENT_CMD_COMPLETE, 500000);
+}
+
+/// A command about one endpoint. True when the controller did it.
+fn endpointCommand(kind: u32, slot_id: u8, dci: u8, param: u64) bool {
+    const evt = sendCommand(TRB{
+        .param_lo = @truncate(param),
+        .param_hi = @truncate(param >> 32),
+        .status = 0,
+        .control = (kind << 10) | (@as(u32, slot_id) << 24) | (@as(u32, dci) << 16),
+    }) orelse return false;
+    return evt.status >> 24 == 1;
+}
+
+/// Take a halted endpoint back to work at the ring's next free TRB. Reset
+/// Endpoint is what leaves Halted; Set TR Dequeue is refused before it.
+fn restartEndpoint(slot_id: u8, dci: u8, ring: *const Ring) bool {
+    if (!endpointCommand(TRB_RESET_EP, slot_id, dci, 0)) return false;
+    const dequeue = ring.phys + @as(usize, ring.enqueue) * 16;
+    return endpointCommand(TRB_SET_TR_DEQUEUE, slot_id, dci, dequeue | @intFromBool(ring.cycle));
 }
 
 fn waitForEvent(event_type: u8, max_polls: u32) ?TRB {
@@ -1151,6 +1184,28 @@ fn enumerateDevice(port: u8, speed: u8) void {
         return;
     }
     debug.klog("[xhci] Device addressed on slot {d}\n", .{slot_id});
+    settle(2); // USB 2.0 9.2.6.3: SetAddress recovery
+
+    // A full-speed device may split EP0 traffic into 8, 16, 32 or 64 bytes,
+    // and says which in the eighth byte of its descriptor. Taken for 64, one
+    // of 8 ends every longer answer after the first packet.
+    if (speed == SPEED_FULL) {
+        var head: [8]u8 = [_]u8{0} ** 8;
+        if (controlTransfer(&ep0_ring, slot_id, 0x80, REQ_GET_DESCRIPTOR, (DESC_DEVICE << 8), 0, &head, 8) and
+            (head[7] == 8 or head[7] == 16 or head[7] == 32))
+        {
+            input_ctx[1] = 1 << 1; // A1: EP0 alone
+            ep0_ctx[1] = (4 << 3) | (3 << 1) | (@as(u32, head[7]) << 16);
+            const eval = sendCommand(TRB{
+                .param_lo = @truncate(input_ctx_phys),
+                .param_hi = @truncate(input_ctx_phys >> 32),
+                .status = 0,
+                .control = (TRB_EVALUATE_CTX << 10) | (@as(u32, slot_id) << 24),
+            });
+            if (eval == null or eval.?.status >> 24 != 1)
+                debug.klog("[xhci] Evaluate Context (EP0 packet size {d}) failed\n", .{head[7]});
+        }
+    }
 
     // Step 4: GET_DESCRIPTOR (Device Descriptor)
     var desc_buf: [18]u8 = [_]u8{0} ** 18;
@@ -1182,13 +1237,10 @@ fn enumerateDevice(port: u8, speed: u8) void {
     debug.klog("[xhci] Configuration {d} set\n", .{config_val});
 
     // Step 7: Parse config descriptor for HID interfaces
-    var is_kbd = false;
-    var is_mouse = false;
-    var is_tablet = false;
+    var hid_funcs: [MAX_HID_FUNCS]HidFunc = undefined;
+    var num_hid: usize = 0;
+    var cur_hid: ?*HidFunc = null; // the HID interface we are inside, if any
     var is_msc = false;
-    var intr_ep_addr: u8 = 0;
-    var intr_ep_max_packet: u16 = 0;
-    var intr_ep_interval: u8 = 0;
     var bulk_in_addr: u8 = 0;
     var bulk_in_max_packet: u16 = 0;
     var bulk_out_addr: u8 = 0;
@@ -1229,17 +1281,21 @@ fn enumerateDevice(port: u8, speed: u8) void {
             const iprotocol = config_buf[offset + 7];
             // A new interface descriptor ends any prior interface's UAS scope.
             cur_iface_uas = false;
+            cur_hid = null;
             if (iclass == USB_CLASS_HID) {
-                if (isubclass == HID_SUBCLASS_BOOT and iprotocol == HID_PROTOCOL_KEYBOARD) {
-                    is_kbd = true;
-                    debug.klog("[xhci] Found HID Boot Keyboard\n", .{});
-                } else if (isubclass == HID_SUBCLASS_BOOT and iprotocol == HID_PROTOCOL_MOUSE) {
-                    is_mouse = true;
-                    debug.klog("[xhci] Found HID Boot Mouse\n", .{});
-                } else if (iprotocol == 0) {
-                    // Non-boot HID device (e.g. USB tablet with absolute coordinates)
-                    is_tablet = true;
-                    debug.klog("[xhci] Found HID Tablet/Pointer\n", .{});
+                if (ialt == 0 and num_hid < MAX_HID_FUNCS) {
+                    const boot = isubclass == HID_SUBCLASS_BOOT;
+                    hid_funcs[num_hid] = .{
+                        .iface = config_buf[offset + 2],
+                        .kind = if (boot and iprotocol == HID_PROTOCOL_KEYBOARD)
+                            .keyboard
+                        else if (boot and iprotocol == HID_PROTOCOL_MOUSE)
+                            .mouse
+                        else
+                            .other,
+                    };
+                    cur_hid = &hid_funcs[num_hid];
+                    num_hid += 1;
                 }
             } else if (iclass == USB_CLASS_MSC and isubclass == MSC_SUBCLASS_SCSI) {
                 if (iprotocol == MSC_PROTOCOL_BOT) {
@@ -1251,6 +1307,13 @@ fn enumerateDevice(port: u8, speed: u8) void {
                     uas_alt = ialt;
                     debug.klog("[xhci] Found USB Attached SCSI (UAS), alt={d}\n", .{ialt});
                 }
+            }
+        }
+
+        if (dtype == DESC_HID and offset + 9 <= parse_len) {
+            if (cur_hid) |f| {
+                if (config_buf[offset + 6] == DESC_HID_REPORT)
+                    f.report_desc_len = @as(u16, config_buf[offset + 8]) << 8 | config_buf[offset + 7];
             }
         }
 
@@ -1269,10 +1332,11 @@ fn enumerateDevice(port: u8, speed: u8) void {
                 last_ep_addr = ep_addr;
                 last_ep_mp = ep_max;
             } else if (ep_type == 0x03 and ep_dir_in) { // Interrupt IN
-                intr_ep_addr = ep_addr;
-                intr_ep_max_packet = ep_max;
-                intr_ep_interval = config_buf[offset + 6];
-                debug.klog("[xhci] Interrupt EP: addr=0x{x} maxpkt={d}\n", .{ ep_addr, ep_max });
+                if (cur_hid) |f| if (f.ep_addr == 0) {
+                    f.ep_addr = ep_addr;
+                    f.max_packet = ep_max & 0x7FF; // above: extra packets per microframe
+                    f.interval = config_buf[offset + 6];
+                };
             } else if (ep_type == 0x02) { // Bulk
                 if (ep_dir_in) {
                     bulk_in_addr = ep_addr;
@@ -1320,7 +1384,7 @@ fn enumerateDevice(port: u8, speed: u8) void {
         offset += dlen;
     }
 
-    if (!is_kbd and !is_mouse and !is_tablet and !is_msc and !is_uas) {
+    if (num_hid == 0 and !is_msc and !is_uas) {
         debug.klog("[xhci] Unknown device class, skipping\n", .{});
         return;
     }
@@ -1374,100 +1438,8 @@ fn enumerateDevice(port: u8, speed: u8) void {
         }
     }
 
-    // HID-specific setup
-    if (is_kbd or is_mouse) {
-        // Boot protocol devices: force boot protocol + idle
-        _ = controlTransfer(&ep0_ring, slot_id, 0x21, REQ_SET_PROTOCOL, 0, 0, null, 0);
-        _ = controlTransfer(&ep0_ring, slot_id, 0x21, REQ_SET_IDLE, 0, 0, null, 0);
-    }
-    // Skip SET_IDLE for tablets — QEMU usb-tablet may STALL on it
-
-    // Step 9: Configure Endpoint — set up interrupt endpoint
-    if (intr_ep_addr != 0) {
-        const ep_num = intr_ep_addr & 0x0F;
-        const ep_dir: u8 = if (intr_ep_addr & 0x80 != 0) 1 else 0; // 1=IN
-        const dci = ep_num * 2 + ep_dir; // Device Context Index
-
-        // Allocate large interrupt transfer ring (16 pages, no Link TRB)
-        const intr_ring = initTransferRing() orelse return;
-        const intr_tr_phys = intr_ring.phys;
-        _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, intr_tr_phys, 4096, .{});
-
-        // Configure Endpoint Input Context
-        @memset(@as([*]u8, @ptrFromInt(paging.physToVirt(input_ctx_phys)))[0..4096], 0);
-        // Add context flag for this EP + Slot
-        const add_flags: u32 = (1 << 0) | (@as(u32, 1) << @as(u5, @truncate(dci)));
-        input_ctx[1] = add_flags;
-
-        // Slot context: update context entries
-        slot_ctx[0] = speed_val | (@as(u32, dci) << 27); // Context Entries = dci
-
-        // EP context at offset CTX_SIZE * (dci + 1) from input context start
-        const ep_ctx = @as([*]volatile u32, @ptrFromInt(paging.physToVirt(input_ctx_phys + CTX_SIZE * (@as(u32, dci) + 1))));
-        // EP Type: 7=Interrupt IN, CErr=3, MaxPacketSize, Interval
-        const interval_val: u32 = if (speed == SPEED_HIGH or speed == SPEED_SUPER)
-            @as(u32, intr_ep_interval) // Already encoded
-        else
-            intervalToExponent(intr_ep_interval); // Convert ms to exponent
-        ep_ctx[0] = interval_val << 16; // Interval
-        ep_ctx[1] = (7 << 3) | (3 << 1) | (@as(u32, intr_ep_max_packet) << 16); // EP Type=Interrupt IN, CErr=3
-        ep_ctx[2] = @truncate(intr_tr_phys | 1); // TR Dequeue Pointer | DCS
-        ep_ctx[3] = @truncate(intr_tr_phys >> 32);
-        ep_ctx[4] = intr_ep_max_packet; // Average TRB Length
-
-        // Send Configure Endpoint command
-        const cfg_trb = TRB{
-            .param_lo = @truncate(input_ctx_phys),
-            .param_hi = @truncate(input_ctx_phys >> 32),
-            .status = 0,
-            .control = (TRB_CONFIGURE_EP << 10) | (@as(u32, slot_id) << 24),
-        };
-        const cfg_evt = sendCommand(cfg_trb) orelse {
-            debug.klog("[xhci] Configure Endpoint failed (no event)\n", .{});
-            return;
-        };
-        const cfg_cc = @as(u8, @truncate(cfg_evt.status >> 24));
-        if (cfg_cc != 1) {
-            debug.klog("[xhci] Configure Endpoint failed, cc={d}\n", .{cfg_cc});
-            return;
-        }
-        debug.klog("[xhci] Endpoint configured, DCI={d}\n", .{dci});
-
-        // Allocate per-device data buffer page
-        const dev_data_phys = (dmaFrames(1) orelse return).raw();
-        @memset(@as([*]u8, @ptrFromInt(paging.physToVirt(dev_data_phys)))[0..4096], 0);
-        _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, dev_data_phys, 4096, .{});
-
-        // Save device state
-        const di = device_count;
-        // Store ring in separate array to avoid optional pointer issues
-        hid_rings[di] = Ring{
-            .trbs = @ptrFromInt(paging.physToVirt(intr_tr_phys)),
-            .phys = intr_tr_phys,
-            .enqueue = 0,
-            .cycle = true,
-        };
-        hid_ring_active[di] = true;
-        devices[di] = .{
-            .slot_id = slot_id,
-            .port = port,
-            .speed = speed,
-            .active = true,
-            .is_keyboard = is_kbd,
-            .is_mouse = is_mouse,
-            .is_tablet = is_tablet,
-            .dev_ctx_phys = dev_ctx_phys,
-            .tr_ring = null, // rings stored in hid_rings[] instead
-            .ep_dci = dci,
-            .data_phys = dev_data_phys,
-        };
-        device_count += 1;
-
-        // Queue initial interrupt transfer TRBs
-        queueInterruptTransfers(di);
-
-        debug.klog("[xhci] HID device ready: {s}\n", .{if (is_kbd) "Keyboard" else "Mouse"});
-    }
+    // Step 9: HID interfaces
+    const hid_dci = setupHid(hid_funcs[0..num_hid], &ep0_ring, slot_id, port, speed, input_ctx_phys, dev_ctx_phys);
 
     // Step 10: Configure MSC bulk endpoints
     if (is_msc and bulk_in_addr != 0 and bulk_out_addr != 0) {
@@ -1475,7 +1447,7 @@ fn enumerateDevice(port: u8, speed: u8) void {
         const in_dci = in_num * 2 + 1; // IN
         const out_num = bulk_out_addr & 0x0F;
         const out_dci = out_num * 2; // OUT
-        const max_dci = @max(in_dci, out_dci);
+        const max_dci = @max(in_dci, out_dci, hid_dci);
 
         // Allocate bulk transfer rings (16 pages each, linear)
         const bulk_in_ring = initTransferRing() orelse return;
@@ -1550,6 +1522,122 @@ fn enumerateDevice(port: u8, speed: u8) void {
         // Probe disk: INQUIRY + READ CAPACITY
         mscProbe(di);
     }
+}
+
+// --- HID interfaces ---
+
+const MAX_HID_FUNCS = 4;
+
+/// One HID interface of a configuration descriptor.
+const HidFunc = struct {
+    iface: u8,
+    kind: enum { keyboard, mouse, other },
+    report_desc_len: u16 = 0,
+    ep_addr: u8 = 0, // its interrupt IN endpoint
+    max_packet: u16 = 0,
+    interval: u8 = 0,
+};
+
+/// Bring up the HID interfaces of an addressed and configured device. Each
+/// one the driver can read becomes an entry of devices[] with a ring and
+/// report buffers of its own; the others are left alone. Returns the highest
+/// endpoint DCI configured, 0 for none.
+fn setupHid(funcs: []const HidFunc, ep0: *Ring, slot_id: u8, port: u8, speed: u8, input_ctx_phys: usize, dev_ctx_phys: usize) u8 {
+    const first = device_count;
+    var add_flags: u32 = 1; // A0: the slot context
+    var max_dci: u8 = 0;
+    @memset(@as([*]u8, @ptrFromInt(paging.physToVirt(input_ctx_phys)))[0..4096], 0);
+
+    for (funcs) |f| {
+        if (f.ep_addr == 0 or f.max_packet == 0) continue;
+        if (device_count >= MAX_DEVICES) {
+            debug.klog("[xhci] no room for HID interface {d}\n", .{f.iface});
+            break;
+        }
+        var pointer: ?hid_report.Pointer = null;
+        if (f.kind == .other) {
+            pointer = readPointerLayout(ep0, slot_id, &f) orelse {
+                debug.klog("[xhci] HID interface {d}: not a pointer, left alone\n", .{f.iface});
+                continue;
+            };
+        } else {
+            _ = controlTransfer(ep0, slot_id, 0x21, REQ_SET_PROTOCOL, 0, f.iface, null, 0);
+            // Reports on change only. A mouse may refuse this.
+            _ = controlTransfer(ep0, slot_id, 0x21, REQ_SET_IDLE, 0, f.iface, null, 0);
+        }
+
+        const ring = initTransferRing() orelse break;
+        const data_phys = (dmaFrames(1) orelse break).raw();
+        @memset(@as([*]u8, @ptrFromInt(paging.physToVirt(data_phys)))[0..4096], 0);
+        _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, ring.phys, 4096, .{});
+        _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, data_phys, 4096, .{});
+
+        const dci: u8 = (f.ep_addr & 0x0F) * 2 + 1; // IN
+        add_flags |= @as(u32, 1) << @intCast(dci);
+        max_dci = @max(max_dci, dci);
+        const ep_ctx = @as([*]volatile u32, @ptrFromInt(paging.physToVirt(input_ctx_phys + CTX_SIZE * (@as(u32, dci) + 1))));
+        ep_ctx[0] = intervalExponent(speed, f.interval) << 16;
+        ep_ctx[1] = (7 << 3) | (3 << 1) | (@as(u32, f.max_packet) << 16); // Interrupt IN, CErr=3
+        ep_ctx[2] = @truncate(ring.phys | 1); // TR Dequeue Pointer | DCS
+        ep_ctx[3] = @truncate(ring.phys >> 32);
+        ep_ctx[4] = @as(u32, f.max_packet) << 16 | f.max_packet; // per interval, average TRB
+
+        hid_rings[device_count] = ring;
+        hid_ring_active[device_count] = true;
+        devices[device_count] = .{
+            .slot_id = slot_id,
+            .port = port,
+            .speed = speed,
+            .is_keyboard = f.kind == .keyboard,
+            .is_mouse = f.kind != .keyboard,
+            .pointer = pointer,
+            .report_len = @max(8, f.max_packet),
+            .dev_ctx_phys = dev_ctx_phys,
+            .ep_dci = dci,
+            .data_phys = data_phys,
+        };
+        device_count += 1;
+    }
+    if (device_count == first) return 0;
+
+    // All endpoints in one command: a second one would have to repeat the first.
+    const input_ctx: [*]volatile u32 = @ptrFromInt(paging.physToVirt(input_ctx_phys));
+    const slot_ctx: [*]volatile u32 = @ptrFromInt(paging.physToVirt(input_ctx_phys + CTX_SIZE));
+    input_ctx[1] = add_flags;
+    slot_ctx[0] = (@as(u32, speed) << 20) | (@as(u32, max_dci) << 27); // Context Entries
+    const evt = sendCommand(TRB{
+        .param_lo = @truncate(input_ctx_phys),
+        .param_hi = @truncate(input_ctx_phys >> 32),
+        .status = 0,
+        .control = (TRB_CONFIGURE_EP << 10) | (@as(u32, slot_id) << 24),
+    });
+    if (evt == null or evt.?.status >> 24 != 1) {
+        debug.klog("[xhci] Configure Endpoint failed, cc={d}\n", .{if (evt) |e| e.status >> 24 else 0});
+        for (first..device_count) |i| hid_ring_active[i] = false;
+        device_count = first;
+        return 0;
+    }
+    for (first..device_count) |i| {
+        devices[i].active = true;
+        queueInterruptTransfers(@intCast(i));
+        debug.klog("[xhci] HID device ready: {s}, DCI={d}\n", .{
+            if (devices[i].is_keyboard) "Keyboard" else if (devices[i].pointer == null) "Mouse" else if (devices[i].pointer.?.absolute) "Tablet" else "Mouse (own report layout)",
+            devices[i].ep_dci,
+        });
+    }
+    return max_dci;
+}
+
+/// Where a HID interface without the boot protocol keeps its X and Y; null
+/// when it is no pointer.
+fn readPointerLayout(ep0: *Ring, slot_id: u8, f: *const HidFunc) ?hid_report.Pointer {
+    const len: u16 = @min(f.report_desc_len, 4096);
+    if (len == 0) return null;
+    // Read in place: a report descriptor is too long for a kernel stack buffer.
+    const buf: [*]u8 = @ptrFromInt(paging.physToVirt(scratch_phys));
+    @memset(buf[0..4096], 0);
+    if (!controlTransfer(ep0, slot_id, 0x81, REQ_GET_DESCRIPTOR, DESC_HID_REPORT << 8, f.iface, null, len)) return null;
+    return hid_report.findPointer(buf[0..len]);
 }
 
 // --- USB Mass Storage (SCSI BOT) ---
@@ -2306,37 +2394,37 @@ pub fn getMscBlockCount() u32 {
     return devices[mscDisk() orelse return 0].msc_block_count;
 }
 
-fn intervalToExponent(ms_interval: u8) u32 {
-    // Convert milliseconds to xHCI interval exponent for Full/Low speed
-    // xHCI uses 2^(interval-1) * 125us frames
-    if (ms_interval <= 1) return 3; // 1ms
-    if (ms_interval <= 2) return 4;
-    if (ms_interval <= 4) return 5;
-    if (ms_interval <= 8) return 6;
-    if (ms_interval <= 16) return 7;
-    return 8;
+/// bInterval as the endpoint context wants it: a power of two of 125 us. High
+/// and super speed give the exponent plus one, low and full speed give
+/// milliseconds. Those are rounded down: a device is never asked less often
+/// than it said.
+fn intervalExponent(speed: u8, interval: u8) u32 {
+    if (speed == SPEED_HIGH or speed == SPEED_SUPER) return @min(interval -| 1, 15);
+    const microframes = @as(u32, @max(interval, 1)) * 8;
+    return 31 - @clz(microframes);
 }
 
+/// Fill an empty ring with transfers, each with a report buffer of its own.
 fn queueInterruptTransfers(dev_idx: u8) void {
-    const slot = devices[dev_idx].slot_id;
-    const dci = devices[dev_idx].ep_dci;
-    const data_page = devices[dev_idx].data_phys;
-    if (data_page == 0) return;
-    if (!hid_ring_active[dev_idx]) return;
-    const ring_ptr = &hid_rings[dev_idx];
-
-    // Link TRB already written by initTransferRing()
-    for (0..NUM_INTR_TRBS) |i| {
-        const buf_offset = data_page + i * 16;
-        const trb = TRB{
-            .param_lo = @truncate(buf_offset),
-            .param_hi = @truncate(buf_offset >> 32),
-            .status = 8, // Always 8 bytes (prevents Babble Error on mice with extra buttons)
-            .control = (TRB_NORMAL << 10) | (1 << 5), // IOC
-        };
-        ringEnqueue(ring_ptr, trb);
+    const dev = &devices[dev_idx];
+    if (dev.data_phys == 0 or !hid_ring_active[dev_idx]) return;
+    var stride: u32 = 16;
+    while (stride < dev.report_len) stride *= 2;
+    for (0..@min(NUM_INTR_TRBS, 4096 / stride)) |i| {
+        queueReport(dev_idx, dev.data_phys + i * stride);
     }
-    ringDoorbell(slot, dci);
+    ringDoorbell(dev.slot_id, dev.ep_dci);
+}
+
+/// One transfer for one report. The room is never less than the endpoint's
+/// packet: a longer one is a Babble Error and halts the endpoint.
+fn queueReport(dev_idx: u8, buf_phys: u64) void {
+    ringEnqueue(&hid_rings[dev_idx], TRB{
+        .param_lo = @truncate(buf_phys),
+        .param_hi = @truncate(buf_phys >> 32),
+        .status = devices[dev_idx].report_len,
+        .control = (TRB_NORMAL << 10) | (1 << 5), // IOC
+    });
 }
 
 // --- Control Transfer ---
@@ -2392,6 +2480,9 @@ fn controlTransfer(ring: *Ring, slot_id: u8, bmRequestType: u8, bRequest: u8, wV
     const cc = @as(u8, @truncate(evt.status >> 24));
     if (cc != 1 and cc != 13) { // 1=Success, 13=Short Packet (ok for descriptors)
         debug.klog("[xhci] Control transfer failed, cc={d}\n", .{cc});
+        // A device refuses a request by stalling, which halts EP0: every
+        // later request would go unanswered.
+        _ = restartEndpoint(slot_id, 1, ring);
         return false;
     }
 
@@ -2412,29 +2503,42 @@ pub var poll_count: u32 = 0;
 pub var event_count: u32 = 0;
 pub var requeue_count: u32 = 0;
 pub var wrap_count: u32 = 0;
-var mouse_event_tick: u64 = 0;
-var mouse_ever_worked: bool = false;
-var mouse_requeue_count: u32 = 0;
-var kbd_requeue_count: u32 = 0;
-const MOUSE_WATCHDOG_TICKS: u64 = 500; // 5 seconds at 100Hz
+
+/// The entry of devices[] a transfer event is about. The slot alone does not
+/// say: the interfaces of one device share it.
+fn hidDeviceOf(evt_trb: TRB) ?u8 {
+    const slot_id = @as(u8, @truncate(evt_trb.control >> 24));
+    const dci = @as(u8, @truncate(evt_trb.control >> 16)) & 0x1F;
+    for (devices[0..device_count], 0..) |*dev, i| {
+        if (dev.active and dev.slot_id == slot_id and dev.ep_dci == dci and (dev.is_keyboard or dev.is_mouse)) return @intCast(i);
+    }
+    return null;
+}
 
 /// Process one TRB_EVENT_TRANSFER from the event ring: route the completed
-/// report to its HID consumer and re-queue the transfer TRB (ALWAYS — even
-/// on errors, or the in-flight pool starves). Shared by pollHID (batched
-/// doorbells via db_mask) and waitForEvent (immediate doorbell). Returns
-/// the device index needing a doorbell, or null.
+/// report to its HID consumer and re-queue the transfer TRB (on errors too,
+/// or the in-flight pool starves; an error that halts the endpoint leaves the
+/// ring to recoverHid). Shared by pollHID (batched doorbells via db_mask) and
+/// waitForEvent (immediate doorbell). Returns the device index needing a
+/// doorbell, or null.
 fn handleHidTransferEvent(evt_trb: TRB) ?u8 {
+    const dev_i = hidDeviceOf(evt_trb) orelse return null;
+    const dev = &devices[dev_i];
     const cc = @as(u8, @truncate(evt_trb.status >> 24));
-    const slot_id = @as(u8, @truncate(evt_trb.control >> 24));
 
-    var di: ?u8 = null;
-    for (0..device_count) |i| {
-        if (devices[i].slot_id == slot_id and devices[i].active) {
-            di = @intCast(i);
-            break;
-        }
+    switch (cc) {
+        CC_BABBLE, CC_TRANSACTION, CC_STALL, CC_SPLIT => {
+            debug.klog("[xhci] HID endpoint halted: slot {d} DCI {d} cc={d}\n", .{ dev.slot_id, dev.ep_dci, cc });
+            // The report that would have let go of a key may be the lost one.
+            if (dev.is_keyboard) processKeyboardReport(dev, &([_]u8{0} ** 8));
+            dev.halted = true;
+            dev.errors +|= 1;
+            hid_needs_reset = true;
+            @import("../../ui/desktop/wake.zig").requestWake();
+            return null;
+        },
+        else => {},
     }
-    const dev_i = di orelse return null;
 
     const trb_phys: u64 = @as(u64, evt_trb.param_hi) << 32 | evt_trb.param_lo;
     if (trb_phys == 0) return null;
@@ -2442,49 +2546,27 @@ fn handleHidTransferEvent(evt_trb: TRB) ?u8 {
     // in the transfer ring; its parameter is the report buffer's. Both are
     // 64 bits wide: the ring and the buffer can sit above 4 GiB.
     const completed_words: [*]volatile u32 = @ptrFromInt(paging.physToVirt(trb_phys));
-    const data_lo = completed_words[0];
-    const data_hi = completed_words[1];
-    const data_addr: u64 = @as(u64, data_hi) << 32 | data_lo;
+    const data_addr: u64 = @as(u64, completed_words[1]) << 32 | completed_words[0];
     if (data_addr == 0) return null;
 
     // Only process data on success/short packet
     if (cc == 1 or cc == 13) {
+        dev.errors = 0;
         const data: [*]volatile const u8 = @ptrFromInt(paging.physToVirt(data_addr));
-        if (devices[dev_i].is_keyboard) {
-            processKeyboardReport(data);
-        } else if (devices[dev_i].is_mouse or devices[dev_i].is_tablet) {
-            if (devices[dev_i].is_tablet) {
-                processTabletReport(data);
-            } else {
-                processMouseReport(data);
-            }
-            mouse_event_tick = process.tick_count;
-            mouse_ever_worked = true;
+        const left: u32 = evt_trb.status & 0xFFFFFF; // room the report did not fill
+        const report = data[0 .. dev.report_len - @min(left, dev.report_len)];
+        if (dev.is_keyboard) {
+            if (report.len >= 8) processKeyboardReport(dev, data);
+        } else if (dev.pointer) |*layout| {
+            processPointerReport(layout, report);
+        } else if (report.len >= 3) {
+            processMouseReport(data);
         }
     }
 
     if (!hid_ring_active[dev_i]) return null;
-    const ring = &hid_rings[dev_i];
-    if (ring.enqueue < RING_SIZE - 1) {
-        const idx = ring.enqueue;
-        ring.trbs[idx].param_lo = data_lo;
-        ring.trbs[idx].param_hi = data_hi;
-        ring.trbs[idx].status = 8; // Always 8 bytes (prevents Babble Error)
-        asm volatile ("sfence" ::: .{ .memory = true });
-        ring.trbs[idx].control = (TRB_NORMAL << 10) | (1 << 5) |
-            (if (ring.cycle) @as(u32, 1) else @as(u32, 0));
-        ring.enqueue = idx + 1;
-        if (ring.enqueue >= RING_SIZE - 1) {
-            asm volatile ("sfence" ::: .{ .memory = true });
-            ring.trbs[RING_SIZE - 1].control = (TRB_LINK << 10) | (1 << 1) |
-                (if (ring.cycle) @as(u32, 1) else @as(u32, 0));
-            ring.enqueue = 0;
-            ring.cycle = !ring.cycle;
-        }
-    }
+    queueReport(dev_i, data_addr);
     requeue_count +%= 1;
-    if (devices[dev_i].is_mouse or devices[dev_i].is_tablet) mouse_requeue_count +%= 1;
-    if (devices[dev_i].is_keyboard) kbd_requeue_count +%= 1;
     return dev_i;
 }
 
@@ -2496,29 +2578,21 @@ fn handleHidTransferEvent(evt_trb: TRB) ?u8 {
 /// could even return a KEYBOARD completion as its own. Route HID-slot
 /// events through the normal path instead; true = consumed, keep waiting.
 fn routeHidEventDuringWait(evt_trb: TRB) bool {
-    const slot_id = @as(u8, @truncate(evt_trb.control >> 24));
-    for (0..device_count) |i| {
-        if (devices[i].slot_id == slot_id and devices[i].active and
-            (devices[i].is_keyboard or devices[i].is_mouse or devices[i].is_tablet))
-        {
-            if (handleHidTransferEvent(evt_trb)) |dev_i| {
-                ringDoorbell(devices[dev_i].slot_id, devices[dev_i].ep_dci);
-            }
-            return true;
-        }
+    if (hidDeviceOf(evt_trb) == null) return false;
+    if (handleHidTransferEvent(evt_trb)) |dev_i| {
+        ringDoorbell(devices[dev_i].slot_id, devices[dev_i].ep_dci);
     }
-    return false;
+    return true;
 }
 
 /// Whether irq0's 10 Hz backstop has anything for pollHID: the typematic
-/// gate still closed (it only reopens from a drain), an event the MSI-X path
-/// missed at the dequeue slot, or the mouse watchdog due. RAM reads only;
-/// called on the BSP with IF=0, so no drain is mid-way through the cursors.
+/// gate still closed (it only reopens from a drain), or an event the MSI-X
+/// path missed at the dequeue slot. RAM reads only; called on the BSP with
+/// IF=0, so no drain is mid-way through the cursors.
 pub fn hidSweepWanted() bool {
     if (!enumeration_done or device_count == 0) return false;
     if (@atomicLoad(bool, &keyboard.ext_events_pending, .acquire)) return true;
-    if (((evt_ring.trbs[evt_dequeue].control & 1) != 0) == evt_cycle) return true;
-    return mouse_ever_worked and !hasTabletDevice() and process.tick_count > mouse_event_tick + MOUSE_WATCHDOG_TICKS;
+    return ((evt_ring.trbs[evt_dequeue].control & 1) != 0) == evt_cycle;
 }
 
 pub fn pollHID() void {
@@ -2630,83 +2704,52 @@ pub fn pollHID() void {
     if (ring_emptied and xhci_irq_count == irq_seq_at_entry) {
         @atomicStore(bool, &keyboard.ext_events_pending, false, .release);
     }
-
-    // Watchdog: if mouse was working and stopped, flag for reset (done from main loop, not IRQ)
-    // Skip watchdog for tablets — they only send events on actual movement
-    if (mouse_ever_worked and !hasTabletDevice() and process.tick_count > mouse_event_tick + MOUSE_WATCHDOG_TICKS) {
-        mouse_needs_reset = true;
-        mouse_event_tick = process.tick_count;
-        // Wake the event-driven compositor so the reset actually runs.
-        // Without this, a wedged mouse would never recover because no
-        // other input event can fire while the mouse is stuck.
-        @import("../../ui/desktop/wake.zig").requestWake();
-    }
 }
 
-/// Flag: set by watchdog in IRQ context, consumed by desktop main loop
-pub var mouse_needs_reset: bool = false;
+const CC_BABBLE = 3;
+const CC_TRANSACTION = 4;
+const CC_STALL = 6;
+const CC_SPLIT = 36;
 
-/// Reset mouse transfer ring — MUST be called from main loop (not IRQ), needs interrupts enabled.
-pub fn resetMouseRing() void {
-    for (0..device_count) |i| {
-        if ((!devices[i].is_mouse and !devices[i].is_tablet) or !devices[i].active) continue;
+/// Errors in a row after which a device is given up.
+const MAX_HID_ERRORS = 8;
 
+/// Set in IRQ context when an interrupt endpoint halts, consumed by the
+/// desktop's main loop.
+pub var hid_needs_reset: bool = false;
+
+/// Restart the interrupt endpoints an error has halted. MUST be called from
+/// the main loop (not IRQ), needs interrupts enabled.
+///
+/// Silence is not an error: a mouse at rest answers NAK and no event comes.
+pub fn recoverHid() void {
+    hid_needs_reset = false; // first, so that a halt from here on is seen
+    for (devices[0..device_count], 0..) |*dev, i| {
+        if (!dev.active or !dev.halted) continue;
+        dev.halted = false;
+        const unplugged = readReg(portscAddr(dev.port)) & PORTSC_CCS == 0;
+        if (unplugged or dev.errors > MAX_HID_ERRORS) {
+            debug.klog("[xhci] slot {d} DCI {d}: {s}\n", .{ dev.slot_id, dev.ep_dci, if (unplugged) "unplugged" else "keeps failing, given up" });
+            dev.active = false;
+            continue;
+        }
         const ring = &hid_rings[i];
-        debug.klog("[xhci] Resetting mouse ring (enq={d})\n", .{ring.enqueue});
-
-        // 1. Stop Endpoint
-        const stop_result = sendCommand(TRB{
-            .param_lo = 0, .param_hi = 0, .status = 0,
-            .control = (TRB_STOP_EP << 10) | (@as(u32, devices[i].slot_id) << 24) | (@as(u32, devices[i].ep_dci) << 16),
-        });
-        debug.klog("[xhci] Stop EP: {s}\n", .{if (stop_result != null) "OK" else "FAIL"});
-
-        // 2. Zero ring and reset state
         @memset(@as([*]u8, @ptrFromInt(paging.physToVirt(ring.phys)))[0 .. RING_SIZE * 16], 0);
-        // Rewrite Link TRB (zeroing destroyed it)
-        ring.trbs[RING_SIZE - 1] = TRB{
-            .param_lo = @truncate(ring.phys), .param_hi = @truncate(ring.phys >> 32), .status = 0,
-            .control = (TRB_LINK << 10) | (1 << 1) | 1, // TC=bit1, Cycle=1
-        };
         ring.enqueue = 0;
         ring.cycle = true;
-
-        // 3. Set TR Dequeue Pointer
-        const deq_result = sendCommand(TRB{
-            .param_lo = @truncate(ring.phys | 1), .param_hi = @truncate(ring.phys >> 32), .status = 0,
-            .control = (TRB_SET_TR_DEQUEUE << 10) | (@as(u32, devices[i].slot_id) << 24) | (@as(u32, devices[i].ep_dci) << 16),
-        });
-        debug.klog("[xhci] Set TR Dequeue: {s}\n", .{if (deq_result != null) "OK" else "FAIL"});
-
-        // 4. Refill with unique buffers and correct size (8 bytes to avoid Babble Error)
-        const data_page = devices[i].data_phys;
-        if (data_page != 0) {
-            var fill: u32 = 0;
-            while (fill < NUM_INTR_TRBS) : (fill += 1) {
-                const buf_offset = data_page + @as(usize, fill) * 16;
-                ringEnqueue(ring, TRB{
-                    .param_lo = @truncate(buf_offset), .param_hi = @truncate(buf_offset >> 32),
-                    .status = 8,
-                    .control = (TRB_NORMAL << 10) | (1 << 5),
-                });
-            }
-        }
-
-        // 5. Doorbell
-        ringDoorbell(devices[i].slot_id, devices[i].ep_dci);
-        mouse_needs_reset = false;
-        mouse_event_tick = process.tick_count;
-        debug.klog("[xhci] Mouse ring reset done, enq={d}\n", .{ring.enqueue});
+        const ok = restartEndpoint(dev.slot_id, dev.ep_dci, ring);
+        debug.klog("[xhci] slot {d} DCI {d}: endpoint restart {s}\n", .{ dev.slot_id, dev.ep_dci, if (ok) "OK" else "FAILED" });
+        if (ok) queueInterruptTransfers(@intCast(i)) else dev.active = false;
     }
 }
 
 // --- HID Report Processing ---
 
 // Boot keyboard report: [modifier, reserved, key1, key2, key3, key4, key5, key6]
-var prev_keys: [6]u8 = [_]u8{0} ** 6;
 var prev_modifiers: u8 = 0;
 
-fn processKeyboardReport(data: [*]volatile const u8) void {
+fn processKeyboardReport(dev: *DeviceSlot, data: [*]volatile const u8) void {
+    const prev_keys = &dev.prev_keys;
     const modifiers = data[0];
     // Ctrl, Alt or the GUI key going down or up. One the host never
     // released shows here: letters then come as control codes.
@@ -2736,7 +2779,7 @@ fn processKeyboardReport(data: [*]volatile const u8) void {
 
         // Check if this key was already pressed
         var was_pressed = false;
-        for (&prev_keys) |pk| {
+        for (prev_keys) |pk| {
             if (pk == key) { was_pressed = true; break; }
         }
 
@@ -2770,7 +2813,7 @@ fn processKeyboardReport(data: [*]volatile const u8) void {
 
     // Update key_state from current HID report for keyHeld() polling
     // First: clear all previously held keys
-    for (&prev_keys) |pk| {
+    for (prev_keys) |pk| {
         if (pk != 0) {
             const sc = hidUsageToScancode(pk);
             if (sc != 0) keyboard.key_state[sc] = false;
@@ -2789,11 +2832,29 @@ fn processKeyboardReport(data: [*]volatile const u8) void {
     @memcpy(prev_keys[0..6], data[2..8]);
 }
 
+// Boot mouse report: [buttons, dx, dy]
 fn processMouseReport(data: [*]volatile const u8) void {
-    const buttons = data[0];
-    const dx: i32 = @as(i32, @as(i8, @bitCast(data[1])));
-    const dy: i32 = @as(i32, @as(i8, @bitCast(data[2])));
+    movePointer(data[0], @as(i8, @bitCast(data[1])), @as(i8, @bitCast(data[2])), 0);
+}
 
+fn processPointerReport(layout: *const hid_report.Pointer, report: []const volatile u8) void {
+    const s = layout.decode(report) orelse return;
+    if (layout.absolute) {
+        placePointer(s.buttons, scaled(s.x, layout.x, mouse.screen_w), scaled(s.y, layout.y, mouse.screen_h), s.wheel);
+    } else {
+        movePointer(s.buttons, s.x, s.y, s.wheel);
+    }
+}
+
+/// An absolute coordinate as a pixel of a screen `size` wide.
+fn scaled(v: i32, field: hid_report.Field, size: i32) i32 {
+    const range = @as(i64, field.max) - field.min + 1;
+    if (range <= 0) return 0;
+    const px = @divFloor((@as(i64, v) - field.min) * size, range);
+    return @intCast(@max(0, @min(px, size - 1)));
+}
+
+fn movePointer(buttons: u8, dx: i32, dy: i32, wheel_delta: i32) void {
     const prev_buttons = mouse.buttons;
     mouse.setButtons(buttons & 0x07);
     const buttons_changed = mouse.buttons != prev_buttons;
@@ -2806,46 +2867,35 @@ fn processMouseReport(data: [*]volatile const u8) void {
             adx = @divTrunc(adx, 2);
             ady = @divTrunc(ady, 2);
         } else if (mouse.speed == 2) {
-            adx *= 2;
-            ady *= 2;
+            adx *|= 2;
+            ady *|= 2;
         }
 
         mouse.raw_dx +%= adx;
         mouse.raw_dy +%= ady;
-        mouse.x += adx;
-        mouse.y += ady;
+        mouse.x +|= adx;
+        mouse.y +|= ady;
         if (mouse.x < 0) mouse.x = 0;
         if (mouse.y < 0) mouse.y = 0;
         if (mouse.x >= mouse.screen_w) mouse.x = mouse.screen_w - 1;
         if (mouse.y >= mouse.screen_h) mouse.y = mouse.screen_h - 1;
         mouse.moved = true;
-    } else if (buttons_changed) {
+    } else if (buttons_changed or wheel_delta != 0) {
         // Click without motion — still needs to wake the event-driven
         // compositor so the click reaches the focused window.
         mouse.moved = true;
     }
+    if (wheel_delta != 0) mouse.wheel +%= wheel_delta;
 }
 
-fn processTabletReport(data: [*]volatile const u8) void {
-    const buttons = data[0];
-    const abs_x: u32 = @as(u32, data[1]) | (@as(u32, data[2]) << 8);
-    const abs_y: u32 = @as(u32, data[3]) | (@as(u32, data[4]) << 8);
-    // QEMU usb-tablet HID descriptor: byte 5 is signed -127..127 wheel delta.
-    const wheel_delta: i32 = @as(i32, @as(i8, @bitCast(data[5])));
-
+fn placePointer(buttons: u8, x: i32, y: i32, wheel_delta: i32) void {
     const prev_buttons = mouse.buttons;
     const prev_x = mouse.x;
     const prev_y = mouse.y;
 
     mouse.setButtons(buttons & 0x07);
-
-    const sw: u32 = @intCast(mouse.screen_w);
-    const sh: u32 = @intCast(mouse.screen_h);
-    mouse.x = @intCast((abs_x * sw) / 32768);
-    mouse.y = @intCast((abs_y * sh) / 32768);
-
-    if (mouse.x >= mouse.screen_w) mouse.x = mouse.screen_w - 1;
-    if (mouse.y >= mouse.screen_h) mouse.y = mouse.screen_h - 1;
+    mouse.x = x;
+    mouse.y = y;
     if (wheel_delta != 0) mouse.wheel +%= wheel_delta;
     // Only flag `moved` when state actually changed. QEMU's usb-tablet
     // emits a HID report at ~125 Hz regardless of motion; with the
@@ -2976,14 +3026,7 @@ pub fn getMmioBase() usize {
 
 pub fn hasUsbMouse() bool {
     for (0..device_count) |i| {
-        if (devices[i].active and (devices[i].is_mouse or devices[i].is_tablet)) return true;
-    }
-    return false;
-}
-
-pub fn hasTabletDevice() bool {
-    for (0..device_count) |i| {
-        if (devices[i].active and devices[i].is_tablet) return true;
+        if (devices[i].active and devices[i].is_mouse) return true;
     }
     return false;
 }

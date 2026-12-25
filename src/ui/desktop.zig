@@ -364,10 +364,8 @@ pub fn run() void {
         const toast_stepped = toast.tick(process.tick_count);
         if (toast.isActive()) wake.requestSelfWake(toast.nextWake(process.tick_count));
 
-        // Reset mouse transfer ring if watchdog flagged it (must run outside IRQ)
-        if (xhci.mouse_needs_reset) {
-            xhci.resetMouseRing();
-        }
+        // Restart USB input endpoints an error has halted (must run outside IRQ)
+        if (xhci.hid_needs_reset) xhci.recoverHid();
 
         var dirty: DirtyKind = if (dirty_rects_mod.force_full_kind) .full else .none;
         // `force_full_kind` semantically means "the previous frame painted
