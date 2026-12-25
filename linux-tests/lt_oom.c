@@ -2,7 +2,8 @@
 // one ended (SIGKILL); a bystander keeps forking, copying on write and
 // mapping right through it; the memory is back afterwards. Then the same
 // with two at once, one taking shared memory and one that forks; then
-// beside a larger process that oom_score_adj keeps out of the choice.
+// beside a larger process that oom_score_adj keeps out of the choice. Before
+// all that, a fork while pages of the parent are out on swap.
 // Run by boot mode 19 (src/test/linux_selftest.zig); exit 0 = every check
 // passed, else the number of the first failed check.
 
@@ -149,8 +150,66 @@ static int memory_back(long want_kb, int ms) {
     return 1;
 }
 
+static unsigned char stamp(size_t i, int who) { return (unsigned char)(i % 199 + 1 + who * 7); }
+
+// Pages first..end of `a` are as `was` left them; then `now` leaves its own
+// stamp on each.
+static int pages_are(unsigned char *a, size_t first, size_t end, int was, int now) {
+    size_t zero = 0, wrong = 0;
+    for (size_t i = first; i < end; i++) {
+        unsigned char *p = a + i * PG;
+        if (p[0] != stamp(i, was) || p[PG - 1] != stamp(i, was)) p[0] == 0 ? zero++ : wrong++;
+        p[0] = p[PG - 1] = stamp(i, now);
+    }
+    if (zero + wrong != 0) printf("lt_oom: of %zu pages %zu are zeros, %zu hold something else\n", end - first, zero, wrong);
+    return zero + wrong == 0;
+}
+
+// The pages a parent has on swap are its children's too, and what each writes
+// after the fork is its own.
+static void fork_beside_swap(void) {
+    long swap0 = meminfo_kb("SwapFree:");
+    if (swap0 < 100 * 1024) return;
+    // The lower mapping is the one looked at first for pages to put out.
+    size_t press_len = (size_t)meminfo_kb("MemFree:") * 1024 + 96 * MB, len = 24 * MB, pages = len / PG;
+    char *press = mmap(NULL, press_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    unsigned char *a = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(press != MAP_FAILED && a != MAP_FAILED, "a mapping to fork with and one to push it out");
+    for (size_t i = 0; i < pages; i++) a[i * PG] = a[i * PG + PG - 1] = stamp(i, 0);
+    for (size_t o = 0; o < press_len; o += PG) {
+        press[o] = 1;
+        if (o % (4 * MB) == 0 && swap0 - meminfo_kb("SwapFree:") > (long)(len / 1024) + 8 * 1024) break;
+    }
+    munmap(press, press_len);
+    long out = swap0 - meminfo_kb("SwapFree:");
+    if (out < (long)(len / 1024 / 4)) printf("lt_oom: only %ld kB went to swap\n", out);
+    CHECK(out >= (long)(len / 1024 / 4), "a good part of its pages is out on swap");
+
+    pid_t c = fork();
+    CHECK(c >= 0, "fork with pages on swap");
+    if (c == 0) {
+        pid_t cc = fork();
+        if (cc < 0) _exit(1);
+        if (cc == 0) _exit(pages_are(a, 0, pages, 0, 1) ? 0 : 2);
+        int ok = pages_are(a, 0, pages, 0, 2), st = 0;
+        if (waitpid(cc, &st, 0) != cc || st != 0) _exit(3);
+        _exit(ok && pages_are(a, 0, pages, 2, 2) ? 0 : 4);
+    }
+    int st = 0, same = pages_are(a, 0, pages / 2, 0, 3);
+    CHECK(waitpid(c, &st, 0) == c, "wait for the child");
+    if (st != 0) printf("lt_oom: the child's status is 0x%x\n", st);
+    CHECK(st == 0, "the child and its child found the parent's pages");
+    CHECK(same && pages_are(a, pages / 2, pages, 0, 3), "the parent's pages are as it left them");
+    munmap(a, len);
+    long left = swap0 - meminfo_kb("SwapFree:");
+    if (left > 2048) printf("lt_oom: %ld kB of swap still in use, %ld kB were\n", left, out);
+    CHECK(left <= 2048, "and their room on swap is free again");
+    printf("lt_oom: forked with %ld kB on swap\n", out);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    fork_beside_swap();
     long total_kb = meminfo_kb("MemTotal:"), free0_kb = meminfo_kb("MemFree:");
     CHECK(total_kb > 0 && free0_kb > 0, "/proc/meminfo names the memory");
     // More than there is, swap included: a hog that gets there was not stopped.

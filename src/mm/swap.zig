@@ -73,6 +73,11 @@ var used_count: usize = 0; // (a) bumped by alloc/freeSlot; consumers may read o
 // sized in init().
 var slot_gen: []u8 = &.{};
 
+comptime {
+    // SlotMap.more counts address spaces.
+    std.debug.assert(@import("../config.zig").MAX_PROCS <= 256);
+}
+
 /// Everything the slot lock protects, behind the lock (util/guarded.zig):
 /// the free-slot bitmap + the round-robin scan hint. Evict / swap-in run in
 /// the page-fault handler on any CPU, so allocSlot/freeSlot must be
@@ -83,6 +88,10 @@ const SlotMap = struct {
     /// Bit set = slot in use. Sized in init(); the bits past the device's
     /// last slot are set for good.
     used: []u64 = &.{},
+    /// Owners of a slot in use beyond the first: a fork gives the child the
+    /// pages its parent has on swap by naming the same slots (share). At most
+    /// one an address space, so a byte holds it.
+    more: []u8 = &.{},
     next_scan: usize = 0, // round-robin hint for allocSlot
 
     inline fn bit(slot: usize) u64 {
@@ -141,7 +150,28 @@ pub fn allocSlot() ?u32 {
     return @intCast(s);
 }
 
-/// Release a swap slot (after its page was read back in, or its owner died).
+/// One more owner for the page the SWAPPED entry `pte` names: the entry can
+/// go into another address space as it is, and each gives its share back by
+/// freeSlot. False when `pte` is not one, or its slot is free by now: the entry
+/// is out of date. A slot freed and taken again since is a stranger's: look at
+/// the entry once more after this, and `unshare` if it changed.
+pub fn share(pte: u64) bool {
+    if (!pteIsSwapped(pte)) return false;
+    const slot = pteSlot(pte);
+    const h = slots.acquire();
+    defer h.release();
+    if (slot >= num_slots or !h.ptr.bitGet(slot)) return false;
+    h.ptr.more[slot] += 1;
+    return true;
+}
+
+/// What `share` took, back.
+pub fn unshare(pte: u64) void {
+    freeSlot(pteSlot(pte));
+}
+
+/// Release a swap slot (after its page was read back in, or its owner died):
+/// this owner's share of it, and the slot itself with the last one.
 /// Locking: acquires the slot lock internally. Out-of-range and double-free
 /// paths warn via `kwarn` so a caller's bookkeeping bug is observable rather
 /// than silently absorbed (mtswap-style stress would otherwise hide drift).
@@ -154,6 +184,10 @@ pub fn freeSlot(slot: u32) void {
     defer h.release();
     if (!h.ptr.bitGet(slot)) {
         debug.kwarn(@src(), "freeSlot double-free slot={d}", .{slot});
+        return;
+    }
+    if (h.ptr.more[slot] != 0) {
+        h.ptr.more[slot] -= 1;
         return;
     }
     h.ptr.bitClear(slot);
@@ -219,7 +253,8 @@ pub fn init() void {
     }
     const gens = allocTable(u8, n);
     const words = allocTable(u64, (n + 63) / 64);
-    if (gens == null or words == null) {
+    const more = allocTable(u8, n);
+    if (gens == null or words == null or more == null) {
         debug.klog("[swap] no memory for the tables of {d} slots — swap disabled\n", .{n});
         return;
     }
@@ -227,6 +262,7 @@ pub fn init() void {
         const h = slots.acquire();
         defer h.release();
         h.ptr.used = words.?;
+        h.ptr.more = more.?;
         var past = n;
         while (past < words.?.len * 64) : (past += 1) h.ptr.bitSet(past);
     }

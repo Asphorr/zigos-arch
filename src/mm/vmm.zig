@@ -120,10 +120,8 @@ pub fn destroyAddressSpace(pml4: Root, pml4_phys: Phys) void {
 /// finds a single owner and makes it writable again. No flush is needed
 /// for that either: a stale writable entry leads to a frame the parent owns alone.
 ///
-/// A page the parent has on swap is NOT copied: the child finds zeros there,
-/// or the file's bytes. Harmless to a child that execs at once, wrong for one
-/// that goes on running (a shell's subshell). A fix gives the child a swap
-/// slot of its own, or brings the parent's pages in first.
+/// A page the parent has on swap stays there, with both as its owners
+/// (swap.share): whoever touches it first reads a copy of its own.
 pub fn cloneAddressSpace(parent: Root, parent_space: Space, phys_out: *Phys) ?Root {
     const child = createAddressSpace(phys_out) orelse return null;
     var spans = tables.Spans.all(parent);
@@ -138,8 +136,8 @@ pub fn cloneAddressSpace(parent: Root, parent_space: Space, phys_out: *Phys) ?Ro
 }
 
 /// Take a reference to the page `pte` maps, make the entry copy-on-write if
-/// it was writable, and return it for the other address space; 0 when there
-/// is no page to share.
+/// it was writable, and return it for the other address space. A page on swap
+/// gets one more owner there. 0 when there is no page to share.
 ///
 /// The CPU sets accessed and dirty bits meanwhile, so the entry is changed by
 /// CAS and tried again. The rest of the care is for an entry that changes
@@ -149,7 +147,13 @@ pub fn cloneAddressSpace(parent: Root, parent_space: Space, phys_out: *Phys) ?Ro
 fn shareLeaf(pte: *u64) u64 {
     while (true) {
         const old = @atomicLoad(u64, pte, .acquire);
-        if (!pte_mod.holdsUserFrame(old)) return 0;
+        if (!pte_mod.holdsUserFrame(old)) {
+            if (swap.share(old)) {
+                if (@atomicLoad(u64, pte, .acquire) == old) return old;
+                swap.unshare(old);
+            } else if (@atomicLoad(u64, pte, .acquire) == old) return 0;
+            continue;
+        }
         const frame = tables.frameOf(old);
         // Device memory (a DAX window, a GPU blob) has no count to share it
         // by, and its driver ends the mapping with its owner.

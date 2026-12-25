@@ -19,6 +19,7 @@ const ext2 = @import("ext2/ext2.zig");
 const devfs = @import("devfs.zig");
 const heap = @import("../mm/heap.zig");
 const pmm = @import("../mm/pmm.zig");
+const swap = @import("../mm/swap.zig");
 const vmm = @import("../mm/vmm.zig");
 const memmap = @import("../mm/memmap.zig");
 const shm = @import("../mm/shm.zig");
@@ -786,13 +787,15 @@ fn renderMeminfo(out: *Out) void {
     const total: u64 = pmm.managedFrameCount();
     const free: u64 = pmm.freeFrameCount();
     const used = total -| free;
+    const swap_total = kb(swap.slotsTotal());
+    const swap_used = kb(swap.slotsUsed());
     const rows = [_]struct { []const u8, u64 }{
         .{ "MemTotal", kb(total) },        .{ "MemFree", kb(free) },         .{ "MemAvailable", kb(free) },
         .{ "Buffers", 0 },                 .{ "Cached", 0 },                 .{ "SwapCached", 0 },
         .{ "Active", kb(used) },           .{ "Inactive", 0 },               .{ "Active(anon)", kb(used) },
         .{ "Inactive(anon)", 0 },          .{ "Active(file)", 0 },           .{ "Inactive(file)", 0 },
-        .{ "Unevictable", 0 },             .{ "Mlocked", 0 },                .{ "SwapTotal", 0 },
-        .{ "SwapFree", 0 },                .{ "Dirty", 0 },                  .{ "Writeback", 0 },
+        .{ "Unevictable", 0 },             .{ "Mlocked", 0 },                .{ "SwapTotal", swap_total },
+        .{ "SwapFree", swap_total -| swap_used }, .{ "Dirty", 0 },           .{ "Writeback", 0 },
         .{ "AnonPages", kb(used) },        .{ "Mapped", 0 },                 .{ "Shmem", 0 },
         .{ "KReclaimable", 0 },            .{ "Slab", 0 },                   .{ "SReclaimable", 0 },
         .{ "SUnreclaim", 0 },              .{ "KernelStack", 0 },            .{ "PageTables", 0 },

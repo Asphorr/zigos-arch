@@ -29,7 +29,7 @@ ZIG=/opt/zig-x86_64-linux-0.15.2/zig tools/vmm-test/run.sh
 | more than one Reclaim chunk | 1200 pages, none free before `flush` |
 | outside the user window | `BadVA` / null, no table made |
 | faults of four threads | same pages at once: one frame a page, no table lost |
-| fork beside evictions and faults | 4000 forks while another thread takes pages away and brings them back without the lock: every reference balanced |
+| fork beside evictions and faults | 4000 forks while another thread takes pages away and brings them back without the lock: every reference balanced, to frames and to swap slots |
 
 Mutants checked when this landed (each killed): a table linked by a plain
 store, the losing table not given back, an install over a page on swap,

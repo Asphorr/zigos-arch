@@ -283,6 +283,10 @@ const Run = struct {
         };
         var child: Space = .{ .pml4 = pml4, .phys = phys };
         for (&s.model, &child.model) |*m, *c| {
+            if (pte.decode(m.*) == .swapped) {
+                c.* = m.*;
+                slots += 1;
+            }
             if (m.* & P == 0) continue;
             const f = (m.* & paging.PAGE_MASK) / PAGE;
             if (f >= pmm.DEVICE) continue;
@@ -442,10 +446,12 @@ test "fork beside evictions and faults" {
                 const f = Phys.of(w & paging.PAGE_MASK);
                 if (w & P != 0) {
                     if (pmm.frameRefCount(f) != 1) continue;
-                    if (@cmpxchgStrong(u64, p, w, (3 << 12) | pte.SWAPPED_MARK, .seq_cst, .seq_cst) == null) pmm.freeFrame(f);
+                    if (@cmpxchgStrong(u64, p, w, (3 << 12) | pte.SWAPPED_MARK, .seq_cst, .seq_cst) != null) continue;
+                    _ = @atomicRmw(i64, &swap.slots_used, .Add, 1, .monotonic);
+                    pmm.freeFrame(f);
                 } else {
                     const new = pmm.allocFrameUser().?;
-                    if (@cmpxchgStrong(u64, p, w, new.raw() | paging.USER | RW | P, .seq_cst, .seq_cst) != null) pmm.freeFrame(new);
+                    if (@cmpxchgStrong(u64, p, w, new.raw() | paging.USER | RW | P, .seq_cst, .seq_cst) == null) swap.unshare(w) else pmm.freeFrame(new);
                 }
             }
         }
@@ -462,5 +468,5 @@ test "fork beside evictions and faults" {
     // A reference too many leaves a frame behind, one too few frees it twice.
     vmm.destroyAddressSpace(s.pml4, s.phys);
     try expectEqual(0, pmm.tablesUsed() + pmm.pagesUsed());
-    swap.slots_used = 0;
+    try expectEqual(0, swap.slots_used);
 }
