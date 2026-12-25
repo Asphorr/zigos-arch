@@ -869,8 +869,9 @@ pub fn createIdleProcess() void {
 /// (BSP-pinned, interactive priority) and any future kernel threads.
 ///
 /// `entry` must be `fn() callconv(.c) noreturn` — never returns. The
-/// switchTo asm `ret`s to it directly; there's no iretq frame and no user
-/// mode. Function runs in CS=0x08, RSP=this PCB's kstack.
+/// switchTo asm gets to it through kernelThreadStub; there's no iretq frame
+/// and no user mode. Function runs in CS=0x08, RSP=this PCB's kstack, with
+/// interrupts on.
 ///
 /// `kstack_bytes` is the stack the task needs; every task runs on its pool
 /// slot (KSTACK_SIZE with a guard page below). A request past KSTACK_SIZE
@@ -894,8 +895,8 @@ pub fn createKernelTask(
 
     const sw_base: [*]u64 = @ptrFromInt(stack_top - dspec.kthread_bytes);
     for (0..dspec.switch_frame.count) |k| sw_base[k] = 0;
-    sw_base[dspec.ret_slot] = entry_fn_addr;
-    sw_base[dspec.kthread_ret_pad] = 0;
+    sw_base[dspec.ret_slot] = @intFromPtr(&@import("sched_asm.zig").kernelThreadStub);
+    sw_base[dspec.kthread_ret_pad] = entry_fn_addr;
 
     process.procs[i].kernel_esp = stack_top - dspec.kthread_bytes;
     process.procs[i].kernel_stack_top = stack_top;

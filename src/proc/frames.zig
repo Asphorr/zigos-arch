@@ -161,7 +161,9 @@ pub const dispatch = struct {
 
     /// Kernel-thread variant (idle tasks, S3 idle re-plant, kernel
     /// tasks): no pt_regs — switchTo's ret lands DIRECTLY in the entry
-    /// fn. The frame is the switch frame + planted entry address + one
+    /// fn, but for kernel tasks, which go through sched_asm's
+    /// kernelThreadStub: it finds the entry in the poison slot and clears
+    /// that. The frame is the switch frame + planted entry address + one
     /// poison return slot, which also lands the entry fn at
     /// RSP ≡ 8 (mod 16), exactly what a SysV `call` would have produced.
     pub const kthread_bytes = switch_frame_bytes + 8;

@@ -2,6 +2,7 @@ const std = @import("std");
 const logfmt = @import("../util/logfmt.zig");
 const io = @import("../io.zig");
 const virtio_console = @import("../driver.zig").virtio_console;
+const softirq = @import("../irq/softirq.zig");
 
 const PORT: u16 = 0x3F8; // COM1
 
@@ -231,12 +232,17 @@ pub fn drainToPort() void {
     var console = virtio_console.isReady();
     // Per-invocation cap: ksoftirqd also drains .hid (input) — a full-ring
     // drain at ~µs-per-char of port VM exits would block input for tens of
-    // ms under storm logging. 4 KB ≈ a few ms worst case; the leftover
+    // ms under storm logging. 4 KB is a few ms as a rule; the leftover
     // keeps pendingToPort() nonzero so the next tick re-raises us. The
     // console costs an exit per chunk, not per byte: it takes the lot.
     const uart_budget: u32 = 4096;
     var budget: u32 = if (console) RING_LEN else uart_budget;
+    var begun = false;
     while (budget > 0) {
+        // The port is slow, a second for a budget at worst: the other tasks
+        // of this CPU get their turns in between.
+        if (begun and !console and !softirq.giveWay(.klog)) break;
+        begun = true;
         // Said before `deferred` is looked at: the emergency flush clears
         // that and then looks at this, so one of the two sees the other.
         @atomicStore(bool, &drainer_sending, true, .seq_cst);
@@ -248,7 +254,7 @@ pub fn drainToPort() void {
             // Writers lapped us; ringRead will jump the cursor forward.
             port_lost_bytes +%= behind - RING_LEN;
         }
-        const chunk_len: u32 = if (console) drain_chunk.len else 256;
+        const chunk_len: u32 = if (console) drain_chunk.len else 64;
         const n = ringRead(&drain_pos, &drain_chunk, chunk_len);
         if (n == 0) break;
         if (!console or !virtio_console.write(drain_chunk[0..n])) {
@@ -481,6 +487,13 @@ pub inline fn print(comptime format: []const u8, args: anytype) void {
 
 /// `print` with its arguments packed: the one body behind every call.
 pub noinline fn printv(table: []const logfmt.Piece, vals: []const logfmt.Val) void {
+    // The buffer is the CPU's: nothing else here may print until the line is
+    // out of it.
+    var flags: u64 = undefined;
+    asm volatile ("pushfq; pop %[f]; cli"
+        : [f] "=r" (flags),
+        :: .{ .memory = true });
+    defer if (flags & 0x200 != 0) asm volatile ("sti" ::: .{ .memory = true });
     // myCpuId is one rdtscp; the LAPIC ID register it falls back to is a VM
     // exit (14–31k cycles nested), once per log line. 0 before SMP init,
     // which is the BSP.

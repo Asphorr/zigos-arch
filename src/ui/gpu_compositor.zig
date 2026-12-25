@@ -2764,8 +2764,7 @@ fn recordRenderPass(bg_push: *const [32]u8, per_scissor: usize) void {
 
 pub fn taskEntry() callconv(.c) noreturn {
     // A kernel task the desktop spawns (boot mode 9), on whichever CPU picks
-    // it up; kernel tasks start with interrupts off.
-    asm volatile ("sti");
+    // it up.
     run();
     asm volatile ("ud2");
     unreachable;

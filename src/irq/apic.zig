@@ -868,9 +868,16 @@ fn icrSend(target_id: u32, command: u32) void {
         msr.write(lapicMsr(LAPIC_ICR_LO), (@as(u64, target_id) << 32) | @as(u64, command));
         return;
     }
+    // Two writes: an interrupt between them that sends one of its own would
+    // turn this one to its target.
+    var flags: u64 = undefined;
+    asm volatile ("pushfq; pop %[f]; cli"
+        : [f] "=r" (flags),
+        :: .{ .memory = true });
     lapicWrite(LAPIC_ICR_HI, target_id << 24);
     lapicWrite(LAPIC_ICR_LO, command);
     while (lapicRead(LAPIC_ICR_LO) & (1 << 12) != 0) asm volatile ("pause");
+    if (flags & 0x200 != 0) asm volatile ("sti" ::: .{ .memory = true });
 }
 
 pub fn sendInitIPI(target_id: u32) void {

@@ -35,6 +35,7 @@ const std = @import("std");
 const smp = @import("../cpu/smp.zig");
 const process = @import("../proc/process.zig");
 const serial = @import("../debug/serial.zig");
+const irq0 = @import("../cpu/idt/irq0.zig");
 const lprof = @import("../debug/linux_prof.zig");
 
 /// Bottom-half identifiers. Each maps to one bit of `CpuLocal.softirq_pending`
@@ -131,6 +132,14 @@ fn drain(cpu: *smp.CpuLocal) u32 {
         }
     }
     return ran;
+}
+
+/// For the bottom half `me`, when it has a lot to do, between two parts of
+/// it: whoever else is to run on this CPU goes first. False if another bottom
+/// half waits: it returns, and is raised again for the rest.
+pub fn giveWay(me: Softirq) bool {
+    if (irq0.localRqHasWork()) @import("../proc/sched_asm.zig").softYield();
+    return @atomicLoad(u32, &smp.myCpu().softirq_pending, .acquire) & ~maskBit(me) == 0;
 }
 
 /// Per-CPU `ksoftirqd` entry. Drains pending bottom-halves, then parks on

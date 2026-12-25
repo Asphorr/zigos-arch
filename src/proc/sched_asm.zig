@@ -198,6 +198,20 @@ fn softYieldRaw() void {
     if (flags & 0x200 != 0) asm volatile ("sti");
 }
 
+/// Where a kernel thread starts. switchTo gets here with interrupts off, as
+/// it gets to every task; the others turn them on again on their way back to
+/// what they were doing, and a thread that is new must do so here, or it and
+/// all it calls run with them off for good. Its entry lies where a return
+/// address would; the entry finds a null there, the end of a backtrace.
+pub fn kernelThreadStub() callconv(.naked) void {
+    asm volatile (
+        \\ movq (%%rsp), %%rax
+        \\ movq $0, (%%rsp)
+        \\ sti
+        \\ jmpq *%%rax
+    );
+}
+
 /// Common pre-iretq sanity check shared by `retToUserStub` (sched_asm.zig),
 /// `isr_irq0`, `isr_common_exc`, and the dynamic-IRQ stubs (idt.zig).
 ///

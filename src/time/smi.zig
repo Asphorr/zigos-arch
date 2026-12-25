@@ -310,6 +310,7 @@ fn tickBody() void {
     // BSP sleeping 10 quanta produces a 100ms gap BY DESIGN — only time
     // beyond (armed - one quantum) + slop is an anomaly. Ruler units.
     const stall_threshold = stall_threshold_base + @as(u64, armed_quanta_max - 1) * ruler_per_quantum;
+    const armed = armed_quanta_max;
     @atomicStore(u32, &armed_quanta_max, 1, .monotonic);
     if (delta < stall_threshold) return;
     // Atomic store: keyboard.pollRepeat reads this cross-CPU (desktop loop
@@ -321,6 +322,8 @@ fn tickBody() void {
     if (us >= BIG_STALL_US) {
         @atomicStore(u64, &big_stall_events, big_stall_events +% 1, .monotonic);
     }
+    // The longest so far is always told, whatever the rate limit.
+    const longest = us > max_stall_us and us >= 100_000;
     if (us > max_stall_us) max_stall_us = us;
 
     // Corroboration for cpu0's gap: did THIS cpu record a cli-hold ending
@@ -384,8 +387,11 @@ fn tickBody() void {
         }
     }
     // Rate limit: log at most once per second (every 100 BSP IRQ0s).
-    if (sample_count - last_log_tick < 100) return;
+    if (sample_count - last_log_tick < 100 and !longest) return;
     last_log_tick = sample_count;
+    if (longest) debug.klog("[smi] the longest yet, {d} ms: the timer was set for {d} ticks, cpu0 is in task {d}\n", .{
+        us / 1000, armed, smp.currentPid() orelse 0,
+    });
 
     if (tsc_per_quantum > 0) {
         // Lock-attribution: any lock CURRENTLY held >5ms (half the 10ms
