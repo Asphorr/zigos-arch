@@ -47,6 +47,7 @@ var nam_base: u16 = 0;
 var nabm_base: u16 = 0;
 var bdl_phys: usize = 0;
 var buf_phys: usize = 0;
+var bars: pci.SavedBars = .{};
 // Under the mixer's lock. Buffers go round: the next one to fill, and the
 // frames in each.
 var next: u8 = 0;
@@ -71,12 +72,45 @@ pub fn init() bool {
     // reads them once we write PO_BDBAR and the PCM channel kicks off.
     _ = iommu.enableIsolation(dev.bus, dev.dev, dev.func);
 
+    bars = pci.SavedBars.of(dev);
     // I/O BARs already had the type bit stripped during enumeration.
     nam_base = @truncate(dev.bars[0]);
     nabm_base = @truncate(dev.bars[1]);
 
     debug.klog("[ac97] NAM=0x{X:0>4} NABM=0x{X:0>4}\n", .{ nam_base, nabm_base });
 
+    // The BDL and the buffers it lists: AC97 has 32-bit address registers.
+    const bdl = pmm.allocFrameBelow4G() orelse return false;
+    const buf = pmm.allocContiguousBelow4G(BUF_PAGES) orelse {
+        pmm.freeFrame(bdl);
+        return false;
+    };
+    bdl_phys = bdl.raw();
+    buf_phys = buf.raw();
+    @memset(bdl.toVirt().ptr([*]u8)[0..4096], 0);
+    @memset(buf.toVirt().ptr([*]u8)[0 .. BUF_PAGES * 4096], 0);
+    _ = iommu.dmaMap(dev.bus, dev.dev, dev.func, bdl_phys, 4096, .{});
+    _ = iommu.dmaMap(dev.bus, dev.dev, dev.func, buf_phys, BUF_PAGES * 4096, .{});
+
+    program();
+    debug.klog("[ac97] Initialized (sample rate: {d} Hz)\n", .{mixer.RATE});
+    bind.commit();
+    return true;
+}
+
+/// After S3: the device is as it was at power-on, our memory is not.
+pub fn resumeFromS3() bool {
+    const dev = pci.findByClass(0x04, 0x01, 0x00) orelse return false;
+    bars.restore(dev);
+    var bind = pci.bindDeviceLegacyIrq(dev);
+    defer bind.deinit();
+    program();
+    bind.commit();
+    return true;
+}
+
+/// Reset the codec and the output channel and set them up.
+fn program() void {
     // Cold reset via Global Control
     io.outl(nabm_base + GLOB_CNT, 0x02); // cold reset
     delay.ms(10);
@@ -107,15 +141,6 @@ pub fn init() bool {
     // Set sample rate
     io.outb16(nam_base + NAM_SAMPLE_RATE, mixer.RATE);
 
-    // The BDL and the buffers it lists: AC97 has 32-bit address registers.
-    bdl_phys = (pmm.allocFrameBelow4G() orelse return false).raw();
-    @memset(@as([*]u8, @ptrFromInt(paging.physToVirt(bdl_phys)))[0..4096], 0);
-    _ = iommu.dmaMap(dev.bus, dev.dev, dev.func, bdl_phys, 4096, .{});
-
-    buf_phys = (pmm.allocContiguousBelow4G(BUF_PAGES) orelse return false).raw();
-    @memset(@as([*]u8, @ptrFromInt(paging.physToVirt(buf_phys)))[0 .. BUF_PAGES * 4096], 0);
-    _ = iommu.dmaMap(dev.bus, dev.dev, dev.func, buf_phys, BUF_PAGES * 4096, .{});
-
     // Reset PCM out channel
     io.outb(nabm_base + PO_CR, 0x02); // reset
     delay.ms(1);
@@ -123,10 +148,8 @@ pub fn init() bool {
 
     // Set BDL base address
     io.outl(nabm_base + PO_BDBAR, @truncate(bdl_phys));
-
-    debug.klog("[ac97] Initialized (sample rate: {d} Hz)\n", .{mixer.RATE});
-    bind.commit();
-    return true;
+    next = 0;
+    started = false;
 }
 
 pub const device = mixer.Device{ .queued = queued, .submit = submit };

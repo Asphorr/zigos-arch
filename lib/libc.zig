@@ -855,9 +855,19 @@ pub fn centerMouse() void {
     _ = syscall(28, 0, 0);
 }
 
-/// Write 16-bit signed stereo PCM samples to the audio device (22050 Hz).
+/// Play 16-bit signed stereo PCM samples (22050 Hz), all of them: waits while
+/// the kernel has a fifth of a second to play already. False when there is no
+/// device or it does not play.
 pub fn audioWrite(samples: [*]const i16, num_stereo_samples: u32) bool {
-    return syscall(38, @truncate(@intFromPtr(samples)), num_stereo_samples) == 0;
+    var done: u32 = 0;
+    while (done < num_stereo_samples) {
+        const n = @min(num_stereo_samples - done, 8192); // the most the call takes
+        const r = syscall(38, @truncate(@intFromPtr(samples + done * 2)), n);
+        if (!isErr(r)) {
+            done += r;
+        } else if (errnoOf(r) != .EINTR) return false;
+    }
+    return true;
 }
 
 pub fn fsize(name: []const u8) ?u32 {

@@ -5,7 +5,7 @@
 // via `-device intel-hda -device hda-duplex,audiodev=...`.
 //
 //   - PCI probe + BAR map + bus master enable, controller reset
-//   - CORB / RIRB ring setup; verbs go through the immediate command registers
+//   - Verbs to the codec, through the immediate command registers
 //   - Codec discovery: vendor ID, audio function group, first DAC, first
 //     output pin
 //   - One output stream, 48 kHz S16 stereo: a ring of memory the controller
@@ -19,6 +19,7 @@
 const mixer = @import("mixer.zig");
 const pci = @import("../bus/pci.zig");
 const pmm = @import("../../mm/pmm.zig");
+const Phys = @import("../../util/addr.zig").Phys;
 const paging = @import("../../mm/paging.zig");
 const debug = @import("../../debug/debug.zig");
 const Deadline = @import("../../util/deadline.zig").Deadline;
@@ -28,6 +29,7 @@ const iommu = @import("../iommu.zig");
 var pci_bus: u8 = 0;
 var pci_dev: u8 = 0;
 var pci_func: u8 = 0;
+var bars: pci.SavedBars = .{};
 
 // PCI class for HDA controllers (subclass 03 prog_if 0).
 const HDA_CLASS: u8 = 0x04;
@@ -37,29 +39,10 @@ const HDA_SUBCLASS: u8 = 0x03;
 const REG_GCAP: u32 = 0x00;
 const REG_GCTL: u32 = 0x08;
 const REG_STATESTS: u32 = 0x0E;
-const REG_CORBLBASE: u32 = 0x40;
-const REG_CORBUBASE: u32 = 0x44;
-const REG_CORBWP: u32 = 0x48;
-const REG_CORBRP: u32 = 0x4A;
-const REG_CORBCTL: u32 = 0x4C;
-const REG_CORBSTS: u32 = 0x4D;
-const REG_CORBSIZE: u32 = 0x4E;
-const REG_RIRBLBASE: u32 = 0x50;
-const REG_RIRBUBASE: u32 = 0x54;
-const REG_RIRBWP: u32 = 0x58;
-const REG_RINTCNT: u32 = 0x5A;
-const REG_RIRBCTL: u32 = 0x5C;
-const REG_RIRBSTS: u32 = 0x5D;
-const REG_RIRBSIZE: u32 = 0x5E;
-
-// Immediate Command Output Interface (ICOI). Single-shot verb path that
-// bypasses the CORB/RIRB ring buffers — write verb to ICOI, kick ICB=1,
-// poll IRV=1, read IRII for response. Optional per spec but implemented
-// by QEMU's intel-hda emulation. Phase 1 uses this exclusively because
-// the CORB DMA engine on QEMU intel-hda gets wedged after the first verb
-// (CORBRP refuses to advance past 1 — diagnosed via ring-state dumps).
-// Once we move to streaming we'll either fix the CORB issue or accept
-// that real-HW Intel chips after ~2010 dropped ICOI and need rings.
+// Immediate Command Output Interface (ICOI): write a verb to ICOI, kick ICB=1,
+// poll IRV=1, read IRII for the response. The controller's rings for verbs
+// (CORB, RIRB) stay off: the two may not be used at once, QEMU's CORB engine
+// stops after the first verb, and a few dozen verbs at init need no ring.
 const REG_ICOI: u32 = 0x60; // 32-bit, write verb here
 const REG_IRII: u32 = 0x64; // 32-bit, read response here
 const REG_ICIS: u32 = 0x68; // 16-bit: bit 0 ICB (busy), bit 1 IRV (response valid)
@@ -80,17 +63,9 @@ const SD_BDPU: u32 = 0x1C;
 // GCTL bits
 const GCTL_CRST: u32 = 1 << 0;
 
-// CORBCTL / RIRBCTL bits
-const CORBCTL_RUN: u8 = 1 << 1;
-const RIRBCTL_DMAEN: u8 = 1 << 1;
-
 // SD_CTL low byte bits
 const SDCTL_SRST: u8 = 1 << 0;
 const SDCTL_RUN: u8 = 1 << 1;
-
-// CORB/RIRB pointer reset bits
-const CORBRP_RST: u16 = 1 << 15;
-const RIRBWP_RST: u16 = 1 << 15;
 
 // --- Codec verb encoding ---
 //
@@ -135,14 +110,6 @@ var first_codec: u8 = 0xFF;
 var afg_nid: u8 = 0;
 var dac_nid: u8 = 0;
 var pin_nid: u8 = 0;
-
-var corb_virt: [*]volatile u32 = undefined;
-var corb_size: u16 = 0;
-var corb_wp: u16 = 0;
-
-var rirb_virt: [*]volatile u64 = undefined;
-var rirb_size: u16 = 0;
-var rirb_rp: u16 = 0;
 
 // --- Output stream ---
 const STREAM_PAGES: u32 = 16; // 64 KB, 341 ms
@@ -206,11 +173,7 @@ fn allocPage() ?usize {
     return p.raw();
 }
 
-// --- Verb dispatch via CORB/RIRB ---
-//
-// Submit one verb at a time. Each verb takes a single CORB slot and gets
-// one RIRB response slot back. We poll RIRB.WP for advance — Phase 1 is
-// polled-mode only; Phase 2 will wire MSI-X.
+// --- Verbs ---
 
 fn buildVerbShort(codec: u8, nid: u8, verb12: u32, payload8: u32) u32 {
     return (@as(u32, codec & 0x0F) << 28) |
@@ -284,8 +247,8 @@ pub fn init() bool {
     pci_dev = dev.dev;
     pci_func = dev.func;
 
-    // IOMMU Phase 3: flip onto own SL page table before any DMA. CORB/
-    // RIRB and stream buffers are mapped as they're allocated below.
+    // IOMMU Phase 3: flip onto own SL page table before any DMA. The
+    // stream's memory is mapped as it's allocated below.
     _ = iommu.enableIsolation(dev.bus, dev.dev, dev.func);
 
     const bar0 = pci.mapBar(dev, 0, 0x4000) orelse {
@@ -295,29 +258,8 @@ pub fn init() bool {
     hba_virt = bar0;
     debug.klog("[hda] BAR0 mapped at 0x{X}\n", .{bar0});
 
-    // Controller reset: clear GCTL.CRST, wait for it to read 0; set, wait
-    // for it to read 1. Per spec, codecs need a window after CRST=1
-    // before STATESTS is valid.
-    w32(REG_GCTL, 0);
-    var spins: u32 = 0;
-    while (r32(REG_GCTL) & GCTL_CRST != 0 and spins < 100_000) : (spins += 1) {
-        asm volatile ("pause");
-    }
-    if (spins == 100_000) {
-        debug.klog("[hda] reset clear timeout\n", .{});
-        return false;
-    }
-    delay.ms(1);
-    w32(REG_GCTL, GCTL_CRST);
-    spins = 0;
-    while (r32(REG_GCTL) & GCTL_CRST == 0 and spins < 100_000) : (spins += 1) {
-        asm volatile ("pause");
-    }
-    if (spins == 100_000) {
-        debug.klog("[hda] reset assert timeout\n", .{});
-        return false;
-    }
-    delay.ms(2); // codec detect window
+    bars = pci.SavedBars.of(dev);
+    if (!resetController()) return false;
 
     // Decode capabilities.
     const gcap = r16(REG_GCAP);
@@ -344,10 +286,8 @@ pub fn init() bool {
     first_codec = addr;
     debug.klog("[hda] first codec at address {d}\n", .{first_codec});
 
-    if (!setupCorbRirb()) return false;
-
     // Proof of life: read codec vendor ID. If we get a nonzero answer the
-    // CORB→codec→RIRB round trip works.
+    // way to the codec and back works.
     const vid = getParameter(first_codec, 0, PARAM_VENDOR_ID) orelse {
         debug.klog("[hda] vendor ID query failed\n", .{});
         return false;
@@ -366,8 +306,46 @@ pub fn init() bool {
     return true;
 }
 
-/// The stream's memory, registers and codec path, once; from here on it is
-/// only started and stopped. False when the controller does not play.
+/// After S3: the controller is as it was at power-on, our memory is not.
+pub fn resumeFromS3() bool {
+    const dev = pci.findByClassPartial(HDA_CLASS, HDA_SUBCLASS) orelse return false;
+    bars.restore(dev);
+    var bind = pci.bindDevice(dev);
+    defer bind.deinit();
+    if (!resetController() or !streamProgram()) return false;
+    bind.commit();
+    return true;
+}
+
+fn resetController() bool {
+    // Controller reset: clear GCTL.CRST, wait for it to read 0; set, wait
+    // for it to read 1. Per spec, codecs need a window after CRST=1
+    // before STATESTS is valid.
+    w32(REG_GCTL, 0);
+    var spins: u32 = 0;
+    while (r32(REG_GCTL) & GCTL_CRST != 0 and spins < 100_000) : (spins += 1) {
+        asm volatile ("pause");
+    }
+    if (spins == 100_000) {
+        debug.klog("[hda] reset clear timeout\n", .{});
+        return false;
+    }
+    delay.ms(1);
+    w32(REG_GCTL, GCTL_CRST);
+    spins = 0;
+    while (r32(REG_GCTL) & GCTL_CRST == 0 and spins < 100_000) : (spins += 1) {
+        asm volatile ("pause");
+    }
+    if (spins == 100_000) {
+        debug.klog("[hda] reset assert timeout\n", .{});
+        return false;
+    }
+    delay.ms(2); // codec detect window
+    return true;
+}
+
+/// The stream's memory, then its registers. False when the controller does
+/// not play.
 fn streamSetup() bool {
     const buf = pmm.allocForDevice(STREAM_PAGES, addr64) orelse return false;
     stream_bdl_phys = allocPage() orelse {
@@ -376,7 +354,6 @@ fn streamSetup() bool {
     };
     stream_buf_phys = buf.raw();
     ring = buf.toVirt().ptr([*]mixer.Frame);
-    @memset(ring[0..RING], .{});
     _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, stream_buf_phys, STREAM_BYTES, .{});
     _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, stream_bdl_phys, 4096, .{});
     // Two entries, the fewest the controller takes.
@@ -386,6 +363,18 @@ fn streamSetup() bool {
     bdl[2] = stream_buf_phys + STREAM_BYTES / 2;
     bdl[3] = STREAM_BYTES / 2;
 
+    if (streamProgram()) return true;
+    pmm.freeFrame(Phys.of(stream_bdl_phys));
+    pmm.freeContiguous(buf, STREAM_PAGES);
+    return false;
+}
+
+/// The stream's registers and the codec's path; from here on the stream is
+/// only started and stopped. Also after S3, with what was queued gone.
+fn streamProgram() bool {
+    @memset(ring[0..RING], .{});
+    before = .{};
+    fraction = 0;
     stream_sd_idx = iss; // first output SD
     streamReset();
     // After the reset: it clears these too.
@@ -397,7 +386,8 @@ fn streamSetup() bool {
     // Stream tag in bits 23..20 of CTL (byte at offset +2).
     w8(sdOff(stream_sd_idx, SD_CTL) + 2, STREAM_TAG << 4);
 
-    // Codec: route DAC into stream 1, set format, enable pin output, unmute amps.
+    // Codec: wake the function group, route DAC into stream 1, set format, enable pin output, unmute amps.
+    _ = sendVerbRaw(buildVerbShort(first_codec, afg_nid, VERB_SET_POWER_STATE, 0x00));
     _ = sendVerbRaw(buildVerbShort(first_codec, dac_nid, VERB_SET_CHANNEL_STREAM_ID, STREAM_TAG << 4));
     _ = sendVerbRaw(buildVerbLong(first_codec, dac_nid, VERB_SET_CONVERTER_FORMAT_4BIT, STREAM_FMT));
     _ = sendVerbRaw(buildVerbShort(first_codec, pin_nid, VERB_SET_PIN_WIDGET_CONTROL, PIN_CTL_OUT_ENABLE | PIN_CTL_HEADPHONE_AMP));
@@ -507,80 +497,6 @@ fn start(taken: u32) u32 {
 
 fn between(a: i16, b: i16) i16 {
     return @intCast(a + ((@as(i32, b) - a) * @as(i32, @intCast(fraction >> 1)) >> 15));
-}
-
-fn setupCorbRirb() bool {
-    const corb_phys = allocPage() orelse return false;
-    corb_virt = @ptrFromInt(paging.physToVirt(corb_phys));
-    _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, corb_phys, 4096, .{});
-
-    const rirb_phys = allocPage() orelse return false;
-    rirb_virt = @ptrFromInt(paging.physToVirt(rirb_phys));
-    _ = iommu.dmaMap(pci_bus, pci_dev, pci_func, rirb_phys, 4096, .{});
-
-    // Stop both rings before reconfiguring.
-    w8(REG_CORBCTL, 0);
-    w8(REG_RIRBCTL, 0);
-
-    // Pick the largest size each ring supports. CORBSIZE/RIRBSIZE bits 6/5/4
-    // advertise 256/16/2-entry capability; bits 1..0 select.
-    const corbsize_cap = r8(REG_CORBSIZE);
-    var corbsize_sel: u8 = 0;
-    if (corbsize_cap & 0x40 != 0) {
-        corbsize_sel = 0x02;
-        corb_size = 256;
-    } else if (corbsize_cap & 0x20 != 0) {
-        corbsize_sel = 0x01;
-        corb_size = 16;
-    } else {
-        corbsize_sel = 0x00;
-        corb_size = 2;
-    }
-    w8(REG_CORBSIZE, corbsize_sel);
-    w32(REG_CORBLBASE, @truncate(corb_phys));
-    w32(REG_CORBUBASE, @truncate(corb_phys >> 32));
-
-    // Reset CORB read pointer (HW-controlled). Toggle bit 15 and wait.
-    w16(REG_CORBRP, CORBRP_RST);
-    var spins: u32 = 0;
-    while ((r16(REG_CORBRP) & CORBRP_RST) == 0 and spins < 100_000) : (spins += 1) {
-        asm volatile ("pause");
-    }
-    w16(REG_CORBRP, 0);
-    spins = 0;
-    while ((r16(REG_CORBRP) & CORBRP_RST) != 0 and spins < 100_000) : (spins += 1) {
-        asm volatile ("pause");
-    }
-    corb_wp = 0;
-    w16(REG_CORBWP, 0);
-
-    const rirbsize_cap = r8(REG_RIRBSIZE);
-    var rirbsize_sel: u8 = 0;
-    if (rirbsize_cap & 0x40 != 0) {
-        rirbsize_sel = 0x02;
-        rirb_size = 256;
-    } else if (rirbsize_cap & 0x20 != 0) {
-        rirbsize_sel = 0x01;
-        rirb_size = 16;
-    } else {
-        rirbsize_sel = 0x00;
-        rirb_size = 2;
-    }
-    w8(REG_RIRBSIZE, rirbsize_sel);
-    w32(REG_RIRBLBASE, @truncate(rirb_phys));
-    w32(REG_RIRBUBASE, @truncate(rirb_phys >> 32));
-    w16(REG_RIRBWP, RIRBWP_RST);
-    delay.ms(1);
-    rirb_rp = 0;
-    // Interrupt every response — only matters once we wire MSI-X.
-    w16(REG_RINTCNT, 1);
-
-    // Start the rings.
-    w8(REG_CORBCTL, CORBCTL_RUN);
-    w8(REG_RIRBCTL, RIRBCTL_DMAEN);
-
-    debug.klog("[hda] CORB/RIRB ready ({d}/{d} entries)\n", .{ corb_size, rirb_size });
-    return true;
 }
 
 fn discoverWidgets() bool {

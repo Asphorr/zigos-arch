@@ -47,9 +47,11 @@ const E_PERM = common.E_PERM;
 const E_CHILD = common.E_CHILD;
 const E_INTR = common.E_INTR;
 
-/// audio_write(buf, frames): play 16-bit stereo sound at 22050 Hz. Returns once
-/// the last of it is in the mixer, which holds a fifth of a second: a program
-/// that has more to say than that is kept to the speed it is played at.
+/// audio_write(buf, frames): play 16-bit stereo sound at 22050 Hz. Returns how
+/// many frames the mixer has taken: all of them, after a wait if need be - it
+/// holds a fifth of a second, and a program that has more than that is kept to
+/// the speed it is played at - or fewer when a signal or a dead device ends
+/// the wait, an error when it was none.
 pub fn sysAudioWrite(buf_ptr: u32, num_samples: u32) u32 {
     const sound = @import("../driver.zig").sound;
     const usercopy = @import("../cpu/arch/usercopy.zig");
@@ -64,17 +66,17 @@ pub fn sysAudioWrite(buf_ptr: u32, num_samples: u32) u32 {
         const n = @min(num_samples - done, chunk.len);
         // The mixer adds up under a lock, where a fault on the program's page
         // can't be served.
-        if (!usercopy.copyFromUser(@import("std").mem.sliceAsBytes(chunk[0..n]), @as(usize, buf_ptr) + done * 4)) return E_FAULT;
+        if (!usercopy.copyFromUser(@import("std").mem.sliceAsBytes(chunk[0..n]), @as(usize, buf_ptr) + done * 4)) return if (done != 0) done else E_FAULT;
         const taken: u32 = @intCast(sound.write(pcb.tgid, chunk[0..n]));
         done += taken;
         if (taken == n) continue;
-        if (@import("../proc/signals.zig").interrupts(pcb)) return E_INTR;
+        if (@import("../proc/signals.zig").interrupts(pcb)) return if (done != 0) done else E_INTR;
         // A device that plays nothing for a second will not play this either.
         waited_ms = if (taken != 0) 0 else waited_ms + 10;
-        if (waited_ms > 1000) return E_AGAIN;
+        if (waited_ms > 1000 or !sound.isReady()) return if (done != 0) done else E_AGAIN;
         process.kernelSleepMs(10);
     }
-    return 0;
+    return done;
 }
 
 /// getrandom(buf, len) — fill a user buffer with cryptographically-secure

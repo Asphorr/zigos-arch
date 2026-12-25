@@ -129,3 +129,13 @@ test "an effect sounds over a program" {
     try std.testing.expect(above > 200);
     for (heard[mixer.RATE / 20 .. 2000]) |f| try std.testing.expectEqual(@as(i16, 1000), f.left);
 }
+
+test "a melody and a program that end together, end together" {
+    try reset();
+    bite = 0;
+    _ = mixer.write(9, constant(100, 500, 500));
+    mixer.play(&.{.{ .hz = 700, .ms = 5 }}); // 110 frames
+    bite = mixer.CHUNK;
+    drain();
+    try std.testing.expectEqual(110, got);
+}

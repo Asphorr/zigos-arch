@@ -385,6 +385,10 @@ pub fn suspendToRam() u32 {
         serial.print("[s3] resumed: xhci re-init failed — USB input stays dead\n", .{});
     }
 
+    if (!@import("../driver.zig").sound.resumeFromS3()) {
+        serial.print("[s3] resumed: the sound device did not come back\n", .{});
+    }
+
     serial.print("[s3] resumed: APs re-onlined, devices + low identity restored — returning to userspace\n", .{});
     // return 0 -> sysShutdown -> syscall dispatcher -> sysret restores the app's
     // RFLAGS (IF=1) and lands it back in userspace; the LAPIC timer re-armed in

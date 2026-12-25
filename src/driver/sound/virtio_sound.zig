@@ -16,6 +16,7 @@
 const mixer = @import("mixer.zig");
 const pci = @import("../bus/pci.zig");
 const pmm = @import("../../mm/pmm.zig");
+const Phys = @import("../../util/addr.zig").Phys;
 const paging = @import("../../mm/paging.zig");
 const debug = @import("../../debug/debug.zig");
 const spinlock = @import("../../proc/spinlock.zig");
@@ -197,6 +198,7 @@ var tx_phys: [NUM_TX_BUFS]usize = .{0} ** NUM_TX_BUFS;
 var tx_frames: [NUM_TX_BUFS]u32 = .{0} ** NUM_TX_BUFS;
 var tx_buf_of_desc: [MAX_QUEUE_SIZE]u8 = .{0xFF} ** MAX_QUEUE_SIZE;
 
+var bars: pci.SavedBars = .{};
 var output_stream_id: u32 = 0xFFFFFFFF;
 
 var ctrl_lock: spinlock.SpinLock = .{};
@@ -462,40 +464,8 @@ pub fn init() bool {
     notify_off_multiplier = notify_cap.notify_off_mult;
     device_base = device_bar + device_cap.offset;
 
-    // Reset → ACK → DRIVER (per virtio §3.1.1)
-    ccWrite8(CC_DEVICE_STATUS, 0);
-    var d = Deadline.ms(100, "virtio-snd reset drain");
-    while (ccRead8(CC_DEVICE_STATUS) != 0 and d.live()) {
-        asm volatile ("pause");
-    }
-    ccWrite8(CC_DEVICE_STATUS, STATUS_ACKNOWLEDGE);
-    ccWrite8(CC_DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
-
-    // Read device features (low 32 bits) — virtio-sound has no feature bits in v1.2,
-    // so we negotiate zero. Still need to set FEATURES_OK to advance the handshake.
-    ccWrite32(CC_DEVICE_FEATURE_SELECT, 0);
-    _ = ccRead32(CC_DEVICE_FEATURE);
-    ccWrite32(CC_DRIVER_FEATURE_SELECT, 0);
-    ccWrite32(CC_DRIVER_FEATURE, 0);
-    ccWrite32(CC_DRIVER_FEATURE_SELECT, 1);
-    ccWrite32(CC_DRIVER_FEATURE, 0);
-
-    ccWrite8(CC_DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK);
-    if ((ccRead8(CC_DEVICE_STATUS) & STATUS_FEATURES_OK) == 0) {
-        debug.klog("[virtio-snd] FEATURES_OK rejected\n", .{});
-        return false;
-    }
-
-    // Read device config (jacks, streams, chmaps).
-    const num_jacks = devRead32(0);
-    const num_streams = devRead32(4);
-    const num_chmaps = devRead32(8);
-    debug.klog("[virtio-snd] jacks={d} streams={d} chmaps={d}\n", .{ num_jacks, num_streams, num_chmaps });
-    if (num_streams == 0) {
-        debug.klog("[virtio-snd] No PCM streams advertised\n", .{});
-        return false;
-    }
-
+    bars = pci.SavedBars.of(dev_found);
+    const num_streams = handshake() orelse return false;
     if (!setupQueue(VQ_CONTROL, &ctrl_vq)) return false;
     if (!setupQueue(VQ_EVENT, &event_vq)) return false; // nothing is ever posted to it
     if (!setupQueue(VQ_TX, &tx_vq)) return false;
@@ -520,6 +490,72 @@ pub fn init() bool {
         @memset(@as([*]u8, @ptrFromInt(paging.physToVirt(phys.*)))[0..4096], 0);
     }
 
+    if (!startStream(num_streams)) {
+        for ([_]usize{ ctrl_cmd_phys, ctrl_resp_phys } ++ tx_phys) |phys| pmm.freeFrame(Phys.of(phys));
+        return false;
+    }
+    bind.commit();
+    return true;
+}
+
+/// After S3: the device is as it was at power-on, our memory is not. What was
+/// queued is gone.
+pub fn resumeFromS3() bool {
+    const dev = pci.findByVendorDevice(VIRTIO_VENDOR, VIRTIO_SOUND_DEVICE_ID) orelse return false;
+    bars.restore(dev);
+    var bind = pci.bindDevice(dev);
+    defer bind.deinit();
+    const num_streams = handshake() orelse return false;
+    if (!ctrl_vq.reprogram(common_base, VQ_CONTROL)) return false;
+    if (!event_vq.reprogram(common_base, VQ_EVENT)) return false;
+    if (!tx_vq.reprogram(common_base, VQ_TX)) return false;
+    tx_frames = @splat(0);
+    tx_buf_of_desc = @splat(0xFF);
+    if (!startStream(num_streams)) return false;
+    bind.commit();
+    return true;
+}
+
+/// Reset the device and agree on features; how many PCM streams it has.
+fn handshake() ?u32 {
+    // Reset → ACK → DRIVER (per virtio §3.1.1)
+    ccWrite8(CC_DEVICE_STATUS, 0);
+    var d = Deadline.ms(100, "virtio-snd reset drain");
+    while (ccRead8(CC_DEVICE_STATUS) != 0 and d.live()) {
+        asm volatile ("pause");
+    }
+    ccWrite8(CC_DEVICE_STATUS, STATUS_ACKNOWLEDGE);
+    ccWrite8(CC_DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
+
+    // Read device features (low 32 bits) — virtio-sound has no feature bits in v1.2,
+    // so we negotiate zero. Still need to set FEATURES_OK to advance the handshake.
+    ccWrite32(CC_DEVICE_FEATURE_SELECT, 0);
+    _ = ccRead32(CC_DEVICE_FEATURE);
+    ccWrite32(CC_DRIVER_FEATURE_SELECT, 0);
+    ccWrite32(CC_DRIVER_FEATURE, 0);
+    ccWrite32(CC_DRIVER_FEATURE_SELECT, 1);
+    ccWrite32(CC_DRIVER_FEATURE, 0);
+
+    ccWrite8(CC_DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK);
+    if ((ccRead8(CC_DEVICE_STATUS) & STATUS_FEATURES_OK) == 0) {
+        debug.klog("[virtio-snd] FEATURES_OK rejected\n", .{});
+        return null;
+    }
+
+    // Read device config (jacks, streams, chmaps).
+    const num_jacks = devRead32(0);
+    const num_streams = devRead32(4);
+    const num_chmaps = devRead32(8);
+    debug.klog("[virtio-snd] jacks={d} streams={d} chmaps={d}\n", .{ num_jacks, num_streams, num_chmaps });
+    if (num_streams == 0) {
+        debug.klog("[virtio-snd] No PCM streams advertised\n", .{});
+        return null;
+    }
+    return num_streams;
+}
+
+/// With the queues in place: let the device run and start its output stream.
+fn startStream(num_streams: u32) bool {
     ccWrite8(CC_DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK);
 
     // Find an output stream and set it up: SET_PARAMS → PREPARE → START.
@@ -554,6 +590,5 @@ pub fn init() bool {
     if (!pcmCmd(VIRTIO_SND_R_PCM_START, output_stream_id)) return false;
 
     debug.klog("[virtio-snd] Ready (22050 Hz S16 stereo)\n", .{});
-    bind.commit();
     return true;
 }

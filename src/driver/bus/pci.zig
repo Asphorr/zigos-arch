@@ -528,6 +528,25 @@ fn configWrite16Unlocked(bus: u8, dev: u8, func: u8, offset: u8, value: u16) voi
     configWriteUnlocked(bus, dev, func, aligned, val32);
 }
 
+/// A device's BAR registers as the firmware set them. S3 powers the device
+/// down and nobody programs them again: its driver keeps them for the resume.
+pub const SavedBars = struct {
+    regs: [6]u32 = @splat(0),
+
+    pub fn of(dev: PciDevice) SavedBars {
+        var saved = SavedBars{};
+        for (&saved.regs, 0..) |*r, i| r.* = configRead(dev.bus, dev.dev, dev.func, @intCast(0x10 + i * 4));
+        return saved;
+    }
+
+    /// Write them back, with decoding off; bindDevice turns it on again.
+    pub fn restore(self: *const SavedBars, dev: PciDevice) void {
+        const cmd = configRead16(dev.bus, dev.dev, dev.func, 0x04);
+        configWrite16(dev.bus, dev.dev, dev.func, 0x04, cmd & ~@as(u16, 0x0003));
+        for (self.regs, 0..) |r, i| configWrite(dev.bus, dev.dev, dev.func, @intCast(0x10 + i * 4), r);
+    }
+};
+
 pub fn configRead(bus: u8, dev: u8, func: u8, offset: u8) u32 {
     const flags = pci_lock.acquireIrqSave();
     defer pci_lock.releaseIrqRestore(flags);

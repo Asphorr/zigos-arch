@@ -80,6 +80,14 @@ pub fn isReady() bool {
     return device != null;
 }
 
+/// The device did not come back from S3: programs are told that there is none.
+pub fn deviceLost() void {
+    const f = lock.acquireIrqSave();
+    defer lock.releaseIrqRestore(f);
+    device = null;
+    @atomicStore(bool, &busy, false, .monotonic);
+}
+
 /// The timer has to come every tick. A look without the lock: the answer is
 /// asked for again at the next one.
 pub fn isBusy() bool {
@@ -91,6 +99,7 @@ pub fn isBusy() bool {
 pub fn write(owner: u8, frames: []const Frame) usize {
     const f = lock.acquireIrqSave();
     defer lock.releaseIrqRestore(f);
+    if (device == null) return 0;
     const i = voiceOf(owner) orelse return 0;
     const v = &voices[i];
     const n = @min(frames.len, VOICE_FRAMES - v.left());
@@ -149,16 +158,16 @@ fn pump() void {
     @atomicStore(bool, &busy, have != 0 or remaining() != 0, .monotonic);
 }
 
-/// Frames the longest of the sounds has left, CHUNK at the most.
+/// Frames until the last of the sounds ends, CHUNK at the most.
 fn remaining() u32 {
-    var most: u32 = 0;
-    for (&voices) |*v| most = @max(most, v.left());
+    var melody: u32 = 0;
     var at = note_at;
     for (notes) |note| {
-        if (most >= CHUNK) break;
-        most += length(note) - at;
+        melody += length(note) - at;
         at = 0;
     }
+    var most = melody;
+    for (&voices) |*v| most = @max(most, v.left());
     return @min(most, CHUNK);
 }
 

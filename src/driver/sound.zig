@@ -15,19 +15,33 @@ const debug = @import("../debug/debug.zig");
 pub const Frame = mixer.Frame;
 const Note = mixer.Note;
 
+const Card = enum { none, virtio, hda, ac97 };
+var card: Card = .none;
+
 pub fn init() void {
-    const Found = struct { name: []const u8, device: mixer.Device };
-    const found: Found = if (virtio_snd.init())
-        .{ .name = "virtio-sound", .device = virtio_snd.device }
-    else if (hda.init())
-        .{ .name = "Intel HDA", .device = hda.device }
-    else if (ac97.init())
-        .{ .name = "AC97", .device = ac97.device }
-    else {
-        debug.klog("[sound] no sound device, PC speaker for the desktop\n", .{});
-        return;
+    card = if (virtio_snd.init()) .virtio else if (hda.init()) .hda else if (ac97.init()) .ac97 else .none;
+    const device = switch (card) {
+        .virtio => virtio_snd.device,
+        .hda => hda.device,
+        .ac97 => ac97.device,
+        .none => {
+            debug.klog("[sound] no sound device, PC speaker for the desktop\n", .{});
+            return;
+        },
     };
-    debug.klog("[sound] {s}{s}\n", .{ found.name, if (mixer.init(found.device)) "" else ": no memory for the mixer" });
+    debug.klog("[sound] {s}{s}\n", .{ @tagName(card), if (mixer.init(device)) "" else ": no memory for the mixer" });
+}
+
+/// S3 has switched the device off; bring it back. False when it stays silent.
+pub fn resumeFromS3() bool {
+    const back = switch (card) {
+        .none => return true,
+        .virtio => virtio_snd.resumeFromS3(),
+        .hda => hda.resumeFromS3(),
+        .ac97 => ac97.resumeFromS3(),
+    };
+    if (!back) mixer.deviceLost();
+    return back;
 }
 
 /// There is a device for programs' sound.
