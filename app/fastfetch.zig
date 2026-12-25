@@ -499,11 +499,12 @@ fn lineMemory(buf: []u8) []const u8 {
 }
 
 fn lineProcs(buf: []u8) []const u8 {
-    var procs: [libc.MAX_PROCS]libc.ProcInfo = undefined;
-    const n = libc.processList(&procs);
+    var n: u32 = 0;
     var running: u32 = 0;
     var sleeping: u32 = 0;
-    for (procs[0..n]) |p2| {
+    var tasks: libc.TaskList = .{};
+    while (tasks.next()) |p2| {
+        n += 1;
         if (p2.state == libc.PROC_STATE_RUNNING) running += 1;
         if (p2.state == libc.PROC_STATE_SLEEPING) sleeping += 1;
     }
@@ -580,31 +581,19 @@ fn lineGpu(buf: []u8) []const u8 {
     return buf[0..p];
 }
 
-/// Shell = our parent process's name. Walk processList: find self, then
-/// look up parent_pid. Falls back to "(detached)" if no parent slot is
-/// found (init, or fastfetch invoked via a stale pid).
+/// Shell = our parent process's name.
 fn lineShell(buf: []u8) []const u8 {
     var p: usize = 0;
-    var procs: [libc.MAX_PROCS]libc.ProcInfo = undefined;
-    const n = libc.processList(&procs);
-    const my_pid: u8 = @intCast(libc.getpid());
-    var ppid: u8 = 0xFF;
-    for (procs[0..n]) |pr| {
-        if (pr.pid == my_pid) {
-            ppid = pr.parent_pid;
-            break;
-        }
-    }
-    if (ppid == 0xFF) {
+    const my_pid = libc.getpid();
+    var one: [1]libc.ProcInfo = undefined;
+    if (libc.processList(&one, my_pid) == 0 or one[0].pid != my_pid) {
         append(buf, &p, "(detached)");
         return buf[0..p];
     }
-    for (procs[0..n]) |pr| {
-        if (pr.pid == ppid) {
-            const name = pr.name[0..pr.name_len];
-            append(buf, &p, name);
-            return buf[0..p];
-        }
+    const ppid = one[0].parent_pid;
+    if (libc.processList(&one, ppid) == 1 and one[0].pid == ppid) {
+        append(buf, &p, one[0].name[0..one[0].name_len]);
+        return buf[0..p];
     }
     append(buf, &p, "pid ");
     appendU32(buf, &p, ppid);

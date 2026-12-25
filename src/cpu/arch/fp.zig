@@ -25,7 +25,7 @@ const std = @import("std");
 const serial = @import("../../debug/serial.zig");
 const protect = @import("protect.zig");
 const cr = @import("cr.zig");
-const MAX_PROCS = @import("../../config.zig").MAX_PROCS;
+const tasks = @import("../../proc/tasks.zig");
 
 /// Canonical "init" FXSAVE state, captured at boot from a clean FPU. Loaded
 /// directly via `fxrstorq init_template(%rip)` in retToUserStub for the first
@@ -62,10 +62,9 @@ pub fn captureInitTemplate() void {
         @panic("fp.captureInitTemplate: unexpected MXCSR (FPU init state polluted before capture)");
     }
 
-    // Every task's AVX area starts as the init state: XRSTOR of it loads
+    // Every task's AVX area starts as the init state (resetExtended): XRSTOR of it loads
     // MXCSR too, so its legacy region must hold the clean one.
     @memcpy(init_area.bytes[0..512], &init_template);
-    for (&areas) |*a| a.* = init_area;
 }
 
 // --- AVX state ---------------------------------------------------------------
@@ -88,7 +87,7 @@ const RFBM_AVX: u32 = 1 << 2;
 const AVX_OFFSET: u32 = 576;
 const AVX_SIZE: u32 = 256;
 
-const Area = extern struct { bytes: [AVX_OFFSET + AVX_SIZE]u8 align(64) };
+pub const Area = extern struct { bytes: [AVX_OFFSET + AVX_SIZE]u8 align(64) };
 
 comptime {
     // XSAVE wants 64-byte alignment: the array keeps it for each element.
@@ -98,7 +97,7 @@ comptime {
 /// A task's upper YMM halves (and MXCSR) while it is off the CPU, by
 /// slot. Only the switching CPU touches a slot's area: the outgoing task's
 /// at switch-out, the incoming one's at switch-in.
-var areas: [MAX_PROCS]Area = [_]Area{.{ .bytes = [_]u8{0} ** @sizeOf(Area) }} ** MAX_PROCS;
+const areas = tasks.slotArray(.fpu, Area);
 /// The AVX init state: zero upper halves, header zero, MXCSR clean.
 var init_area: Area = .{ .bytes = [_]u8{0} ** @sizeOf(Area) };
 
@@ -162,7 +161,7 @@ inline fn xrstor(a: *const Area) void {
 /// CPU (none when `prev` isn't a slot: a dying task), the incoming one's on.
 pub fn switchExtended(prev: usize, next: usize) void {
     if (!avx) return;
-    if (prev < MAX_PROCS) xsave(&areas[prev]);
+    if (prev < tasks.count()) xsave(&areas[prev]);
     xrstor(&areas[next]);
 }
 

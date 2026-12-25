@@ -44,16 +44,11 @@ pub fn checkOwnRsp(rsp: u64) void {
 
     const cpu = smp.myCpu();
     const cur = cpu.current_pid orelse return;
-    if (cur >= config.MAX_PROCS) return;
 
-    const expected_top = @atomicLoad(usize, &process.expected_kstack_tops[cur], .acquire);
+    const expected_top = @atomicLoad(usize, process.expected_kstack_tops.at(cur), .acquire);
     if (expected_top == 0) return;
 
-    // Allow-window matches the C.1 predicate: 4×KSTACK_SIZE below
-    // expected_top, covering both pool slots (KSTACK_SIZE body) and
-    // heap kstacks up to 4× that size (once the desktop's, at the time of
-    // writing).
-    const allow_lo = expected_top -% (config.KSTACK_SIZE * 4);
+    const allow_lo = expected_top - config.KSTACK_SIZE;
 
     // Determine the RSP we actually want to validate. If `rsp` is on
     // this CPU's IST1 stack, IRQ0 routed through IST=1 — the handler

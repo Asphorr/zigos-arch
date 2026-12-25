@@ -5,7 +5,7 @@
 // spawns trivial kernel tasks that exit immediately and gets them reaped, in
 // a tight loop, while cpu1 sits in idle servicing timer IRQs.
 //
-// Why this exists: the open kstack-pool UAF (memory note "task #267") fires
+// Why this exists: the open kstack UAF (memory note "task #267") fires
 // when a process is killed and a stale pointer into its now-FREED kstack is
 // dereferenced one tick later — we caught it organically once by clicking
 // around the desktop. The conditions that reproduce it are racy, so a
@@ -16,7 +16,7 @@
 // What we expect, in order of preference:
 //
 //   1. KASAN trips during the loop → we get a crash autopsy with the offset
-//      into kstack_pool[N] and a backtrace of the freer/reader. Enough info
+//      into the stack's window and a backtrace of the freer/reader. Enough info
 //      to root-cause the stale reference.
 //   2. The loop completes without trip → the bug is timing-sensitive in a
 //      way this harness doesn't recreate (e.g. needs user-process page

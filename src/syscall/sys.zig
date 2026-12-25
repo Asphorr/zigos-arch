@@ -183,8 +183,8 @@ pub fn sysKlog(buf_ptr: u32, len: u32) u32 {
     const safe_len: u32 = @min(len, 256);
     if (!validateUserPtr(buf_ptr, safe_len)) return E_FAULT;
     const ptr: [*]const u8 = @ptrFromInt(@as(usize, buf_ptr));
-    const pid = process.getCurrentPid();
-    @import("../debug/serial.zig").print("[klog pid={d}] {s}", .{ pid, ptr[0..safe_len] });
+    const pcb = process.currentPCB() orelse return E_FAULT;
+    @import("../debug/serial.zig").print("[klog pid={d}] {s}", .{ pcb.pid_nr, ptr[0..safe_len] });
     return 0;
 }
 

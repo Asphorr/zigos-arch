@@ -100,7 +100,7 @@ pub fn setTssRsp0(pid: usize, rsp0: u64) void {
     // time. The shape-check (isValidKstackTopShape) accepts ANY valid pool
     // top, so another task's top leaking into this PCB would pass it. The
     // expected-tops witness
-    // lives in a separate static array (not inside procs[]) so a wild
+    // lives in a separate table (not inside procs[]) so a wild
     // writer scribbling inside one PCB can't simultaneously corrupt the
     // witness.
     switch (process.kstackTopVerdict(pid, rsp0)) {
@@ -148,8 +148,8 @@ pub fn setTssRsp0(pid: usize, rsp0: u64) void {
             // immediately before) and panic at the bad slot rather than letting
             // the value reach TSS.RSP0 and crash deep inside doSyscall.
             const debug = @import("../../debug/debug.zig");
-            const expected = if (pid < @import("../../config.zig").MAX_PROCS)
-                @atomicLoad(usize, &process.expected_kstack_tops[pid], .acquire)
+            const expected = if (pid < @import("../../proc/tasks.zig").count())
+                @atomicLoad(usize, process.expected_kstack_tops.at(pid), .acquire)
             else
                 0;
             debug.klog(

@@ -1076,7 +1076,7 @@ fn startImage(img: Image, header: Header, launch: ?LaunchInfo) ?usize {
     // Record the source inode for ETXTBSY: while this process is live, writes
     // and truncates of this same file are refused (process.isTextBusy). 0 for
     // tarfs/non-regular loads (inum is an ext2 identity); harmless there.
-    pcb.text_inum = img.inode();
+    process.setText(pcb, img.inode());
     // ABI personality: EI_OSABI (e_ident[7]) == ELFOSABI_LINUX (3) marks an
     // unmodified Linux x86-64 binary, so its `syscall`s route to the Linux
     // translation layer (syscall/linux.zig). Native zigos ELFs have OSABI 0.
@@ -1232,7 +1232,7 @@ pub fn loadAndExecute(elf_buf: [*]align(4) u8, file_size: usize, elf_buf_pages: 
     pcb.stack_base = lay.stack_base;
     pcb.brk_base = lay.brk;
     pcb.user_brk = lay.brk;
-    pcb.text_inum = inode; // ETXTBSY — see loadAndStart
+    process.setText(pcb, inode); // ETXTBSY — see loadAndStart
     // ABI personality (see loadAndStart): Linux OSABI(3) → Linux syscall layer.
     pcb.personality = if (lay.linux) .linux else .native;
 

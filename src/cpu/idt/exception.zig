@@ -18,6 +18,7 @@ const apic = @import("../../irq/apic.zig");
 const desktop = @import("../../ui/desktop.zig");
 const elf_loader = @import("../../proc/elf_loader.zig");
 const vga = @import("../../driver.zig").vga;
+const tasks = @import("../../proc/tasks.zig");
 
 // --- Comptime exception stub generation ---
 
@@ -101,13 +102,13 @@ inline fn readCr2() u64 {
 // Walk a kernel RBP chain and print symbolized frames. Per-frame validity:
 // the legacy low boot window [0x100000, 0x4000000) (boot stack — only alive
 // pre-enterFirstTask) OR the canonical high half, where every kstack now
-// lives (kstack_pool + heap kstacks in the physmap at 0xFFFF8000_...., the
+// lives (each in its slot's window, proc/tasks.zig, the
 // per-CPU isr_stack in kernel-image BSS at 0xFFFFFFFF8...). The high half
 // contains unmapped holes (kstack guard pages, unbacked physmap), so both
 // frame words are isMapped-gated — a corrupt rbp must degrade the backtrace,
 // never #PF the crash dump itself. Mirrors the watch.zig / main.zig walkers;
-// this file predated the kstack pool's BSS→physmap move (2026-06-04) and its
-// low-only range silently printed ZERO frames for any crash on a pool kstack.
+// a low-only range here once silently printed ZERO frames for any crash on a
+// kernel stack.
 fn printKernelBacktrace(start_rbp: u64, max_depth: u32) void {
     const paging_mod = @import("../../mm/paging.zig");
     var rbp = start_rbp;
@@ -217,7 +218,7 @@ export fn handleException(rsp: u64) callconv(.c) void {
     if (frame.cs & 3 == 0 and frame.int_no != 14 and frame.int_no != 2 and frame.int_no != 1 and frame.int_no != 3) {
         const cl = @import("../smp.zig").myCpu();
         @import("../../debug/serial.zig").emergencyPrint("[exc-early] cpu{d} pid={d} vec={d} err=0x{X} rip=0x{X} rsp=0x{X} rbp=0x{X} frame=0x{X} cr2=0x{X}\n", .{
-            cl.cpu_id, cl.current_pid orelse 0xFF, frame.int_no, frame.error_code, frame.rip, frame.rsp, frame.rbp, rsp, readCr2(),
+            cl.cpu_id, cl.current_pid orelse tasks.NO_PID, frame.int_no, frame.error_code, frame.rip, frame.rsp, frame.rbp, rsp, readCr2(),
         });
     }
 
@@ -272,7 +273,7 @@ export fn handleException(rsp: u64) callconv(.c) void {
     // Breadcrumb: vec in high 32, pid in low 32. Stamped before the NMI
     // fast-path return so even NMI-snapshotted CPUs leave a trace.
     {
-        const pid_now: u64 = if (@import("../smp.zig").currentPid()) |p| @intCast(p) else 0xFF;
+        const pid_now: u64 = if (@import("../smp.zig").currentPid()) |p| @intCast(p) else tasks.NO_PID;
         @import("../../debug/breadcrumb.zig").stamp(.exception_entry, (int_no << 32) | pid_now);
     }
 
@@ -406,7 +407,7 @@ export fn handleException(rsp: u64) callconv(.c) void {
         const exc_entry_state = struct {
             var seen: [256][32]bool = [_][32]bool{[_]bool{false} ** 32} ** 256;
         };
-        const cur_pid_for_trace: u8 = blk: {
+        const cur_pid_for_trace: tasks.Pid = blk: {
             const cp = process.getCurrentPid();
             if (cp >= 32) break :blk 0;
             break :blk @intCast(cp);
@@ -765,7 +766,7 @@ export fn handleException(rsp: u64) callconv(.c) void {
     {
         const cl = @import("../smp.zig").myCpu();
         @import("../../debug/serial.zig").emergencyPrint("[exc-fatal] cpu{d} pid={d} vec={d} err=0x{X} rip=0x{X} rsp=0x{X} cr2=0x{X}\n", .{
-            cl.cpu_id, cl.current_pid orelse 0xFF, int_no, error_code, saved_rip, frame.rsp, readCr2(),
+            cl.cpu_id, cl.current_pid orelse tasks.NO_PID, int_no, error_code, saved_rip, frame.rsp, readCr2(),
         });
     }
     @import("../../debug/kdbg.zig").enterCritical();
@@ -836,23 +837,19 @@ export fn handleException(rsp: u64) callconv(.c) void {
         }
     }
 
-    // #DF decode: if the faulting RSP sits inside the kstack pool, name the
-    // slot — and when it's in the slot's guard page, that's THE kernel-stack-
+    // #DF decode: if the faulting RSP sits inside a kstack window, name the
+    // slot — and when it's under the slot's stack, that's THE kernel-stack-
     // overflow signature (a push into the guard #PFs; the #PF frame push then
     // fails on the same dead RSP; the CPU escalates to #DF). Vector 8 only
     // reaches this dump at all because its gate runs on IST1 (see idt.init) —
     // with IST=0 the same push failure escalates straight to triple fault.
-    if (int_no == 8 and process.kstack_pool_phys_base != 0) {
-        const cfg = @import("../../config.zig");
-        const pool_base = @intFromPtr(process.kstack_pool);
-        const fault_rsp = frame.rsp;
-        if (fault_rsp >= pool_base and fault_rsp < pool_base + process.KSTACK_POOL_BYTES) {
-            const slot = (fault_rsp - pool_base) / cfg.KSTACK_SLOT_SIZE;
-            const off = (fault_rsp - pool_base) % cfg.KSTACK_SLOT_SIZE;
+    if (int_no == 8) {
+        // One byte in, for an RSP at the very bottom of the stack.
+        if (tasks.stackAddr(@intCast(frame.rsp -% 1))) |at| {
             serial.print("  [#DF] RSP in kstack slot {d} off=0x{X}{s}\n", .{
-                slot,
-                off,
-                if (off < cfg.KSTACK_GUARD_SIZE) " — GUARD page: kernel stack overflow" else "",
+                at.slot,
+                at.off + 1,
+                if (at.off < @import("../../config.zig").KSTACK_GUARD_SIZE) " — under the stack: kernel stack overflow" else "",
             });
         }
     }

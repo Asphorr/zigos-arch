@@ -6,6 +6,7 @@
 const paging = @import("../mm/paging.zig");
 const tables = @import("../mm/user_tables.zig");
 const process = @import("../proc/process.zig");
+const tasks = @import("../proc/tasks.zig");
 const serial = @import("serial.zig");
 const smp = @import("../cpu/smp.zig");
 const Phys = @import("../util/addr.zig").Phys;
@@ -47,18 +48,14 @@ pub fn report(phys: u64) void {
         nz, q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[510], q[511],
     });
 
-    var seen: [process.MAX_PROCS]usize = undefined;
     var n_seen: usize = 0;
     var hits: u32 = 0;
-    for (&process.procs, 0..) |*p, pid| {
+    var it = tasks.live();
+    while (it.next()) |pid| {
+        const p = &process.procs[pid];
         const pml4 = p.page_directory orelse continue;
-        const key = @intFromPtr(pml4);
         // Threads share their lead's tables.
-        const dup = for (seen[0..n_seen]) |s| {
-            if (s == key) break true;
-        } else false;
-        if (dup) continue;
-        seen[n_seen] = key;
+        if (p.tgid != pid and p.tgid < tasks.count() and process.procs[p.tgid].page_directory == pml4) continue;
         n_seen += 1;
         hits += scan(pml4[0..1], 3, 0, phys, pid);
         if (last) |n| {

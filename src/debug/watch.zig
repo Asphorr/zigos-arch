@@ -38,6 +38,7 @@ const apic = @import("../irq/apic.zig");
 const smp = @import("../cpu/smp.zig");
 const serial = @import("serial.zig");
 const symbols = @import("symbols.zig");
+const tasks = @import("../proc/tasks.zig");
 
 pub const Kind = enum(u2) {
     exec = 0b00,
@@ -115,13 +116,13 @@ pub const WatchEntry = struct {
     whitelist_fn: ?*const fn (rip: u64, addr: u64) bool = null,
     /// kesp+48 mirror-compare: when `mirror_pid_plus1 != 0`, suppresses the
     /// hit if the post-write value at addr EQUALS
-    /// `save_trace.last_save_plus48[mirror_pid_plus1 - 1]`. Use case: hunt
+    /// `save_trace.last_save[mirror_pid_plus1 - 1].plus48`. Use case: hunt
     /// the silent corrupter that overwrites a parked task's saved RA — every
     /// legit switchTo save updates both the slot and the mirror to the same
     /// value, so any post-write value that differs from the mirror is the
     /// bug. mirror_pid_plus1 is the pid + 1 (0 = disabled) so the default
     /// zero is "off".
-    mirror_pid_plus1: u8 = 0,
+    mirror_pid_plus1: tasks.Pid = 0,
     /// "Armed only while pid is parked" gate. When non-zero, the watch is
     /// only effectively armed in `computeDr7` if procs[gate_pid_parked - 1]
     /// is fully parked (state != .running AND no CPU is mid-scheduling-out
@@ -134,7 +135,7 @@ pub const WatchEntry = struct {
     /// CPU's DR7 immediately, before switchTo writes kernel_esp).
     /// 0 = disabled (always armed when .armed=true). Stored as pid+1 so
     /// the default zero is "off".
-    gate_pid_parked_plus1: u8 = 0,
+    gate_pid_parked_plus1: tasks.Pid = 0,
 };
 
 /// Canonical state. The actual DR registers on each CPU are kept in sync via
@@ -211,10 +212,10 @@ inline fn writeDr6(val: u64) void {
 /// exception cycle on a known-good writer. save_trace_record clears
 /// scheduling_out_pid right after the save, at which point we genuinely
 /// want subsequent writes to the same slot to fire.
-inline fn isPidFullyParked(pid: u8) bool {
+inline fn isPidFullyParked(pid: tasks.Pid) bool {
     const process = @import("../proc/process.zig");
     const smp_mod = @import("../cpu/smp.zig");
-    if (pid >= process.MAX_PROCS) return false;
+    if (pid >= tasks.count()) return false;
     if (@atomicLoad(u8, @as(*const u8, @ptrCast(&process.procs[pid].state)), .acquire) ==
         @intFromEnum(process.State.running)) return false;
     for (&smp_mod.cpus, 0..) |*c, i| {
@@ -593,7 +594,7 @@ pub fn onDebugException(rsp: u64, saved_rip: u64) bool {
             if (v == e.skip_value) continue;
         }
         // kesp+48 mirror-compare: legit switchTo saves update both the slot
-        // and save_trace's last_save_plus48 mirror to the same value. Any
+        // and save_trace's plus48 mirror to the same value. Any
         // post-write value that DIFFERS from the mirror is the silent
         // corrupter we're hunting (the writer RIP captured in `saved_rip`
         // names the culprit).
@@ -606,7 +607,7 @@ pub fn onDebugException(rsp: u64, saved_rip: u64) bool {
         // kesp slot that was abandoned when the task reparked at a different
         // depth, so writes there are normal stack churn.
         if (e.mirror_pid_plus1 != 0) {
-            const pid: u8 = e.mirror_pid_plus1 - 1;
+            const pid: tasks.Pid = e.mirror_pid_plus1 - 1;
             const save_trace = @import("save_trace.zig");
             const process = @import("../proc/process.zig");
             if (save_trace.isPidRunningOrSchedulingOut(pid)) continue;
@@ -614,7 +615,7 @@ pub fn onDebugException(rsp: u64, saved_rip: u64) bool {
             if (kesp_now +% SAVED_RIP_OFF != e.addr) continue;
             const p: *const u64 = @ptrFromInt(@as(usize, @intCast(e.addr)));
             const v = p.*;
-            const mirror = save_trace.last_save_plus48[pid];
+            const mirror = save_trace.last_save.at(pid).plus48;
             if (v == mirror) continue;
         }
         // CS-slot filter: legit iretq frames always have CS=0x08 or 0x23.
@@ -717,9 +718,8 @@ fn printHit(slot: u8, e: *const WatchEntry, rsp: u64, saved_rip: u64, full: bool
     // informative.
     const saved_rbp = frame.rbp;
     // Kernel rbp is either the legacy boot stack (low phys, only alive
-    // pre-enterFirstTask) or a high-half kstack (kstack_pool in kernel
-    // BSS, or heap-allocated via the physmap). Anything else is junk —
-    // bail before deref.
+    // pre-enterFirstTask) or a high-half kstack (proc/tasks.zig). Anything
+    // else is junk — bail before deref.
     const saved_in_low = saved_rbp >= 0x100000 and saved_rbp < 0x4000000;
     const saved_in_high = saved_rbp >= 0xFFFF_8000_0000_0000;
     if (saved_in_low or saved_in_high) {
@@ -780,14 +780,13 @@ fn printHit(slot: u8, e: *const WatchEntry, rsp: u64, saved_rip: u64, full: bool
         serial.print("  procs[] decode: base=0x{X} sizeof(PCB)=0x{X} off(kernel_esp)=0x{X}\n", .{
             procs_base, pcb_size, @offsetOf(process.PCB, "kernel_esp"),
         });
-        if (e.addr >= procs_base and e.addr < procs_base + pcb_size * process.MAX_PROCS) {
+        if (e.addr >= procs_base and e.addr < procs_base + pcb_size * tasks.count()) {
             const rel: usize = @intCast(e.addr - procs_base);
             serial.print("  watched addr = procs[{d}] + 0x{X}\n", .{ rel / pcb_size, rel % pcb_size });
         }
-        var pid: usize = 0;
-        while (pid < 10) : (pid += 1) {
+        for (0..@min(10, tasks.count())) |pid| {
             const p = &process.procs[pid];
-            const top = @atomicLoad(usize, &process.expected_kstack_tops[pid], .monotonic);
+            const top = @atomicLoad(usize, process.expected_kstack_tops.at(pid), .monotonic);
             serial.print("  pid{d} '{s}' state={d} kesp=0x{X:0>16} kstack_top=0x{X:0>16}\n", .{
                 pid,
                 std.mem.sliceTo(&p.name, 0),
@@ -846,11 +845,11 @@ pub const KESP_REROTATE_TICKS: u32 = 50;
 // (caught schedule's own `pushfq` writing RFLAGS=0x6 → false positive
 // crash). pcb_invariants.checkPcb catches the SLEEPING/READY case via
 // the same saved-RIP-text-range check, so this watch was redundant.
-pub const KESP_WATCHED_PIDS = [_]u8{ 2, 3 };
+pub const KESP_WATCHED_PIDS = [_]tasks.Pid{ 2, 3 };
 // Silent-RA-flip hunt (2026-05-25): pid=2 desktop + pid=3 shell both saw
 // kesp+48 stomped from a real schedule RA to 0x80340317 (another
 // schedule-shaped address). Arm save_trace mirror-compare on these slots;
-// any write whose post-value differs from save_trace.last_save_plus48[pid]
+// any write whose post-value differs from save_trace.last_save[pid].plus48
 // fires with the writer RIP. Empty means "off".
 //
 // TEMPORARILY DISABLED 2026-05-25: enabling { 2, 3 } here regressed boot
@@ -861,7 +860,7 @@ pub const KESP_WATCHED_PIDS = [_]u8{ 2, 3 };
 // scheduler / nested-virt environment. Need to investigate WHY before
 // re-enabling — the structural diagnostic value of these is real, but
 // running them while the cause is unknown blocks all other work.
-pub const KESP_PLUS48_WATCHED_PIDS = [_]u8{};
+pub const KESP_PLUS48_WATCHED_PIDS = [_]tasks.Pid{};
 
 // 2026-05-19 attempt: re-enabled the deep canary on pid 2 at
 // `top - 0x1000` to hunt the AAAA / 0x0 kesp+48 corruption. Boot
@@ -873,7 +872,7 @@ pub const KESP_PLUS48_WATCHED_PIDS = [_]u8{};
 // fire anyway. Replaced by save_trace-driven HWBP with dynamic
 // skip_value (= just-observed legit RA) on both pid 2 and pid 3
 // kesp+48. See save_trace.zig.
-pub const KSTACK_DEEP_WATCHED_PIDS = [_]u8{};
+pub const KSTACK_DEEP_WATCHED_PIDS = [_]tasks.Pid{};
 // 0x1000 (4KB deep). Syscall entry uses ~640B immediately (15 GPRs + 520B
 // FXSAVE), and nested call frames can stack more on top — 0x100 from top
 // was too shallow (FXSAVE write tripped it). 0x1000 is well below any
@@ -912,23 +911,13 @@ fn isLegitDeepKstackWriter(rip: u64, addr: u64) bool {
 
     // Category 2: writer's RSP is in the same kstack as the watched
     // address (= "this task is writing to its own stack-local buffer").
-    const process = @import("../proc/process.zig");
-    const config = @import("../config.zig");
     const writer_rsp = asm volatile ("movq %%rsp, %[ret]"
         : [ret] "=r" (-> u64),
     );
-    // Find the watched kstack: addr is in kstack_pool, which pid owns it?
-    const pool_base = @intFromPtr(&process.kstack_pool[0]);
-    const pool_total = config.MAX_PROCS * config.KSTACK_SLOT_SIZE;
-    if (addr >= pool_base and addr < pool_base + pool_total) {
-        const slot_off = addr - pool_base;
-        const slot_idx = slot_off / config.KSTACK_SLOT_SIZE;
-        const slot_base = pool_base + slot_idx * config.KSTACK_SLOT_SIZE;
-        const slot_end = slot_base + config.KSTACK_SLOT_SIZE;
-        // Writer RSP in same slot = same-kstack legit writer.
-        if (writer_rsp >= slot_base and writer_rsp < slot_end) return true;
-    }
-    return false;
+    // Writer RSP in the same slot's window = same-kstack legit writer.
+    const watched = tasks.stackAddr(@intCast(addr)) orelse return false;
+    const writer = tasks.stackAddr(@intCast(writer_rsp)) orelse return false;
+    return watched.slot == writer.slot;
 }
 // Kernel VA base — any value written at *(kesp+48) below this is wild
 // (legit values are kernel .text RAs which all sit above KERNEL_VIRT_BASE).
@@ -1036,19 +1025,12 @@ fn isLegitKernelEspWriter(rip: u64, addr: u64) bool {
     const off = addr - procs_base;
     if (off % pcb_size != 0) return false;
     const pid = off / pcb_size;
-    if (pid >= config.MAX_PROCS) return false;
+    if (pid >= tasks.count()) return false;
 
-    const expected_top = @atomicLoad(usize, &process.expected_kstack_tops[pid], .acquire);
+    const expected_top = @atomicLoad(usize, process.expected_kstack_tops.at(pid), .acquire);
     if (expected_top == 0) return false; // switchTo on uninit slot = wild
 
-    // Heap kstacks (desktop's 64KB) need a wider window; conservatively
-    // accept anything within 4×KSTACK_SIZE below expected_top. Bounds
-    // check prevents the subtract from wrapping if KESP_WATCHED_PIDS ever
-    // grows to cover a low-VA stack — today every watched PID is on a
-    // kstack_pool slot in high-half so the if() is dead, but cheap insurance.
-    const window: usize = config.KSTACK_SIZE * 4;
-    if (expected_top < window) return false;
-    const allow_lo = expected_top - window;
+    const allow_lo = expected_top - config.KSTACK_SIZE;
     const v = @as(*const u64, @ptrFromInt(addr)).*;
     if (v >= allow_lo and v < expected_top) return true;
 
@@ -1127,7 +1109,7 @@ pub fn rotateKernelEspWatches() void {
         const kesp = @atomicLoad(usize, &process.procs[pid].kernel_esp, .acquire);
         // Bounds-check: kesp must be inside the pid's kstack body OR we
         // skip arming (would otherwise fire on legit unrelated writes).
-        const top = @atomicLoad(usize, &process.expected_kstack_tops[pid], .acquire);
+        const top = @atomicLoad(usize, process.expected_kstack_tops.at(pid), .acquire);
         const want_addr: u64 = blk: {
             if (top == 0) break :blk 0;
             const body_lo = top -| @import("../config.zig").KSTACK_SIZE;
@@ -1176,7 +1158,7 @@ pub fn rotateKernelEspWatches() void {
     for (KSTACK_DEEP_WATCHED_PIDS, 0..) |pid, k| {
         const slot: u2 = deep_base + @as(u2, @intCast(k));
         const e = &entries[slot];
-        const top = @atomicLoad(usize, &process.expected_kstack_tops[pid], .acquire);
+        const top = @atomicLoad(usize, process.expected_kstack_tops.at(pid), .acquire);
         const want_addr: u64 = if (top == 0) 0 else top - KSTACK_DEEP_OFFSET_FROM_TOP;
         if (want_addr == 0) {
             if (e.armed) {

@@ -703,7 +703,6 @@ fn walkReach(reach: Reach, need: u32, ctx: anytype, comptime try_region: fn (u32
 /// The checks and bookkeeping every single frame gets on its way out.
 inline fn handOut(phys: usize, comptime site: []const u8, ra: usize) Phys {
     checkPhysSafety(phys, site);
-    checkKstackOverlap(phys, 1, site, ra);
     pmmCanaryCheck(phys, site, ra);
     @import("../debug/kdbg.zig").pmmAlloc(phys, 1, ra);
     @import("../debug/kasan.zig").unpoison(phys, FRAME_SIZE);
@@ -747,66 +746,6 @@ pub fn allocFrame() ?Phys {
 /// descriptor field of a device.
 pub fn allocFrameBelow4G() ?Phys {
     return allocOne(.low, @returnAddress());
-}
-
-/// Tripwire: does this phys range overlap kstack_pool? Used on the FREE
-/// path — passing a kstack phys to freeFrame/freeContiguous marks the
-/// underlying frame "free" so the next alloc returns it; the new owner
-/// then zeroes/uses the page, clobbering a live kstack. There is no
-/// legitimate path that frees a kstack frame (the pool's PMM block is
-/// allocated once at boot in initKstackGuards and never freed), so any hit
-/// is unambiguously a bug — @panic to catch the buggy caller in the backtrace.
-fn checkKstackNotFreed(base: usize, count: u32, site: []const u8, ra: usize) void {
-    const process_mod = @import("../proc/process.zig");
-    // kstack_pool is PMM-backed in the physmap now; use its recorded phys base
-    // + region size. Skip while 0 = the bootstrap window before initKstackGuards
-    // has allocated the pool (the pool's OWN allocContiguous runs through here).
-    const ks_phys_start = process_mod.kstack_pool_phys_base;
-    if (ks_phys_start == 0) return;
-    const ks_phys_end = ks_phys_start + process_mod.KSTACK_POOL_BYTES;
-    const free_end = base + @as(usize, count) * FRAME_SIZE;
-    if (base < ks_phys_end and free_end > ks_phys_start) {
-        const symbols = @import("../debug/symbols.zig");
-        const ser = @import("../debug/serial.zig");
-        ser.print("\n[pmm-bad-free] !!! {s} releasing phys 0x{X}..0x{X} INSIDE kstack_pool [0x{X}..0x{X}) !!!\n", .{
-            site, base, free_end, ks_phys_start, ks_phys_end,
-        });
-        if (symbols.resolveKernelNearest(@as(u64, ra))) |sym| {
-            ser.print("[pmm-bad-free]   caller: {s}+0x{X}\n", .{ sym.name, sym.offset });
-        } else {
-            ser.print("[pmm-bad-free]   caller RA: 0x{X}\n", .{ra});
-        }
-        @panic("freeFrame on kstack_pool — kstack frame being treated as PMM-managed");
-    }
-}
-
-/// Tripwire: does this phys range overlap kstack_pool (the PMM block,
-/// allocated once at boot and never freed, that PMM must NEVER hand out
-/// again — kstacks live there)? Range comes from kstack_pool_phys_base.
-/// On hit, log the caller's RA + the bad phys; the next @memset via
-/// physmap on this range will zero a live kstack — exactly the
-/// netstat-desktop bug class.
-fn checkKstackOverlap(base: usize, count: u32, site: []const u8, ra: usize) void {
-    const process_mod = @import("../proc/process.zig");
-    // kstack_pool is PMM-backed in the physmap now; use its recorded phys base
-    // + region size. Skip while 0 = the bootstrap window before initKstackGuards
-    // has allocated the pool (the pool's OWN allocContiguous runs through here).
-    const ks_phys_start = process_mod.kstack_pool_phys_base;
-    if (ks_phys_start == 0) return;
-    const ks_phys_end = ks_phys_start + process_mod.KSTACK_POOL_BYTES;
-    const alloc_end = base + @as(usize, count) * FRAME_SIZE;
-    if (base < ks_phys_end and alloc_end > ks_phys_start) {
-        const symbols = @import("../debug/symbols.zig");
-        const ser = @import("../debug/serial.zig");
-        ser.print("\n[pmm-bad-alloc] !!! {s} returned phys 0x{X}..0x{X} overlapping kstack_pool [0x{X}..0x{X}) !!!\n", .{
-            site, base, alloc_end, ks_phys_start, ks_phys_end,
-        });
-        if (symbols.resolveKernelNearest(@as(u64, ra))) |sym| {
-            ser.print("[pmm-bad-alloc]   caller: {s}+0x{X}\n", .{ sym.name, sym.offset });
-        } else {
-            ser.print("[pmm-bad-alloc]   caller RA: 0x{X}\n", .{ra});
-        }
-    }
 }
 
 /// Try to satisfy a contiguous alloc of `count` frames entirely within
@@ -985,7 +924,6 @@ fn allocRun(count: u32, reach: Reach, ra: usize) ?Phys {
     checkPhysSafety(base, "allocContiguous");
     const last: usize = base + (@as(usize, count) - 1) * FRAME_SIZE;
     if (last != base) checkPhysSafety(last, "allocContiguous(last)");
-    checkKstackOverlap(base, count, "allocContiguous", ra);
     canaryBitClearRange(@intCast(base / FRAME_SIZE), count);
     @import("../debug/kdbg.zig").pmmAlloc(base, count, ra);
     @import("../debug/kasan.zig").unpoison(base, @as(usize, count) * FRAME_SIZE);
@@ -1063,7 +1001,6 @@ pub fn freeFrame(phys: Phys) void {
         @import("../debug/serial.zig").print("[pmm] WARNING: freeFrame bad addr=0x{X} (frame={X})\n", .{ phys_addr, frame_num });
         return;
     }
-    checkKstackNotFreed(phys_addr, 1, "freeFrame", ra);
 
     // Atomic refcount drop. Common COW case: another address space still holds
     // a reference, so we just decrement and return — frame stays mapped there.
@@ -1236,7 +1173,6 @@ pub fn freeContiguous(phys: Phys, count: u32) void {
         @import("../debug/serial.zig").print("[pmm] WARNING: freeContiguous bad range start=0x{X} count={d}\n", .{ phys_addr, count });
         return;
     }
-    checkKstackNotFreed(phys_addr, count, "freeContiguous", ra);
 
     // Bulk free assumes the entire range is single-owner (refcount==1 each).
     // Contiguous frames are DMA buffers / page-table pools / GUI FBs — none of

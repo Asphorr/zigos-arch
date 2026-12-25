@@ -373,19 +373,10 @@ fn kernelMain(boot_info: *const boot_info_mod.BootInfo) noreturn {
     const kcsan = @import("debug/kcsan.zig");
     kcsan.init();
     if (kcsan.ENABLE) blog.ok("KCSAN runtime");
-    @import("proc/process.zig").initKstackGuards();
-    blog.ok("Kstack guard pages");
-    {
-        const config = @import("config.zig");
-        const proc = @import("proc/process.zig");
-        kasan.installKstackRedZones(
-            @intFromPtr(&proc.kstack_pool[0]),
-            config.MAX_PROCS,
-            config.KSTACK_SLOT_SIZE,
-            config.KSTACK_SIZE,
-        );
-        blog.ok("Kstack KASAN red zones");
-    }
+    // Before the first address space, which takes over the kernel's top-level
+    // page table entries, and the first task.
+    @import("proc/tasks.zig").init();
+    blog.ok("Task slots");
 
     // Multiboot path: with PMM + paging + heap up, we can finally bring
     // virtio-gpu online and upgrade the boot screen to graphical mode.
@@ -812,7 +803,7 @@ pub fn panic(msg: []const u8, _: ?*std.builtin.StackTrace, ret_addr: ?usize) nor
     // One plain line first: the dump below can itself go wrong.
     const cl = @import("cpu/smp.zig").myCpu();
     serial.emergencyPrint("[panic-early] cpu{d} pid={d} ret=0x{X} rsp=0x{X} msg={s}\n", .{
-        cl.cpu_id, cl.current_pid orelse 0xFF, ret_addr orelse 0,
+        cl.cpu_id, cl.current_pid orelse 0xFFFF, ret_addr orelse 0,
         asm volatile ("movq %%rsp, %[ret]"
             : [ret] "=r" (-> u64),
         ), msg[0..@min(msg.len, 120)],
@@ -901,10 +892,7 @@ pub fn panic(msg: []const u8, _: ?*std.builtin.StackTrace, ret_addr: ?usize) nor
     // these guards an `@ptrFromInt(rbp)` on a corrupted rbp triggers
     // incorrectAlignment → recursive panic loop, hiding the real cause.
     //
-    // Phase 3 layout: rbp is on a kstack which lives in either the
-    // kernel-image .bss (kstack_pool) at 0xFFFFFFFF80... or the physmap
-    // window (heap-allocated kstacks for kernel tasks) at
-    // 0xFFFF800000... — both are in the canonical-high-half range. Reject
+    // rbp is on a kernel stack, in the window of layout.TASKS_BASE. Reject
     // anything that's not in the kernel half OR not in the legacy boot
     // stack range (the boot stack is dead post-enterFirstTask but @panic
     // can still fire during early init from the boot stack at low phys).
@@ -1026,7 +1014,8 @@ fn pgflushdEntry() callconv(.c) noreturn {
 
 /// filed kernel-thread entry: releases the files task teardowns queued
 /// (file.dropAll), from a context that may sleep. Its steady pace also
-/// takes the load-average samples.
+/// takes the load-average samples and gives back the stacks a burst of tasks
+/// left.
 const FILED_INTERVAL_MS: u32 = 1000;
 fn filedEntry() callconv(.c) noreturn {
     const file = @import("fs/file.zig");
@@ -1035,6 +1024,7 @@ fn filedEntry() callconv(.c) noreturn {
         sched.kernelSleepMs(FILED_INTERVAL_MS);
         if (file.reapPending()) file.reap();
         @import("proc/loadavg.zig").sample();
+        @import("proc/tasks.zig").trimSome();
     }
 }
 
@@ -1119,17 +1109,15 @@ const ACPID_BACKSTOP_TICKS: u64 = 100;
 
 /// Park acpid until the SCI handler stamps it or the backstop expires — the
 /// same shape as desktop.parkOrYield / gpu_compositor.parkUntilRender:
-/// wake_tick stored, deadline registered, blockOn (whose wake_pending
-/// handshake catches a stamp that raced the caller's flag checks), wake_tick
-/// cleared afterwards so a stale one-shot can't trip the orphan diagnostics.
+/// blockOnDeadline (whose wake_pending handshake catches a stamp that raced
+/// the caller's flag checks), wake_tick cleared afterwards so a stale one-shot
+/// can't trip the orphan diagnostics.
 fn parkAcpid() void {
     const process = @import("proc/process.zig");
     const me: usize = process.getCurrentPid();
     const pcb = &process.procs[me];
     const deadline = process.tick_count + ACPID_BACKSTOP_TICKS;
-    @atomicStore(u64, &pcb.wake_tick, deadline, .release);
-    @import("proc/sched.zig").registerWakeDeadline(deadline);
-    process.blockOn(.acpid, 0);
+    @import("proc/sched.zig").blockOnDeadline(.acpid, 0, deadline);
     @atomicStore(u64, &pcb.wake_tick, 0, .release);
 }
 // PCI hotplug: set by acpiNotifyDispatch (the aml Notify hook) when a GPE

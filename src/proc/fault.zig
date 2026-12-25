@@ -22,8 +22,10 @@ const Space = @import("../cpu/mmu/pcid.zig").Space;
 
 const process = @import("process.zig");
 const race_delay = @import("../debug/race_delay.zig");
+const tasks = @import("tasks.zig");
 const PCB = process.PCB;
-const MAX_PROCS = process.MAX_PROCS;
+/// The slots whose faults are traced, the first ones.
+const TRACED: usize = 128;
 const leader = process.leader;
 
 /// Add `r` to `pid`'s regions. The caller holds that process's as_lock
@@ -160,9 +162,9 @@ fn swapWant() usize {
 }
 
 /// The process ended to free memory for the rest, until its memory is back.
-const NO_VICTIM: u8 = 0xFF;
+const NO_VICTIM = tasks.NO_PID;
 var oom_lock: @import("spinlock.zig").SpinLock = .{};
-var oom_victim: u8 = NO_VICTIM; // (p:oom_lock) its lead's slot
+var oom_victim: tasks.Pid = NO_VICTIM; // (p:oom_lock) its lead's slot
 var oom_victim_nr: u32 = 0; // (p:oom_lock)
 var oom_victim_tick: u64 = 0; // (p:oom_lock)
 /// A task is measuring the processes to choose the next one.
@@ -173,7 +175,7 @@ const OOM_WAIT_TICKS: u64 = 500;
 const OOM_CHOOSE_TICKS: u64 = 100;
 /// The last victim that outlived its wait: not chosen again while it is
 /// still that process.
-var oom_stuck: u8 = NO_VICTIM; // (p:oom_lock)
+var oom_stuck: tasks.Pid = NO_VICTIM; // (p:oom_lock)
 var oom_stuck_nr: u32 = 0; // (p:oom_lock)
 
 /// Nothing is left to reclaim for a page `pcb` needs. True: the access is to
@@ -184,7 +186,7 @@ var oom_stuck_nr: u32 = 0; // (p:oom_lock)
 fn oomRelief(pcb: *PCB) bool {
     const now = process.tick_count;
     var choose = false;
-    var stuck: u8 = NO_VICTIM;
+    var stuck: tasks.Pid = NO_VICTIM;
     var stuck_nr: u32 = 0;
     {
         const flags = oom_lock.acquireIrqSave();
@@ -221,12 +223,14 @@ fn oomRelief(pcb: *PCB) bool {
     if (choose) {
         // Measured with no spinlock held: each walk is under the read side
         // of that process's address-space lock.
-        var victim: u8 = NO_VICTIM;
+        var victim: tasks.Pid = NO_VICTIM;
         var victim_nr: u32 = 0;
         var pages: usize = 0;
         var best: i64 = 0;
         const managed: i64 = @intCast(pmm.managedFrameCount());
-        for (&process.procs, 0..) |*p, i| {
+        var it = tasks.live();
+        while (it.next()) |i| {
+            const p = &process.procs[i];
             // A zombie lead that still has its tables is a process whose
             // other threads live on: it weighs what they hold.
             if (p.state == .unused or p.state == .loading) continue;
@@ -286,25 +290,18 @@ fn oomRelief(pcb: *PCB) bool {
 /// it stored through shared file mappings and no writeback took yet goes
 /// with it and those pages are free at once (lifecycle's teardown); and on
 /// the desktop, so the user sees why an app vanished without the log.
-fn notifyOomKill(tgid: u8) void {
-    if (tgid < MAX_PROCS) @atomicStore(bool, &process.procs[tgid].oom_ended, true, .release);
+fn notifyOomKill(tgid: tasks.Pid) void {
+    if (tgid < tasks.count()) @atomicStore(bool, &process.procs[tgid].oom_ended, true, .release);
     const desktop = @import("../ui/desktop.zig");
     if (desktop.active) desktop.showNotification("App killed: out of memory");
 }
 
 /// The user pages the process `lead` was when its number was `nr` has
 /// mapped now; 0 for one that is going or gone. Task context: sleeps for
-/// the read side of its address-space lock, a foreign one unless the caller
-/// is of that process.
+/// the read side of its address-space lock.
 fn residentPages(lead: *PCB, nr: u32) usize {
-    const me = process.currentPCB() orelse return 0;
-    const foreign = me.tgid != lead.tgid;
-    if (foreign) me.foreign_as_lock = lead.tgid;
     lead.as_lock.acquireRead();
-    defer {
-        lead.as_lock.releaseRead();
-        if (foreign) me.foreign_as_lock = process.NO_FOREIGN_LOCK;
-    }
+    defer lead.as_lock.releaseRead();
     // Under the lock: a teardown takes the write side before the tables go
     // (a zombie lead keeps them while other threads of the process live).
     if (lead.pid_nr != nr or lead.state == .unused or lead.state == .loading) return 0;
@@ -1317,11 +1314,11 @@ fn resolveFault(cur: usize, pcb: *PCB, pd: [*]align(4096) u64, lead: *PCB, cr2: 
     // is bounded; once full we silently stop logging to avoid flooding.
     const dbg = struct {
         const MAX_LOG_PAGES = 64;
-        var pages: [MAX_PROCS][MAX_LOG_PAGES]usize =
-            [_][MAX_LOG_PAGES]usize{[_]usize{0} ** MAX_LOG_PAGES} ** MAX_PROCS;
-        var counts: [MAX_PROCS]u8 = [_]u8{0} ** MAX_PROCS;
+        var pages: [TRACED][MAX_LOG_PAGES]usize =
+            [_][MAX_LOG_PAGES]usize{[_]usize{0} ** MAX_LOG_PAGES} ** TRACED;
+        var counts: [TRACED]u8 = [_]u8{0} ** TRACED;
     };
-    if (cur < MAX_PROCS) {
+    if (cur < TRACED) {
         // Defensive clamp: cnt is loaded from BSS and SHOULD always be
         // <= MAX_LOG_PAGES (the increment below is gated). If it's
         // larger, something corrupted the array — log and reset rather
@@ -1361,9 +1358,9 @@ fn resolveFault(cur: usize, pcb: *PCB, pd: [*]align(4096) u64, lead: *PCB, cr2: 
 /// One dump per pid, so a wild pointer in a loop doesn't drown serial.
 fn logFaultMiss(cur: usize, lead: *PCB, cr2: usize, error_code: u64) void {
     const dbg2 = struct {
-        var dumped: [MAX_PROCS]bool = [_]bool{false} ** MAX_PROCS;
+        var dumped: [TRACED]bool = [_]bool{false} ** TRACED;
     };
-    if (cur >= MAX_PROCS or dbg2.dumped[cur]) return;
+    if (cur >= TRACED or dbg2.dumped[cur]) return;
     dbg2.dumped[cur] = true;
     debug.klog("[pf-miss] PID={d} cr2=0x{X} err=0x{X} — no region matches; user_brk=0x{X}, heap_start=0x{X}, regions={d}\n", .{
         cur, cr2, error_code, lead.user_brk, lead.heap_start, lead.regions.len,

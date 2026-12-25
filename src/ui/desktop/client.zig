@@ -16,6 +16,7 @@ const Event = events_mod.Event;
 const EventKind = events_mod.EventKind;
 const emulator = @import("term/emulator.zig");
 const wm = @import("window.zig");
+const tasks = @import("../../proc/tasks.zig");
 const Window = wm.Window;
 const TerminalData = emulator.TerminalData;
 const windows = &wm.windows;
@@ -93,7 +94,7 @@ pub fn closeWindow(idx: u8) void {
 /// when the new window's owner was spawned by the focused terminal's shell —
 /// the user is typing and a background-spawn shouldn't yank the cursor away.
 /// Pass `true` for explicit user gestures (shortcut launch, dock click).
-pub fn createGuiWindow(pid: u8, fb: [*]volatile u32, fb_backs: [3]?[*]volatile u32, fb_pixels: u32, w: u32, h: u32, alloc_w: u32, alloc_h: u32, auto_focus: bool, gpu_slot: ?u8) ?u8 {
+pub fn createGuiWindow(pid: tasks.Pid, fb: [*]volatile u32, fb_backs: [3]?[*]volatile u32, fb_pixels: u32, w: u32, h: u32, alloc_w: u32, alloc_h: u32, auto_focus: bool, gpu_slot: ?u8) ?u8 {
     // Hold gui_fb_realloc_lock so slot recycling can't race a concurrent
     // growGuiFb that's still inside the OLD-release region (the OLD slot
     // it's working with must not be re-allocSlot'd until both growGuiFb
@@ -205,9 +206,9 @@ pub fn finishClose(slot: u8) void {
 /// two pipes, so that a read or write blocked on the other end sees EOF or
 /// EPIPE. Nothing to do for a window that has no shell.
 fn detachShell(w: *Window) void {
-    if (w.shell_pid != 0xFF) {
+    if (w.shell_pid != tasks.NO_PID) {
         process.killProcess(w.shell_pid);
-        w.shell_pid = 0xFF;
+        w.shell_pid = tasks.NO_PID;
     }
     if (w.kb_pipe != 0xFF) {
         @import("../../proc/pipe.zig").closeWriter(w.kb_pipe);
@@ -261,18 +262,18 @@ pub const DestroyedGui = struct {
 /// Whose GUI windows destroyGuiWindow takes down.
 pub const GuiOwner = union(enum) {
     /// The task that made them: sysDestroyWindow, the task's end.
-    task: u8,
+    task: tasks.Pid,
     /// Every task of a thread group, for the group's end: also a window
     /// whose task is ending beside the last one and has yet to take it.
-    group: u8,
+    group: tasks.Pid,
 };
 
 /// Whether thread group `tgid` has a GUI window.
-pub fn groupHasGuiWindow(tgid: u8) bool {
+pub fn groupHasGuiWindow(tgid: tasks.Pid) bool {
     const wflags = lockWindows();
     defer unlockWindows(wflags);
     for (0..MAX_WINDOWS) |i| {
-        if (slot_used[i] and windows[i].owner_pid != 0xFF and windows[i].owner_group == tgid) return true;
+        if (slot_used[i] and windows[i].owner_pid != tasks.NO_PID and windows[i].owner_group == tgid) return true;
     }
     return false;
 }
@@ -294,7 +295,7 @@ pub fn destroyGuiWindow(who: GuiOwner) DestroyedGui {
     // The group's end is the boot helper's too: its pid passes to another
     // process next.
     switch (who) {
-        .group => |g| if (g == @atomicLoad(u8, &wallpaper_helper, .monotonic)) @atomicStore(u8, &wallpaper_helper, 0xFF, .monotonic),
+        .group => |g| if (g == @atomicLoad(tasks.Pid, &wallpaper_helper, .monotonic)) @atomicStore(tasks.Pid, &wallpaper_helper, tasks.NO_PID, .monotonic),
         .task => {},
     }
     // Restore cursor if this process had it hidden
@@ -309,7 +310,7 @@ pub fn destroyGuiWindow(who: GuiOwner) DestroyedGui {
         const pid = windows[i].owner_pid;
         const match = switch (who) {
             .task => |p| pid == p,
-            .group => |g| pid != 0xFF and windows[i].owner_group == g,
+            .group => |g| pid != tasks.NO_PID and windows[i].owner_group == g,
         };
         if (!match) continue;
         gone.windows += 1;
@@ -344,10 +345,10 @@ pub fn destroyGuiWindow(who: GuiOwner) DestroyedGui {
 /// Returns true iff the focused window is a terminal whose attached shell
 /// has the given pid (or any ancestor of pid up the parent chain). Used by
 /// sysCreateWindow to decide whether a new GUI window should steal focus.
-pub fn focusedShellSpawnedPid(pid: u8) bool {
+pub fn focusedShellSpawnedPid(pid: tasks.Pid) bool {
     if (wm.focused >= MAX_WINDOWS or !slot_used[wm.focused]) return false;
     const fw = &windows[wm.focused];
-    if (fw.term == null or fw.shell_pid == 0xFF) return false;
+    if (fw.term == null or fw.shell_pid == tasks.NO_PID) return false;
     const shell = fw.shell_pid;
     // Walk parent chain up to a sane bound to avoid an infinite loop on a
     // corrupted PCB ring.
@@ -374,10 +375,10 @@ pub const Standing = enum { focused, on_screen };
 /// clipboard, the pointer, the wallpaper. An orphan is init's child and
 /// stands behind nothing. Asked only while there is a desktop: with none
 /// there is one console and nobody to take from (desktop.actsFor).
-pub fn actsFor(pid: u8, standing: Standing) bool {
+pub fn actsFor(pid: tasks.Pid, standing: Standing) bool {
     var cur = pid;
     var hops: u8 = 0;
-    while (hops < 16 and cur < process.MAX_PROCS) : (hops += 1) {
+    while (hops < 16 and cur < tasks.count()) : (hops += 1) {
         const pcb = process.getPCB(cur);
         switch (standing) {
             .focused => if (wm.focused < MAX_WINDOWS and slot_used[wm.focused] and
@@ -393,44 +394,44 @@ pub fn actsFor(pid: u8, standing: Standing) bool {
     return false;
 }
 
-fn windowIsOf(w: *const wm.Window, pid: u8, tgid: u8) bool {
+fn windowIsOf(w: *const wm.Window, pid: tasks.Pid, tgid: tasks.Pid) bool {
     if (!w.visible or w.minimized) return false;
-    if (w.owner_group != 0xFF and w.owner_group == tgid) return true;
-    return w.shell_pid != 0xFF and (w.shell_pid == pid or w.shell_pid == tgid);
+    if (w.owner_group != tasks.NO_PID and w.owner_group == tgid) return true;
+    return w.shell_pid != tasks.NO_PID and (w.shell_pid == pid or w.shell_pid == tgid);
 }
 
-/// The wallpaper helper the desktop starts at boot, 0xFF once its process
+/// The wallpaper helper the desktop starts at boot, NO_PID once its process
 /// has ended. It has no window to stand behind.
-pub var wallpaper_helper: u8 = 0xFF;
+pub var wallpaper_helper: tasks.Pid = tasks.NO_PID;
 
 /// set_wallpaper: a program on screen (the settings app applying a picture
 /// may have lost focus by the time its helper has decoded it), or the boot
 /// helper.
-pub fn maySetWallpaper(pid: u8) bool {
-    const helper = @atomicLoad(u8, &wallpaper_helper, .monotonic);
-    return (helper != 0xFF and process.procs[pid].tgid == helper) or actsFor(pid, .on_screen);
+pub fn maySetWallpaper(pid: tasks.Pid) bool {
+    const helper = @atomicLoad(tasks.Pid, &wallpaper_helper, .monotonic);
+    return (helper != tasks.NO_PID and process.procs[pid].tgid == helper) or actsFor(pid, .on_screen);
 }
 
-pub fn focusedPid() u8 {
+pub fn focusedPid() tasks.Pid {
     if (slot_used[wm.focused] and windows[wm.focused].visible) {
         return windows[wm.focused].owner_pid;
     }
-    return 0xFF;
+    return tasks.NO_PID;
 }
 
 /// Pid that should receive a Ctrl+C SIGINT — the shell for terminal
 /// windows (since terminal windows don't track an owner_pid; the shell
 /// runs as a child and forwards), or the owner_pid for GUI windows.
-/// Returns 0xFF if there's no valid target.
+/// Returns NO_PID if there's no valid target.
 ///
 /// Used by keyboard.push at IRQ time to deliver Ctrl+C without going
 /// through the desktop's main event loop. The loop has been observed to
 /// stall during long-running net syscalls; direct dispatch makes ^C
 /// reliable regardless.
-pub fn focusedSignalTarget() u8 {
-    if (!slot_used[wm.focused]) return 0xFF;
+pub fn focusedSignalTarget() tasks.Pid {
+    if (!slot_used[wm.focused]) return tasks.NO_PID;
     const w = &windows[wm.focused];
-    if (!w.visible) return 0xFF;
+    if (!w.visible) return tasks.NO_PID;
     return if (w.term != null) w.shell_pid else w.owner_pid;
 }
 
@@ -451,7 +452,7 @@ pub fn focusedTty() u8 {
 /// `popCharEvent` (which already filters by focus + ownership), but it's
 /// kept as a fast-path gate so callers don't even need to enter the
 /// queue-drain code path when they wouldn't get anything.
-pub fn canReadConsole(pid: u8) bool {
+pub fn canReadConsole(pid: tasks.Pid) bool {
     if (!slot_used[wm.focused]) return false;
     const w = &windows[wm.focused];
     if (!w.visible or w.minimized) return false;
@@ -467,7 +468,7 @@ pub fn canReadConsole(pid: u8) bool {
 /// Called by `sysPollEvent`. The semantics ("you only see events when
 /// focused") match every other modern OS — apps polling in the
 /// background simply get nothing instead of stealing input.
-pub fn popEvent(pid: u8, out: *Event) bool {
+pub fn popEvent(pid: tasks.Pid, out: *Event) bool {
     if (!slot_used[wm.focused]) return false;
     const w = &windows[wm.focused];
     if (!w.visible or w.minimized) return false;
@@ -485,7 +486,7 @@ pub fn popEvent(pid: u8, out: *Event) bool {
 /// a console fd already has data ready, and re-check on wake. Pure
 /// read — does not pop, does not mutate queue state. Mirrors every
 /// gate inside popCharEvent; if those diverge, update both.
-pub fn consoleReadable(pid: u8) bool {
+pub fn consoleReadable(pid: tasks.Pid) bool {
     if (!slot_used[wm.focused]) return false;
     const w = &windows[wm.focused];
     if (!w.visible or w.minimized) return false;
@@ -506,7 +507,7 @@ pub fn consoleReadable(pid: u8) bool {
 /// Skips non-char events without consuming them in a way that other
 /// callers would notice — but since char/special are the only kinds
 /// emitted in Phase 1, the loop is currently single-iteration.
-pub fn popCharEvent(pid: u8) ?u8 {
+pub fn popCharEvent(pid: tasks.Pid) ?u8 {
     if (!slot_used[wm.focused]) return null;
     const w = &windows[wm.focused];
     if (!w.visible or w.minimized) return null;
@@ -523,7 +524,7 @@ pub fn popCharEvent(pid: u8) ?u8 {
     return null;
 }
 
-pub fn getMouseRelative(pid: u8, buf: [*]u32) void {
+pub fn getMouseRelative(pid: tasks.Pid, buf: [*]u32) void {
     // Pull true relative motion from the driver's pre-clamp accumulator
     // (mouse.raw_dx/dy) rather than diffing the screen-clamped cursor
     // position. The old `mouse.x - prev_accum_x` form saturated to 0 the
@@ -574,7 +575,7 @@ pub fn getMouseRelative(pid: u8, buf: [*]u32) void {
     buf[4] = 0;
 }
 
-pub fn setCursorHidden(pid: u8, hidden: bool) void {
+pub fn setCursorHidden(pid: tasks.Pid, hidden: bool) void {
     // Find the calling process's window — don't gate on focus. createWindow()
     // doesn't atomically hand focus, so apps that call setCursorVisible(false)
     // immediately after createWindow() (DOOM does) would race with the
@@ -596,7 +597,7 @@ pub fn setCursorHidden(pid: u8, hidden: bool) void {
 /// Warp the pointer to the centre of `pid`'s window, for mouse look. Only
 /// while that window has the focus: the pointer is not a background
 /// window's to pull under itself. False when it was left alone.
-pub fn centerMouse(pid: u8) bool {
+pub fn centerMouse(pid: tasks.Pid) bool {
     for (z_stack[0..wm.z_count]) |i| {
         if (i == wm.focused and windows[i].owner_pid == pid and windows[i].visible) {
             const cx = windows[i].x + @as(i32, @intCast(windows[i].width / 2));
@@ -609,7 +610,7 @@ pub fn centerMouse(pid: u8) bool {
     return false;
 }
 
-pub fn getWindowContentSize(pid: u8, buf: [*]u32) void {
+pub fn getWindowContentSize(pid: tasks.Pid, buf: [*]u32) void {
     for (z_stack[0..wm.z_count]) |i| {
         if (windows[i].owner_pid == pid and windows[i].visible) {
             const w = &windows[i];
@@ -629,7 +630,7 @@ pub fn getWindowContentSize(pid: u8, buf: [*]u32) void {
 /// Report the calling window's FB allocation (stride width, rows). growGuiFb
 /// can bump this past the app's create-time request on F10 maximize; the app
 /// re-fetches it on the `.resize` event and rebuilds its canvas at buf[0] stride.
-pub fn getWindowAllocSize(pid: u8, buf: [*]u32) void {
+pub fn getWindowAllocSize(pid: tasks.Pid, buf: [*]u32) void {
     for (z_stack[0..wm.z_count]) |i| {
         if (windows[i].owner_pid == pid and windows[i].visible) {
             const w = &windows[i];
@@ -652,7 +653,7 @@ pub fn getWindowAllocSize(pid: u8, buf: [*]u32) void {
 pub fn startWallpaperHelper() void {
     if (@import("../../fs/vfs.zig").loadFileFresh("wallpaper.elf")) |fresh| {
         if (elf_loader.loadAndStart(fresh.buf, fresh.size, fresh.pages, fresh.inode, null)) |wpid| {
-            @atomicStore(u8, &wallpaper_helper, @intCast(wpid), .monotonic);
+            @atomicStore(tasks.Pid, &wallpaper_helper, @intCast(wpid), .monotonic);
             process.setName(@intCast(wpid), "wallpaper");
             debug.klog("[desktop] wallpaper.elf spawned pid={d}\n", .{wpid});
         }

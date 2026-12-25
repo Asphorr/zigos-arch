@@ -24,6 +24,7 @@
 
 const std = @import("std");
 const process = @import("../proc/process.zig");
+const tasks = @import("../proc/tasks.zig");
 const vfs = @import("../fs/vfs.zig");
 const pmm = @import("../mm/pmm.zig");
 const paging = @import("../mm/paging.zig");
@@ -86,7 +87,7 @@ pub fn taskEntry() callconv(.c) noreturn {
     // Spawn the workers. Distribute across CPUs by leaving cpu_id=0xFF
     // (no pin) so the scheduler places them where it likes — drives
     // migration pressure.
-    var worker_pids: [WORKERS]u8 = [_]u8{0xFF} ** WORKERS;
+    var worker_pids: [WORKERS]tasks.Pid = @splat(tasks.NO_PID);
     for (0..WORKERS) |i| {
         const pid_opt = process.createKernelTask(
             @intFromPtr(&workerEntry),
@@ -136,7 +137,7 @@ pub fn taskEntry() callconv(.c) noreturn {
     // Give workers a beat to notice, then kill any stragglers.
     process.kernelSleepMs(50);
     for (worker_pids) |pid| {
-        if (pid != 0xFF) process.killProcess(pid);
+        if (pid != tasks.NO_PID) process.killProcess(pid);
     }
     _ = process.reapStaleZombies(0);
 

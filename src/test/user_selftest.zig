@@ -63,7 +63,7 @@ fn runOnce(c: Case) Outcome {
     };
     const pid = elf_loader.spawnPath(c.path, launch) orelse return .spawn_failed;
     // Parent it here so the exit leaves a zombie holding the status.
-    process.getPCB(pid).parent_pid = @intCast(process.getCurrentPid());
+    process.setParent(pid, process.getCurrentPid());
     process.assignInitialCpu(pid);
     process.setState(pid, .ready);
 

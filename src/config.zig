@@ -11,10 +11,10 @@
 const std = @import("std");
 
 // --- Process / scheduler ---
-/// Task slots: every thread, kernel threads included, takes one. Sets of
-/// pids are util/pid_set.zig, sized from this. Costs per slot: a PMM-backed
-/// kernel stack (KSTACK_SLOT_SIZE), the PCB and a 4 KiB I/O scratch page.
-pub const MAX_PROCS: u32 = 128;
+/// Task slots there are addresses for: every thread, kernel threads
+/// included, takes one. Memory is taken as they are used, and how many there
+/// may be at once is set at boot from the machine's memory: proc/tasks.zig.
+pub const MAX_PROCS: u32 = 32768;
 pub const MAX_FDS: u32 = 64; // the Zig compiler holds ~25 open at once
 
 /// Per-process kernel stack body size. Plus KSTACK_GUARD_SIZE below it.
@@ -22,10 +22,11 @@ pub const MAX_FDS: u32 = 64; // the Zig compiler holds ~25 open at once
 /// library now (lib/tls). Keep page-sized buffers out of frames: there is the
 /// heap, and process.currentCopyBuf().
 pub const KSTACK_SIZE: usize = 32 * 1024;
-/// Bottom 4 KB of each kernel-stack slot is unmapped so a stack overflow
-/// page-faults instead of silently corrupting the next slot.
-pub const KSTACK_GUARD_SIZE: usize = 4 * 1024;
-pub const KSTACK_SLOT_SIZE: usize = KSTACK_SIZE + KSTACK_GUARD_SIZE;
+/// Addresses a task's stack window takes. The stack is at the top of it; what
+/// is under the stack is not mapped, so an overflow faults, but for two pages
+/// further down (proc/tasks.zig).
+pub const KSTACK_SLOT_SIZE: usize = 64 * 1024;
+pub const KSTACK_GUARD_SIZE: usize = KSTACK_SLOT_SIZE - KSTACK_SIZE;
 
 // --- Pipes ---
 pub const MAX_PIPES: u8 = 64;
@@ -64,7 +65,6 @@ pub const NSIG: u32 = 65;
 // --- Sanity ---
 comptime {
     if (MAX_PROCS < 2) @compileError("MAX_PROCS must be >= 2 (idle + at least one user process)");
-    if (MAX_PROCS > 255) @compileError("pids are stored in u8 fields with 0xFF meaning none");
     if (MAX_FDS < 3) @compileError("MAX_FDS must be >= 3 (stdin/stdout/stderr)");
     if (KSTACK_GUARD_SIZE % 4096 != 0) @compileError("KSTACK_GUARD_SIZE must be a multiple of 4096");
     if (KSTACK_SIZE % 4096 != 0) @compileError("KSTACK_SIZE must be a multiple of 4096");

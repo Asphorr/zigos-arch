@@ -28,13 +28,14 @@ const std = @import("std");
 const process = @import("../proc/process.zig");
 const pipe = @import("../proc/pipe.zig");
 const SpinLock = @import("../proc/spinlock.zig").SpinLock;
-const pid_set = @import("../util/pid_set.zig");
+const task_lists = @import("../proc/task_lists.zig");
 const debug = @import("../debug/debug.zig");
 const file = @import("../fs/file.zig");
 const tty = @import("../tty/tty.zig");
 const signals = @import("../proc/signals.zig");
 const sched = @import("../proc/sched.zig");
 const smp = @import("../cpu/smp.zig");
+const tasks = @import("../proc/tasks.zig");
 
 // POSIX poll bit values (match Linux). Apps observe these as CQE.res on
 // a satisfied OP_POLL — they should be ABI-stable across libc updates.
@@ -69,7 +70,7 @@ const Waiter = struct {
     in_use: bool = false,
     inst_id: u8 = 0xFF, // io_uring instance index back-pointer
     slot_idx: u8 = 0xFF, // pending[] slot inside that instance
-    pid: u8 = 0xFF,
+    pid: tasks.Pid = tasks.NO_PID,
     handle: FdHandle = .{ .kind = .console, .id = 0xFFFF },
     events: u16 = 0,
     /// Generation counter captured from the iouring PendingOp at register
@@ -102,7 +103,7 @@ pub var completion_callback: ?*const fn (inst_id: u8, slot_idx: u8, expected_gen
 /// Pipe / console wiring goes in #890 / #892; for now stubs return 0
 /// so the iouring side compiles and the smoke test (#894) can probe
 /// the always-ready file kinds.
-pub fn pollMask(pid: u8, fd: u8) u16 {
+pub fn pollMask(pid: tasks.Pid, fd: u8) u16 {
     const h = resolveFd(pid, fd) orelse return 0;
     return pollMaskHandle(pid, h);
 }
@@ -111,7 +112,7 @@ pub fn pollMask(pid: u8, fd: u8) u16 {
 /// wake path which captured the handle at register-time (the fd may
 /// have been closed in the meantime, but the underlying pipe/window
 /// can still be polled until the LAST holder closes it).
-pub fn pollMaskHandle(pid: u8, h: FdHandle) u16 {
+pub fn pollMaskHandle(pid: tasks.Pid, h: FdHandle) u16 {
     return switch (h.kind) {
         .pipe => pollMaskPipe(h.id),
         .console => pollMaskConsole(pid, h.id),
@@ -130,8 +131,8 @@ pub fn pollMaskHandle(pid: u8, h: FdHandle) u16 {
 /// Resolve (pid, fd) into a stable `FdHandle`. Called at register-time
 /// so the wake path doesn't need to re-walk the pcb after the fd may
 /// have been closed.
-pub fn resolveFd(pid: u8, fd: u8) ?FdHandle {
-    if (pid >= process.MAX_PROCS) return null;
+pub fn resolveFd(pid: tasks.Pid, fd: u8) ?FdHandle {
+    if (pid >= tasks.count()) return null;
     const f = file.get(&process.procs[pid], fd) orelse return null;
     defer file.put(f);
     return handleOf(f);
@@ -208,7 +209,7 @@ fn pollMaskPipe(id: u16) u16 {
     return mask;
 }
 
-fn pollMaskConsole(pid: u8, _: u16) u16 {
+fn pollMaskConsole(pid: tasks.Pid, _: u16) u16 {
     // Imported lazily to avoid a top-of-file desktop↔fdpoll cycle at
     // declaration time. `consoleReadable` mirrors `popCharEvent`'s
     // gates (focus, visibility, terminal-mode, ownership) so a "ready"
@@ -220,53 +221,165 @@ fn pollMaskConsole(pid: u8, _: u16) u16 {
 
 // --- poll(2) sleepers --------------------------------------------------
 //
-// A task in a Linux poll is in this set from before it first checks its
-// fds until it returns, and any fd event wakes every such task by pid; each
-// re-checks its own fds. By pid, a wake that lands before the task parks is
-// kept for it (wake_pending), so none is lost. A herd, but there are few
-// pollers.
+// A task in a Linux poll, or in any wait for a file, says what it waits for:
+// the keys its files' events come under (Interest). It is in a list from
+// before it first checks its files until it returns, and an event wakes, by
+// pid, the tasks interested in its key; each looks at its own files again. A
+// wake that lands before the task parks is kept for it (wake_pending), so
+// none is lost.
+//
+// Most wait for one thing, and are listed by its key. The rest are in one
+// list, each with a 64-bit digest of its keys: an event passes those whose
+// digest hasn't its bit, and wakes a few it needn't.
 
-var sleepers: pid_set.AtomicPidSet = .{};
+/// What an event is about: a file's object. One key is one object, or two
+/// that share it by chance, whose waiters then wake for each other's events.
+pub const Key = u32;
 
-pub fn sleeperEnter(pid: usize) void {
-    sleepers.enter(pid);
+/// The key of an object known by its address.
+pub fn keyOf(obj: *const anyopaque) Key {
+    return mix(@intFromPtr(obj) >> 4);
+}
+
+/// The key of one known by kind and number: a pipe, a TCP slot, the console.
+pub fn keyOfHandle(h: FdHandle) Key {
+    // Below every kernel address.
+    return mix(@as(u64, @intFromEnum(h.kind)) << 32 | @as(u64, if (h.kind == .console) 0 else h.id) + 1);
+}
+
+fn mix(x: u64) Key {
+    return @truncate((x *% 0x9E3779B97F4A7C15) >> 32);
+}
+
+pub const Interest = struct {
+    n: enum(u8) { nothing, one, many } = .nothing,
+    /// The key, if there is one.
+    key: Key = 0,
+    /// The digest: a bit for each key.
+    bits: u64 = 0,
+
+    pub fn add(self: *Interest, key: Key) void {
+        self.bits |= bitOf(key);
+        switch (self.n) {
+            .nothing => {
+                self.n = .one;
+                self.key = key;
+            },
+            .one => if (key != self.key) {
+                self.n = .many;
+            },
+            .many => {},
+        }
+    }
+
+    /// Any event at all may matter.
+    pub fn addAll(self: *Interest) void {
+        self.n = .many;
+        self.bits = std.math.maxInt(u64);
+    }
+
+    fn bitOf(key: Key) u64 {
+        return @as(u64, 1) << @truncate(key);
+    }
+
+    fn eql(a: Interest, b: Interest) bool {
+        return a.n == b.n and a.key == b.key and a.bits == b.bits;
+    }
+};
+
+/// What the files of `f`'s kind that keep no table of their own report
+/// events under.
+pub fn interestOfFile(f: *const file.File, in: *Interest) void {
+    switch (f.kind) {
+        .pipe, .console, .tcp_sock, .tcp_listener => in.add(keyOfHandle(handleOf(f))),
+        // Always ready.
+        .fat32, .tarfs, .ext2, .devfs, .procfs, .lproc => {},
+        .socket, .epoll, .eventfd, .tty => in.addAll(),
+    }
+}
+
+const List = task_lists.List(.waiting);
+var by_key: [64]List = @splat(.{});
+var by_digest: List = .{};
+/// What each listed task waits for. Its own, and changed only while it is in
+/// neither list.
+const interests = tasks.Field(.poll_interest);
+
+fn listFor(key: Key) *List {
+    return &by_key[key >> 26];
+}
+
+/// The task waits for `in` from here on: its next look at the files counts.
+pub fn sleeperEnter(pid: usize, in: Interest) void {
+    task_lists.leave(.waiting, pid);
+    interests.at(pid).* = in;
+    (if (in.n == .one) listFor(in.key) else &by_digest).join(pid);
 }
 
 pub fn sleeperLeave(pid: usize) void {
-    sleepers.leave(pid);
+    task_lists.leave(.waiting, pid);
 }
 
-/// The pids in poll(2) now, as bits (diagnostics).
-pub fn sleeperMask() [pid_set.WORDS]u64 {
-    return sleepers.snapshot();
+/// What the task waits for, null when it is in no wait here (diagnostics).
+pub fn sleeperInterest(pid: usize) ?Interest {
+    return if (task_lists.isIn(.waiting, pid)) interests.at(pid).* else null;
 }
 
-fn wakeSleepers() void {
-    var it = sleepers.members();
-    while (it.next()) |pid| process.wake(@intCast(pid));
+fn waitsFor(key: Key, pid: tasks.Pid) bool {
+    return interests.at(pid).key == key;
 }
 
-/// Something changed on an object no handle names (a socket, an eventfd):
-/// the tasks in poll look again.
-pub fn notify() void {
-    wakeSleepers();
+fn mayWaitFor(bit: u64, pid: tasks.Pid) bool {
+    return interests.at(pid).bits & bit != 0;
+}
+
+/// Something changed on the object of `key`: the tasks that wait for it look
+/// again. Any context, spinlocks held or not.
+pub fn notify(key: Key) void {
+    // The change before the look for sleepers, against a sleeper's joining
+    // before its look at the files.
+    asm volatile ("mfence" ::: .{ .memory = true });
+    const list = listFor(key);
+    if (!list.isEmpty()) {
+        var one = list.members();
+        while (one.nextWhere(key, waitsFor)) |pid| process.wake(pid);
+    }
+    if (!by_digest.isEmpty()) {
+        var some = by_digest.members();
+        while (some.nextWhere(Interest.bitOf(key), mayWaitFor)) |pid| process.wake(pid);
+    }
 }
 
 pub const Waited = enum { ready, interrupted, timed_out };
 
 /// Sleep until `ready(ctx)`, a signal the caller can be delivered, or tick
-/// `deadline` (0: none). What makes `ready` true must end in wakePollers or
-/// notify. `ready` is asked without any lock and must not sleep.
-pub fn waitFor(ctx: anytype, comptime ready: fn (@TypeOf(ctx)) bool, deadline: u64) Waited {
+/// `deadline` (0: none). What makes `ready` true must end in a wakePollers or
+/// notify under a key `interest(ctx)` names, and so must a change of the
+/// keys, under one of the old. Both are asked without any lock and must not
+/// sleep.
+pub fn waitFor(
+    ctx: anytype,
+    comptime interest: fn (@TypeOf(ctx)) Interest,
+    comptime ready: fn (@TypeOf(ctx)) bool,
+    deadline: u64,
+) Waited {
     const me = smp.currentPid() orelse return .interrupted;
     const pcb = &process.procs[me];
-    // In the set before the first look, so an event after it wakes us.
-    sleeperEnter(me);
     defer {
         sleeperLeave(me);
         @atomicStore(u64, &pcb.wake_tick, 0, .release);
     }
     while (true) {
+        // Listed before the look, so an event after it wakes us. The keys
+        // once more after that: changed before we were in the list, their
+        // notify passed us by.
+        var in = interest(ctx);
+        while (true) {
+            sleeperEnter(me, in);
+            const now = interest(ctx);
+            if (now.eql(in)) break;
+            in = now;
+        }
         if (ready(ctx)) return .ready;
         if (deadline != 0 and process.tick_count >= deadline) return .timed_out;
         if (signals.interrupts(pcb)) return .interrupted;
@@ -279,7 +392,7 @@ pub fn waitFor(ctx: anytype, comptime ready: fn (@TypeOf(ctx)) bool, deadline: u
 /// Reserve a waiter slot. Returns the waiter index (opaque to caller —
 /// pass back to unregister). null = registry full; iouring should
 /// surface this as ENOMEM on the CQE.
-pub fn register(inst_id: u8, slot_idx: u8, pid: u8, h: FdHandle, events: u16, gen: u16) ?u8 {
+pub fn register(inst_id: u8, slot_idx: u8, pid: tasks.Pid, h: FdHandle, events: u16, gen: u16) ?u8 {
     // IrqSave on every acquisition of this lock: wakePollers runs in
     // NIC-IRQ context (net.rxPush off the virtio-net RX path). A plain
     // acquire here would let that IRQ land while THIS CPU holds the lock
@@ -315,7 +428,7 @@ pub fn unregister(idx: u8) void {
 
 /// Drop every waiter belonging to `pid`. Called from process teardown
 /// (tearDownTask) so a dying process can't leak entries.
-pub fn releaseAllForPid(pid: u8) void {
+pub fn releaseAllForPid(pid: tasks.Pid) void {
     const f = lock.acquireIrqSave();
     defer lock.releaseIrqRestore(f);
     for (&waiters) |*w| {
@@ -333,7 +446,7 @@ pub fn releaseAllForPid(pid: u8) void {
 /// the post-wake state.
 pub fn wakePollers(kind: process.FsType, id: u16) void {
     countEvent(kind, id);
-    wakeSleepers();
+    notify(keyOfHandle(.{ .kind = kind, .id = id }));
     const cb = completion_callback orelse return;
     // Snapshot which slots to complete under the lock, then call out
     // without holding it — completion may take long enough that we

@@ -530,7 +530,12 @@ fn udpQueue(s: *UdpSock, src_ip: [4]u8, src_port: u16, payload: []const u8) void
     udpRingPut(s, at + UDP_REC_HDR, payload);
     s.used += need;
     s.events +%= 1;
-    @import("../ipc/fdpoll.zig").notify();
+    @import("../ipc/fdpoll.zig").notify(udpKey(@intCast((@intFromPtr(s) - @intFromPtr(&udp_socks)) / @sizeOf(UdpSock))));
+}
+
+/// What the events of UDP socket `id` come under for who waits on it.
+pub fn udpKey(id: u16) @import("../ipc/fdpoll.zig").Key {
+    return @import("../ipc/fdpoll.zig").keyOf(&udp_socks[id]);
 }
 
 fn udpPortTaken(port: u16) bool {

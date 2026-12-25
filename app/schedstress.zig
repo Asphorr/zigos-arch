@@ -42,7 +42,7 @@ const std = @import("std");
 const libc = @import("libc");
 
 // ----------------------------- tunables ------------------------------------
-// THREAD BUDGET: the real ceiling is NOT MAX_PROCS (global PCB slots, now 64)
+// THREAD BUDGET: the real ceiling is not the number of tasks (thousands)
 // — it's MAX_LAZY_REGIONS (config.zig), the per-process VMA table. Every
 // pthread stack is its own mmap region in the shared address space
 // (pthreadCreate → mmap → procs[tgid].lazy_regions), so a process holds only
@@ -284,7 +284,7 @@ export fn _start() linksection(".text.entry") callconv(.c) void {
     if (mon == null) libc.klog("[schedstress] WARN monitor failed to spawn — no heartbeat oracle!\n");
     const driver = libc.pthreadCreate(herdDriver, null);
 
-    // Spawn order = race-value priority. Under MAX_PROCS=32 pressure the LAST
+    // Spawn order = race-value priority. When task slots run out the LAST
     // pools lose their slots, so the highest-value race surfaces go FIRST and
     // the yielders (raw schedule rate, intra-CPU, lowest race value) are the
     // sacrificial pool. churn (PCB-slot reuse + teardown-vs-dispatch — the

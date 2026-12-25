@@ -51,7 +51,7 @@ MODES=("$@")
 [ ${#MODES[@]} -eq 0 ] && MODES=(12 14 16)
 # Everything there is, the longest first.
 [ "$*" = full ] && MODES=(19:lt_proc,lt_basic,lt_dyn,lt_tty 19:lt_net,lt_signal 18 19:lt_mm,lt_thread,lt_fs,lt_pty
-    19:nettest,nodetest 19:bbtest,typed-shell,alptest 19:nodestress 19:lt_oom 12 7 14 15 16)
+    19:nettest,nodetest 19:bbtest,typed-shell,alptest 19:nodestress 19:lt_oom 19:lt_many 12 7 14 15 16)
 
 pass_marker() {
     case "$1" in

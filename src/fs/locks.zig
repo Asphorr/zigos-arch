@@ -6,13 +6,16 @@
 //!
 //! A process's record locks on an inode go when it closes any descriptor of
 //! that inode, or dies (closed, processGone); an open file's locks when its
-//! last reference goes (fileGone). A waiter sleeps in fdpoll's poll set and
-//! every release wakes it to look again.
+//! last reference goes (fileGone). A waiter sleeps in fdpoll.waitFor and
+//! every release on its inode wakes it to look again.
 
 const std = @import("std");
 const SpinLock = @import("../proc/spinlock.zig").SpinLock;
 const fdpoll = @import("../ipc/fdpoll.zig");
-const MAX_PROCS = @import("../config.zig").MAX_PROCS;
+const smp = @import("../cpu/smp.zig");
+const tasks = @import("../proc/tasks.zig");
+const task_lists = @import("../proc/task_lists.zig");
+const pid_nr = @import("../proc/pid_nr.zig");
 
 /// The last byte a range can reach (Linux's OFFSET_MAX): a lock "to the end
 /// of the file" covers whatever the file grows to. Every bound fits an
@@ -76,9 +79,18 @@ var table: [MAX_LOCKS]Entry = [_]Entry{.{}} ** MAX_LOCKS; // (p:lock)
 /// Entries in use; read without the lock only to skip a scan of an empty
 /// table (a lock taken after the read belongs to a later call).
 var used: u32 = 0; // (p:lock)
-/// What each POSIX owner asleep in set() waits for, for the deadlock check.
-/// One per task at most.
-var waiters: [MAX_PROCS]?Request = [_]?Request{null} ** MAX_PROCS; // (p:lock)
+/// What each task asleep in set() for a POSIX owner waits for, for the
+/// deadlock check. (p:lock)
+const waiters = tasks.Field(.lock_waits);
+
+pub fn initSlot(slot: usize) void {
+    waiters.at(slot).* = null;
+}
+
+/// What the waiters for a lock on `inode` are woken under.
+fn keyOf(inode: u32) fdpoll.Key {
+    return fdpoll.keyOfHandle(.{ .kind = .ext2, .id = @truncate(inode) });
+}
 
 fn overlaps(e: *const Entry, r: Request) bool {
     return e.start <= r.end and r.start <= e.end;
@@ -121,8 +133,14 @@ pub fn set(r: Request, wait: bool) Error!void {
         if (!wait) return error.WouldBlock;
         const slot = try startWait(r);
         defer endWait(slot);
-        if (fdpoll.waitFor(r, isFree, 0) == .interrupted) return error.Interrupted;
+        if (fdpoll.waitFor(r, interest, isFree, 0) == .interrupted) return error.Interrupted;
     }
+}
+
+fn interest(r: Request) fdpoll.Interest {
+    var in: fdpoll.Interest = .{};
+    in.add(keyOf(r.inode));
+    return in;
 }
 
 fn isFree(r: Request) bool {
@@ -148,7 +166,7 @@ fn trySet(r: Request) Error!bool {
             if (r.kind != .unlock) insertLocked(r);
         }
     }
-    if (changed) fdpoll.notify();
+    if (changed) fdpoll.notify(keyOf(r.inode));
     return granted;
 }
 
@@ -171,7 +189,7 @@ fn roomFor(r: Request) Error!void {
 
 /// Before a POSIX owner sleeps on `r`: Deadlock if the lock in the way is
 /// held by an owner that waits, maybe by way of others, on the caller.
-/// Otherwise its wait is noted (the slot to clear after); null when
+/// Otherwise its wait is noted (the task's slot, to clear after); null when
 /// nothing is noted. The check and the note go under one lock, so of two
 /// owners about to wait on each other the second sees the first.
 fn startWait(r: Request) Error!?usize {
@@ -185,26 +203,25 @@ fn startWait(r: Request) Error!?usize {
         holder = (conflictLocked(w) orelse break).owner;
         if (holder.eql(r.owner)) return error.Deadlock;
     }
-    for (&waiters, 0..) |*w, i| {
-        if (w.* != null) continue;
-        w.* = r;
-        return i;
-    }
-    return null;
+    const me = smp.currentPid() orelse return null;
+    waiters.at(me).* = r;
+    return me;
 }
 
 fn endWait(slot: ?usize) void {
     const i = slot orelse return;
     lock.acquire();
     defer lock.release();
-    waiters[i] = null;
+    waiters.at(i).* = null;
 }
 
-/// What POSIX owner `o` waits for, if it does.
+/// What POSIX owner `o` waits for, if a thread of it does.
 fn waitingOf(o: Owner) ?Request {
     if (o != .process) return null;
-    for (&waiters) |*w| {
-        const req = w.* orelse continue;
+    const lead = pid_nr.slotOf(o.process) orelse return null;
+    var it = task_lists.groups.at(lead).members();
+    while (it.next()) |i| {
+        const req = waiters.at(i).* orelse continue;
         if (req.owner.eql(o)) return req;
     }
     return null;
@@ -264,18 +281,15 @@ fn putLocked(n: Entry) void {
 /// Drop every lock `match` picks; wake the waiters if any went.
 fn dropWhere(ctx: anytype, comptime match: fn (@TypeOf(ctx), *const Entry) bool) void {
     if (@atomicLoad(u32, &used, .monotonic) == 0) return;
-    var dropped = false;
-    {
-        lock.acquire();
-        defer lock.release();
-        for (&table) |*e| {
-            if (e.inode == 0 or !match(ctx, e)) continue;
-            e.* = .{};
-            used -= 1;
-            dropped = true;
-        }
+    lock.acquire();
+    defer lock.release();
+    for (&table) |*e| {
+        if (e.inode == 0 or !match(ctx, e)) continue;
+        const inode = e.inode;
+        e.* = .{};
+        used -= 1;
+        fdpoll.notify(keyOf(inode));
     }
-    if (dropped) fdpoll.notify();
 }
 
 const Closed = struct { pid: u32, inode: u32 };

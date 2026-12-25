@@ -11,6 +11,7 @@ const ac97 = @import("sound/ac97.zig");
 const mixer = @import("sound/mixer.zig");
 const speaker = @import("sound/speaker.zig");
 const debug = @import("../debug/debug.zig");
+const tasks = @import("../proc/tasks.zig");
 
 pub const Frame = mixer.Frame;
 const Note = mixer.Note;
@@ -51,7 +52,7 @@ pub fn isReady() bool {
 
 /// Sound of process `owner`, from kernel memory: how many of the frames there
 /// was room for.
-pub fn write(owner: u8, frames: []const Frame) usize {
+pub fn write(owner: tasks.Pid, frames: []const Frame) usize {
     return mixer.write(owner, frames);
 }
 

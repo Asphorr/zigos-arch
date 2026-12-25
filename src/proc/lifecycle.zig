@@ -44,7 +44,6 @@ const symbols = @import("../debug/symbols.zig");
 const smp = @import("../cpu/smp.zig");
 const memmap = @import("../mm/memmap.zig");
 const config = @import("../config.zig");
-const pid_set = @import("../util/pid_set.zig");
 const signals = @import("signals.zig");
 const frames = @import("frames.zig");
 const file_mod = @import("../fs/file.zig");
@@ -52,6 +51,9 @@ const pid_nr = @import("pid_nr.zig");
 const dspec = frames.dispatch; // NOT `fd` — this file is full of file-descriptor captures
 
 const process = @import("process.zig");
+const tasks = @import("tasks.zig");
+const task_lists = @import("task_lists.zig");
+const session = @import("session.zig");
 // Pull-on-idle work stealing: an idle CPU steals one queued task from the
 // busiest peer (via migrate()) instead of waiting up to a full load-balance
 // interval for the BSP's periodic push. The migrate() PCID gen-bump
@@ -63,52 +65,53 @@ const PCB = process.PCB;
 const State = process.State;
 const Priority = process.Priority;
 const WaitKind = process.WaitKind;
-const MAX_PROCS = process.MAX_PROCS;
 
 const KSTACK_SIZE = config.KSTACK_SIZE;
-const KSTACK_GUARD_SIZE = config.KSTACK_GUARD_SIZE;
-const KSTACK_SLOT_SIZE = config.KSTACK_SLOT_SIZE;
 const MAX_FDS = config.MAX_FDS;
 
-/// Atomically claim an unused PCB slot, transitioning state .unused → .loading
-/// in a single CAS so two CPUs can't pick the same slot. Returns the slot
-/// index (with state already set to .loading) or null if the table is full.
-///
-/// Why this matters: the previous check-then-write pattern
-///   `if (procs[i].state == .unused) { procs[i] = .{}; ... }`
-/// has a window between the load and the struct write where another CPU's
-/// check also sees .unused, both pick the same slot, both write to the same
-/// kstack — observed corruption: one create() zeroed PID 4's GPR area
-/// (`for (0..15) frame[k] = 0`) while pid 4 was still running on cpu0,
-/// triggering the iretq-canary fire.
+/// A free slot (tasks.claim) for a new task, its state .loading. Null when
+/// there are too many tasks, or no memory for one more.
 ///
 /// After this function returns, the caller MUST reset PCB fields without
 /// touching `state` (use `resetPcbExceptState` below) — `procs[i] = .{}`
-/// would set state back to .unused briefly, re-opening the race.
+/// would set state back to .unused briefly.
 fn allocSlot() ?usize {
-    for (0..MAX_PROCS) |i| {
-        // A task that tore itself down frees its slot before its final
-        // schedule() leaves the kstack; until that switch clears on_cpu, a
-        // new occupant would build its first frame on a stack still in use.
-        // Nothing sets on_cpu on an .unused slot, so the check cannot go
-        // stale before the CAS.
-        if (@atomicLoad(bool, &process.procs[i].on_cpu, .acquire)) continue;
-        const state_ptr: *u8 = @as(*u8, @ptrCast(&process.procs[i].state));
-        if (@cmpxchgStrong(
-            u8,
-            state_ptr,
-            @intFromEnum(State.unused),
-            @intFromEnum(State.loading),
-            .acquire,
-            .monotonic,
-        ) == null) {
-            // releaseSlot left the stack marked freed. Here, not where the
-            // task is made ready: by then another CPU may be running it.
-            @import("../debug/kasan.zig").markPcbAlive(@intFromPtr(&process.kstack_pool[i]) + KSTACK_GUARD_SIZE, KSTACK_SIZE);
-            return i;
-        }
-    }
-    return null;
+    const i = tasks.claim() orelse return null;
+    const state_ptr: *u8 = @as(*u8, @ptrCast(&process.procs[i].state));
+    if (@cmpxchgStrong(
+        u8,
+        state_ptr,
+        @intFromEnum(State.unused),
+        @intFromEnum(State.loading),
+        .acquire,
+        .monotonic,
+    ) != null) @panic("lifecycle: a free slot is not .unused");
+    @import("../bpf/kernel.zig").startCount(i);
+    // releaseSlot left the stack marked freed. Here, not where the task is
+    // made ready: by then another CPU may be running it.
+    @import("../debug/kasan.zig").markPcbAlive(tasks.stackTop(i) - KSTACK_SIZE, KSTACK_SIZE);
+    return i;
+}
+
+/// The task in slot `i` starts a process: it leads a group of threads, in
+/// the process group and session its PCB names.
+fn leadGroup(i: usize) void {
+    process.procs[i].tgid = @intCast(i);
+    task_lists.groups.at(i).join(i);
+    session.enlist(i);
+}
+
+/// Process `child` (its lead's slot) is a child of the process task `parent`
+/// belongs to: any thread of that one may wait for it.
+pub fn setParent(child: usize, parent: usize) void {
+    const lead = process.procs[parent].tgid;
+    process.procs[child].parent_pid = lead;
+    task_lists.children.at(lead).join(child);
+}
+
+/// A task that was never made ready goes away again.
+fn dropLoading(i: usize) void {
+    freeSlot(i);
 }
 
 /// Reset every PCB field to its default EXCEPT `state` (which the caller has
@@ -118,7 +121,7 @@ fn allocSlot() ?usize {
 /// FP state a forked or cloned task starts with: its parent's at the
 /// syscall. User code may keep values in XMM registers across a syscall,
 /// and the child returns from the same one.
-var inherited_fpu: [MAX_PROCS][512]u8 align(16) = undefined;
+const inherited_fpu = tasks.slotArray(.fpu_start, [512]u8);
 
 /// Give task `child`, whose first-dispatch frame starts at `sw_base`, the
 /// FP state the caller's syscall saved: retToUserStub loads the image its
@@ -129,16 +132,21 @@ fn inheritFpu(child: usize, frame: *const signals.SyscallFrame, sw_base: [*]u64)
     @import("../cpu/arch/fp.zig").inheritExtended(child);
 }
 
-/// Fields a reused slot keeps: `state` (allocSlot's CAS owns it) and
-/// `as_lock` (a /proc reader of the slot's last process may still hold or
-/// await it; the lock belongs to the slot).
+/// Fields a reused slot keeps: `state` (allocSlot's CAS owns it), `as_lock`
+/// (a /proc reader of the slot's last process may still hold or await it; the
+/// lock belongs to the slot) and `tgid` (always some slot: such a reader
+/// indexes by it).
 const KEPT_SPANS = blk: {
-    var spans: [2][2]usize = undefined;
-    for (.{ "state", "as_lock" }, 0..) |name, i| {
+    var spans: [3][2]usize = undefined;
+    for (.{ "state", "as_lock", "tgid" }, 0..) |name, i| {
         const off = @offsetOf(PCB, name);
         spans[i] = .{ off, off + @sizeOf(@FieldType(PCB, name)) };
     }
-    if (spans[0][0] > spans[1][0]) std.mem.swap([2]usize, &spans[0], &spans[1]);
+    std.mem.sort([2]usize, &spans, {}, struct {
+        fn before(_: void, a: [2]usize, b: [2]usize) bool {
+            return a[0] < b[0];
+        }
+    }.before);
     break :blk spans;
 };
 
@@ -162,32 +170,28 @@ fn resetPcbExceptState(pcb: *PCB) void {
     // Clear save_trace's "has been preempted" flag so a re-used PID slot
     // starts as "not yet saved" — the new task won't have a valid
     // *(kesp+48) until switchTo runs at least once.
-    const pid = (@intFromPtr(pcb) - @intFromPtr(&process.procs[0])) / @sizeOf(PCB);
-    if (pid < MAX_PROCS) {
-        @import("../debug/save_trace.zig").resetPid(@intCast(pid));
-        @import("../debug/pid_act.zig").resetPid(pid);
-        @import("../debug/yield_loop.zig").resetPid(pid);
-        @import("../cpu/arch/fp.zig").resetExtended(pid);
-        // A new number for the slot's new occupant. It leads a group and a
-        // session of its own until a parent's are copied in (fork, clone,
-        // sysExec).
-        pcb.pid_nr = pid_nr.assign(pid);
-        pcb.pgid = pcb.pid_nr;
-        pcb.sid = pcb.pid_nr;
-    }
+    const pid = (@intFromPtr(pcb) - @intFromPtr(process.procs)) / @sizeOf(PCB);
+    pcb.tgid = @intCast(pid);
+    @import("../debug/save_trace.zig").resetPid(@intCast(pid));
+    @import("../debug/pid_act.zig").resetPid(pid);
+    @import("../debug/yield_loop.zig").resetPid(pid);
+    @import("../cpu/arch/fp.zig").resetExtended(pid);
+    // A new number for the slot's new occupant. It leads a group and a
+    // session of its own until a parent's are copied in (fork, clone,
+    // sysExec).
+    pid_nr.assign(pid);
+    pcb.pgid = pcb.pid_nr;
+    pcb.sid = pcb.pid_nr;
 }
 
 /// Create a process with a fake interrupt frame on its kernel stack.
 /// entry: Ring 3 RIP, user_stack: Ring 3 RSP.
-/// Returns process index or null if table full.
+/// Returns the slot, null if there is no room for another task.
 pub fn create(entry: usize, user_stack: usize) ?usize {
     const i = allocSlot() orelse return null;
     resetPcbExceptState(&process.procs[i]); // state stays .loading from allocSlot's CAS
 
-    // Stack region is the upper 16KB of slot i; bottom 4KB is the
-    // unmapped guard page installed at boot by initKstackGuards.
-    const slot_base = @intFromPtr(&process.kstack_pool[i]);
-    const stack_top = slot_base + KSTACK_SLOT_SIZE;
+    const stack_top = tasks.stackTop(i);
 
     // Kernel stack image at first dispatch: the dispatch contract —
     // switch-frame zeros + planted retToUserStub + GPR slots + iretq
@@ -220,9 +224,9 @@ pub fn create(entry: usize, user_stack: usize) ?usize {
     process.procs[i].kernel_esp = stack_top - dspec.total_bytes;
     process.procs[i].kernel_stack_top = stack_top;
     process.plantStackCanary(i); // P4: plant base canary BEFORE publishing the slot runnable
-    @atomicStore(usize, &process.expected_kstack_tops[i], stack_top, .release);
+    @atomicStore(usize, process.expected_kstack_tops.at(i), stack_top, .release);
     // state already .loading from allocSlot's CAS — no further write needed.
-    process.procs[i].tgid = @intCast(i);
+    leadGroup(i);
     // Session and group are its own (resetPcbExceptState). sysExec copies
     // the parent's in before scheduling, so spawned children land in the
     // parent's session and group, as after fork+exec.
@@ -245,9 +249,10 @@ pub fn create(entry: usize, user_stack: usize) ?usize {
 ///   - .zombie: thread already exited; per-thread cleanup ran. The slot
 ///     is awaiting parent's waitpid reap and shouldn't keep the group
 ///     "alive" from the lead's perspective.
-pub fn countThreadsInGroup(tgid: u8) u8 {
-    var n: u8 = 0;
-    for (0..MAX_PROCS) |i| {
+pub fn countThreadsInGroup(tgid: tasks.Pid) u32 {
+    var n: u32 = 0;
+    var it = task_lists.groups.at(tgid).members();
+    while (it.next()) |i| {
         const s = process.procs[i].state;
         if (s == .unused or s == .loading or s == .zombie) continue;
         if (process.procs[i].tgid == tgid) n += 1;
@@ -258,8 +263,8 @@ pub fn countThreadsInGroup(tgid: u8) u8 {
 /// Spawn a new thread that shares the parent's address space. The new
 /// thread enters user mode at `entry` with `stack_top` as its RSP and
 /// `arg` in RDI; `fs_base` becomes its IA32_FS_BASE for thread-local
-/// storage (0 = inherit / no TLS). Returns the child pid (which doubles
-/// as its tid) or null if the process table is full.
+/// storage (0 = inherit / no TLS). Returns the thread's pid number or null
+/// if there is no room for another task.
 ///
 /// What's shared: page_directory (same CR3 pointer + phys) and the PCID —
 /// every shootdown of the AS names the lead's PCID, so a thread tagged with
@@ -267,21 +272,21 @@ pub fn countThreadsInGroup(tgid: u8) u8 {
 /// fd_table, sigactions, cwd, etc. all live on the lead thread; cloned
 /// threads access them through `leader(pcb)`.
 ///
-/// What's fresh: kernel stack (kstack_pool slot), kernel_esp (set up
+/// What's fresh: kernel stack (the slot's), kernel_esp (set up
 /// with a synthetic iretq frame so first dispatch lands in the user
 /// entry). Thread-local fields (signal_mask, pending_signals,
 /// in_signal_handler, ticks_used, perf_gap_cyc) are reset; the parent's
 /// values are NOT inherited.
-pub fn cloneCurrent(entry: usize, stack_top: usize, arg: usize, fs_base: u64) ?usize {
+pub fn cloneCurrent(entry: usize, stack_top: usize, arg: usize, fs_base: u64) ?u32 {
     const parent = process.currentPCB() orelse return null;
     const parent_lead = process.leader(parent);
 
     const i = allocSlot() orelse return null;
     resetPcbExceptState(&process.procs[i]); // state stays .loading from allocSlot's CAS
 
-    joinGroup(&process.procs[i], parent, parent_lead);
-    if (groupExiting(&process.procs[i])) {
-        process.setState(i, .unused);
+    joinGroup(i, parent, parent_lead);
+    if (groupExiting(parent_lead)) {
+        dropLoading(i);
         return null;
     }
     // Its own table: the lead's files as they are now, each with a
@@ -291,8 +296,7 @@ pub fn cloneCurrent(entry: usize, stack_top: usize, arg: usize, fs_base: u64) ?u
 
     // Kernel stack image: same dispatch contract as create() but with
     // caller-chosen RIP/RSP/RDI. Geometry from frames.dispatch.
-    const slot_base = @intFromPtr(&process.kstack_pool[i]);
-    const kstack_top = slot_base + KSTACK_SLOT_SIZE;
+    const kstack_top = tasks.stackTop(i);
 
     const frame: [*]u64 = @ptrFromInt(kstack_top - dspec.pt_regs_bytes);
     frame[dspec.iretq.ss.at()] = 0x1B;
@@ -322,14 +326,15 @@ pub fn cloneCurrent(entry: usize, stack_top: usize, arg: usize, fs_base: u64) ?u
     process.procs[i].kernel_esp = kstack_top - dspec.total_bytes;
     process.procs[i].kernel_stack_top = kstack_top;
     process.plantStackCanary(i); // P4: plant base canary BEFORE publishing the slot runnable
-    @atomicStore(usize, &process.expected_kstack_tops[i], kstack_top, .release);
+    @atomicStore(usize, process.expected_kstack_tops.at(i), kstack_top, .release);
     // Atomic transition .loading → .ready. Callers of cloneCurrent expect
     // the new PCB to be schedulable immediately (no separate "ready" step
     // like sysExec does after page-table setup). assignInitialCpu first
     // so setState's rqEnter lands on the right per-CPU runqueue.
+    const nr = process.procs[i].pid_nr;
     process.assignInitialCpu(i);
     process.setState(i, .ready);
-    return i;
+    return nr;
 }
 
 /// What a new thread takes from its group: the tgid, process group and
@@ -339,8 +344,10 @@ pub fn cloneCurrent(entry: usize, stack_top: usize, arg: usize, fs_base: u64) ?u
 /// table is the caller's to set: a native thread gets a copy of the lead's,
 /// a Linux thread an empty one (the Linux layer goes to the lead's table,
 /// which is how Linux threads share one).
-fn joinGroup(child: *PCB, parent: *const PCB, parent_lead: *const PCB) void {
+fn joinGroup(slot: usize, parent: *const PCB, parent_lead: *const PCB) void {
+    const child = &process.procs[slot];
     child.tgid = parent_lead.tgid;
+    task_lists.groups.at(child.tgid).join(slot);
     child.pgid = parent_lead.pgid;
     child.sid = parent_lead.sid;
     child.page_directory = parent_lead.page_directory;
@@ -355,13 +362,20 @@ fn joinGroup(child: *PCB, parent: *const PCB, parent_lead: *const PCB) void {
     child.parent_pid = parent_lead.tgid;
 }
 
-/// True when the new thread `child`'s group is being killed: the caller
-/// drops the slot. The killer stores group_exiting, then makes one pass
-/// over the slots; the tgid joinGroup stored is fenced ahead of the flag
-/// read, so either that pass sees this thread or this sees the flag.
-fn groupExiting(child: *const PCB) bool {
+/// True when process `lead` is being killed: a new task that has just joined
+/// a list of its is dropped again. The killer stores group_exiting, then
+/// makes its pass over the list (the process's threads, or the process
+/// group); the joining is fenced ahead of the flag read, so either that pass
+/// sees the new task or this sees the flag.
+fn groupExiting(lead: *const PCB) bool {
     asm volatile ("mfence" ::: .{ .memory = true });
-    return @atomicLoad(bool, &process.procs[child.tgid].group_exiting, .seq_cst);
+    return @atomicLoad(bool, &lead.group_exiting, .seq_cst);
+}
+
+/// The caller's process ends, but not yet: none of its threads makes another
+/// task from here on.
+pub fn makeNoMore(lead: *PCB) void {
+    @atomicStore(bool, &lead.group_exiting, true, .seq_cst);
 }
 
 /// What a Linux clone(CLONE_THREAD) sets up beyond the caller's registers.
@@ -389,9 +403,9 @@ pub fn cloneLinuxThread(frame: *const signals.SyscallFrame, spec: LinuxThreadSpe
     const i = allocSlot() orelse return null;
     resetPcbExceptState(&process.procs[i]); // state stays .loading from allocSlot's CAS
 
-    joinGroup(&process.procs[i], parent, parent_lead);
-    if (groupExiting(&process.procs[i])) {
-        process.setState(i, .unused);
+    joinGroup(i, parent, parent_lead);
+    if (groupExiting(parent_lead)) {
+        dropLoading(i);
         return null;
     }
     // The Linux layer uses the lead's fd table and cwd. Without copies of
@@ -405,8 +419,7 @@ pub fn cloneLinuxThread(frame: *const signals.SyscallFrame, spec: LinuxThreadSpe
     process.procs[i].signal_mask = parent.signal_mask;
 
     // Kernel stack image: forkCurrent's, on the new stack.
-    const slot_base = @intFromPtr(&process.kstack_pool[i]);
-    const kstack_top = slot_base + KSTACK_SLOT_SIZE;
+    const kstack_top = tasks.stackTop(i);
     const f: [*]u64 = @ptrFromInt(kstack_top - dspec.pt_regs_bytes);
     f[dspec.iretq.ss.at()] = 0x1B;
     f[dspec.iretq.rsp.at()] = if (spec.stack != 0) spec.stack else frame.user_rsp;
@@ -429,7 +442,7 @@ pub fn cloneLinuxThread(frame: *const signals.SyscallFrame, spec: LinuxThreadSpe
     process.procs[i].kernel_esp = kstack_top - dspec.total_bytes;
     process.procs[i].kernel_stack_top = kstack_top;
     process.plantStackCanary(i); // P4: plant base canary BEFORE publishing the slot runnable
-    @atomicStore(usize, &process.expected_kstack_tops[i], kstack_top, .release);
+    @atomicStore(usize, process.expected_kstack_tops.at(i), kstack_top, .release);
 
     // musl's thread start reads its tid from here (mutex owner ids), so it
     // is in place before the thread is.
@@ -455,6 +468,13 @@ pub const ForkSpec = struct {
     clear_tid: usize = 0,
 };
 
+pub const ForkError = error{
+    /// Too many tasks, or no memory.
+    NoRoom,
+    /// A signal for the caller comes first.
+    Interrupted,
+};
+
 /// Store `tid` at `va` in the address space of new process `child`, which
 /// has not run yet. The page is the child's copy: the parent's keeps what
 /// it had. False if the page can't be had (not mapped, no memory).
@@ -478,19 +498,16 @@ fn pokeChildTid(child: *PCB, va: usize, tid: u32) bool {
 /// `frame` is the parent's saved syscall frame (passed through doSyscall) —
 /// we read RIP/RFLAGS/RSP/all GPRs from there to seed child's iretq frame.
 /// Returns the child's slot.
-pub fn forkCurrent(frame: *signals.SyscallFrame, spec: ForkSpec) ?usize {
+pub fn forkCurrent(frame: *signals.SyscallFrame, spec: ForkSpec) ForkError!usize {
     const child_nr = spec.child_nr;
     const child_stack = spec.stack;
-    const parent = process.currentPCB() orelse return null;
-    // A Linux process's children are the process's, whichever thread forked
-    // (any of them may wait4 for them).
-    const parent_pid_u8: u8 = if (parent.personality == .linux) parent.tgid else @intCast(smp.currentPid() orelse return null);
+    const parent = process.currentPCB() orelse return error.NoRoom;
     // Process-level state (address space, regions, fd table, argv…)
     // lives on the LEAD thread. fork() from a cloned worker used to copy the
     // WORKER's own fields — empty regions, default brk/mmap_top — so
     // the child faulted on its first instruction. Read through the lead.
     const parent_lead_src = process.leader(parent);
-    const parent_pml4 = parent_lead_src.page_directory orelse return null;
+    const parent_pml4 = parent_lead_src.page_directory orelse return error.NoRoom;
 
     // AS-stability lock on PARENT — cloneAddressSpace walks every PTE,
     // mutating R/W bits for COW. Concurrent sysMunmap / io_uring worker
@@ -500,15 +517,40 @@ pub fn forkCurrent(frame: *signals.SyscallFrame, spec: ForkSpec) ?usize {
     parent_lead_src.as_lock.acquire();
     defer parent_lead_src.as_lock.release();
 
-    const i = allocSlot() orelse return null;
+    const i = allocSlot() orelse return error.NoRoom;
     resetPcbExceptState(&process.procs[i]); // state stays .loading from allocSlot's CAS
+
+    // POSIX fork() preserves the parent's pgid and sid — only setsid /
+    // setpgid mutate them. A daemon's classic double-fork relies on
+    // this: the middle child calls setsid AFTER it's been forked off,
+    // and the grandchild then naturally inherits the new sid here.
+    process.procs[i].pgid = parent_lead_src.pgid;
+    process.procs[i].sid = parent_lead_src.sid;
+    // A Linux process's forked children are Linux too — inherit the ABI
+    // personality so the child's syscalls route to the same translation layer.
+    process.procs[i].personality = parent_lead_src.personality;
+    // The forking thread's mask is the child's; what was pending for the
+    // parent is not.
+    process.procs[i].signal_mask = parent.signal_mask;
+    process.procs[i].sigactions = parent_lead_src.sigactions;
+    leadGroup(i); // lead thread of a new thread group
+    // A signal for the whole process group, while its member forks. Either
+    // it comes to the child, which is in the group now, or it has come to
+    // the parent, and shows here: then the fork is called off, and made
+    // again once the parent has taken the signal, if it lives.
+    if (signals.dying(parent) or groupExiting(parent_lead_src) or
+        (parent.personality == .linux and signals.interrupts(parent)))
+    {
+        dropLoading(i);
+        return error.Interrupted;
+    }
 
     // Per-AS state — fork has its own AS, so the regions are a copy (not
     // aliased through tgid like clone's).
     process.procs[i].regions = parent_lead_src.regions.clone() catch {
         debug.klog("[fork] no memory for the child's {d} regions\n", .{parent_lead_src.regions.len});
-        process.setState(i, .unused);
-        return null;
+        dropLoading(i);
+        return error.NoRoom;
     };
 
     // Clone parent's address space. On OOM partway through, the child PML4 is
@@ -521,8 +563,8 @@ pub fn forkCurrent(frame: *signals.SyscallFrame, spec: ForkSpec) ?usize {
             vmm.destroyAddressSpace(@alignCast(pml4_ptr), child_pml4_phys);
         }
         process.procs[i].regions.deinit();
-        process.setState(i, .unused);
-        return null;
+        dropLoading(i);
+        return error.NoRoom;
     };
     process.procs[i].page_directory = child_pml4;
     process.procs[i].page_dir_phys = child_pml4_phys.raw();
@@ -571,7 +613,7 @@ pub fn forkCurrent(frame: *signals.SyscallFrame, spec: ForkSpec) ?usize {
     // reference. fd_table is process-level → lead's.
     file_mod.copyTable(&process.procs[i], parent_lead_src);
 
-    // Inherit cwd, name, sigactions, argv (process-level → lead) and
+    // Inherit cwd, name, argv (process-level → lead) and
     // priority, fs_base (per-thread → the calling thread).
     process.procs[i].cwd = parent_lead_src.cwd;
     process.procs[i].cwd_len = parent_lead_src.cwd_len;
@@ -579,7 +621,6 @@ pub fn forkCurrent(frame: *signals.SyscallFrame, spec: ForkSpec) ?usize {
     process.procs[i].oom_score_adj = @atomicLoad(i16, &parent_lead_src.oom_score_adj, .monotonic);
     process.procs[i].name = parent_lead_src.name;
     process.procs[i].name_len = parent_lead_src.name_len;
-    process.procs[i].sigactions = parent_lead_src.sigactions;
     process.procs[i].argv = parent_lead_src.argv;
     process.procs[i].arg_lens = parent_lead_src.arg_lens;
     process.procs[i].argc = parent_lead_src.argc;
@@ -587,21 +628,10 @@ pub fn forkCurrent(frame: *signals.SyscallFrame, spec: ForkSpec) ?usize {
     process.procs[i].exe_path_len = parent_lead_src.exe_path_len;
     process.procs[i].priority = parent.priority;
     process.procs[i].fs_base = parent.fs_base;
-    // A Linux process's forked children are Linux too — inherit the ABI
-    // personality so the child's syscalls route to the same translation layer.
-    process.procs[i].personality = parent_lead_src.personality;
 
-    process.procs[i].parent_pid = parent_pid_u8;
-    process.procs[i].tgid = @intCast(i); // lead thread of the new process group
-    // POSIX fork() preserves the parent's pgid and sid — only setsid /
-    // setpgid mutate them. A daemon's classic double-fork relies on
-    // this: the middle child calls setsid AFTER it's been forked off,
-    // and the grandchild then naturally inherits the new sid here.
-    process.procs[i].pgid = parent_lead_src.pgid;
-    process.procs[i].sid = parent_lead_src.sid;
-    // The forking thread's mask and alternate stack are the child's; what
-    // was pending for the parent is not.
-    process.procs[i].signal_mask = parent.signal_mask;
+    // The process's child, whichever thread forked.
+    setParent(i, parent.tgid);
+    // The forking thread's alternate stack is the child's.
     process.procs[i].alt_stack = parent.alt_stack;
     // glibc's fork has the child's tid stored in the child's own thread
     // block, and that word cleared when it exits.
@@ -612,8 +642,7 @@ pub fn forkCurrent(frame: *signals.SyscallFrame, spec: ForkSpec) ?usize {
     // create()/cloneCurrent(), values seeded from parent's saved syscall
     // frame so the child resumes at the parent's syscall-return point
     // with RAX=0.
-    const slot_base = @intFromPtr(&process.kstack_pool[i]);
-    const kstack_top = slot_base + KSTACK_SLOT_SIZE;
+    const kstack_top = tasks.stackTop(i);
 
     const f: [*]u64 = @ptrFromInt(kstack_top - dspec.pt_regs_bytes);
     // Iretq frame (top of pt_regs).
@@ -644,13 +673,13 @@ pub fn forkCurrent(frame: *signals.SyscallFrame, spec: ForkSpec) ?usize {
     process.procs[i].kernel_esp = kstack_top - dspec.total_bytes;
     process.procs[i].kernel_stack_top = kstack_top;
     process.plantStackCanary(i); // P4: plant base canary BEFORE publishing the slot runnable
-    @atomicStore(usize, &process.expected_kstack_tops[i], kstack_top, .release);
+    @atomicStore(usize, process.expected_kstack_tops.at(i), kstack_top, .release);
     // Read before the child can run: once it has exited and been reaped,
     // the slot may hold another task's number.
     if (child_nr) |nr| nr.* = process.procs[i].pid_nr;
     process.assignInitialCpu(i);
     process.setState(i, .ready);
-    @import("../debug/kdbg.zig").procEvent(.create, @intCast(i), parent_pid_u8, 0);
+    @import("../debug/kdbg.zig").procEvent(.create, @intCast(i), parent.tgid, 0);
     return i;
 }
 
@@ -746,7 +775,7 @@ fn kernelIdle() callconv(.c) noreturn {
             // No MONITOR/MWAIT (common under KVM): the pre-sleep check
             // still closes the busy→idle lost-wake path; a wake that
             // races past it is caught by the next timer fire (the BSP
-            // stretch is capped by earliest_wake_tick, ≤100 ms).
+            // stretch is capped by the earliest wake_tick, ≤100 ms).
             if (@import("../ui/desktop.zig").wakeIfDueFromIdle()) {
                 @import("../cpu/idt/irq0.zig").shortenAfterIdleWake();
                 process.schedule();
@@ -781,8 +810,7 @@ pub fn createKernelIdle(cpu_id: u8) ?usize {
         return null;
     };
     resetPcbExceptState(&process.procs[i]); // state stays .loading from allocSlot's CAS
-    const slot_base = @intFromPtr(&process.kstack_pool[i]);
-    const stack_top = slot_base + KSTACK_SLOT_SIZE;
+    const stack_top = tasks.stackTop(i);
 
     // Kthread frame: switch-frame zeros + entry address + poison ret
     // slot — geometry from the dispatch contract (dspec.kthread_*).
@@ -794,20 +822,20 @@ pub fn createKernelIdle(cpu_id: u8) ?usize {
     process.procs[i].kernel_esp = stack_top - dspec.kthread_bytes;
     process.procs[i].kernel_stack_top = stack_top;
     process.plantStackCanary(i); // P4: plant base canary BEFORE publishing the slot runnable
-    @atomicStore(usize, &process.expected_kstack_tops[i], stack_top, .release);
+    @atomicStore(usize, process.expected_kstack_tops.at(i), stack_top, .release);
     process.procs[i].is_idle = true;
     process.procs[i].idle_cpu = cpu_id;
     process.procs[i].priority = .background;
     process.procs[i].page_dir_phys = 0;
     process.procs[i].last_cpu = cpu_id;
-    process.procs[i].tgid = @intCast(i);
+    leadGroup(i);
     process.procs[i].cwd[0] = '/';
     process.procs[i].cwd_len = 1;
     process.procs[i].name[0] = 'i';
     process.procs[i].name[1] = 'd';
     process.procs[i].name[2] = 'l';
     process.procs[i].name[3] = 'e';
-    process.procs[i].name[4] = '0' + @as(u8, cpu_id);
+    process.procs[i].name[4] = '0' + cpu_id;
     process.procs[i].name_len = 5;
 
     // Idle PCBs are NEVER enqueued in the rq (pickNext falls back to
@@ -832,8 +860,7 @@ pub fn createKernelIdle(cpu_id: u8) ?usize {
 /// no other CPU is touching this slot.
 pub fn resetKernelIdleForResume(idle_pid: usize) void {
     const i = idle_pid;
-    const slot_base = @intFromPtr(&process.kstack_pool[i]);
-    const stack_top = slot_base + KSTACK_SLOT_SIZE;
+    const stack_top = tasks.stackTop(i);
 
     const sw_base: [*]u64 = @ptrFromInt(stack_top - dspec.kthread_bytes);
     for (0..dspec.switch_frame.count) |k| sw_base[k] = 0;
@@ -847,7 +874,7 @@ pub fn resetKernelIdleForResume(idle_pid: usize) void {
     // enterFirstTaskAp re-sets it at the re-dispatch.
     @atomicStore(bool, &process.procs[i].on_cpu, false, .release);
     process.plantStackCanary(i); // re-plant base canary before re-publishing runnable
-    @atomicStore(usize, &process.expected_kstack_tops[i], stack_top, .release);
+    @atomicStore(usize, process.expected_kstack_tops.at(i), stack_top, .release);
 
     // It may still be marked .running (was current on the AP at suspend); route to
     // .ready so enterFirstTaskAp's setState(.running) is a clean transition.
@@ -873,8 +900,8 @@ pub fn createIdleProcess() void {
 /// and no user mode. Function runs in CS=0x08, RSP=this PCB's kstack, with
 /// interrupts on.
 ///
-/// `kstack_bytes` is the stack the task needs; every task runs on its pool
-/// slot (KSTACK_SIZE with a guard page below). A request past KSTACK_SIZE
+/// `kstack_bytes` is the stack the task needs; every task runs on its slot's
+/// (KSTACK_SIZE with nothing mapped below). A request past KSTACK_SIZE
 /// fails: a heap-allocated stack had no guard page (an overflow silently
 /// shredded neighbouring heap blocks) and was never freed.
 pub fn createKernelTask(
@@ -891,7 +918,7 @@ pub fn createKernelTask(
     const i = allocSlot() orelse return null;
     resetPcbExceptState(&process.procs[i]); // state stays .loading from allocSlot's CAS
 
-    const stack_top: usize = @intFromPtr(&process.kstack_pool[i]) + KSTACK_SLOT_SIZE;
+    const stack_top = tasks.stackTop(i);
 
     const sw_base: [*]u64 = @ptrFromInt(stack_top - dspec.kthread_bytes);
     for (0..dspec.switch_frame.count) |k| sw_base[k] = 0;
@@ -901,13 +928,13 @@ pub fn createKernelTask(
     process.procs[i].kernel_esp = stack_top - dspec.kthread_bytes;
     process.procs[i].kernel_stack_top = stack_top;
     process.plantStackCanary(i); // P4: plant base canary BEFORE publishing the slot runnable
-    @atomicStore(usize, &process.expected_kstack_tops[i], stack_top, .release);
+    @atomicStore(usize, process.expected_kstack_tops.at(i), stack_top, .release);
     process.procs[i].is_idle = false;
     process.procs[i].pinned_cpu = cpu_id;
     process.procs[i].priority = prio;
     process.procs[i].page_dir_phys = 0;
     process.procs[i].last_cpu = cpu_id;
-    process.procs[i].tgid = @intCast(i);
+    leadGroup(i);
     // Boot session — the desktop kernel task leads its own session and
     // group (resetPcbExceptState); what it sysExec's inherits them.
     process.procs[i].cwd[0] = '/';
@@ -944,7 +971,7 @@ pub fn clearInflightSlot() void {
 /// freeing the PCB. Idempotent — the exchange makes exactly one caller the
 /// owner, so a racing clearInflightSlot can't produce a double free.
 pub fn reclaimInflightSlot(pid: usize) void {
-    if (pid >= MAX_PROCS) return;
+    if (pid >= tasks.count()) return;
     // Exchange, not load-then-store: whoever reads a real slot out of the
     // channel owns it, and everyone else reads NO_SLOT. Two callers can no
     // longer both see the same slot and both free it.
@@ -978,7 +1005,7 @@ pub fn clearInflightFrame() void {
 /// reference on the target buffer, which is a separate job. Leaking every such
 /// frame instead is strictly worse: it is unbounded and it compounds.
 pub fn reclaimInflightFrame(pid: usize) void {
-    if (pid >= MAX_PROCS) return;
+    if (pid >= tasks.count()) return;
     const cur = @atomicRmw(usize, &process.procs[pid].swap_inflight_frame, .Xchg, 0, .acq_rel);
     if (cur == 0) return;
     pmm.freeFrame(Phys.of(cur));
@@ -992,48 +1019,47 @@ fn dropFds(pid: usize) void {
     file_mod.dropAll(&process.procs[pid]);
 }
 
-/// Tasks in a Linux wait4, entered before the task first looks for a zombie
-/// child. A child of their process becoming reapable wakes them by pid (any
-/// thread of a process may wait for its children), so a wake between the
-/// look and the park is kept (wake_pending).
-var child_waiters: pid_set.AtomicPidSet = .{};
+/// Tasks waiting for a child of their process (any thread of it may), listed
+/// by the process. They join before they first look for a zombie, and are
+/// woken by pid, so a wake between the look and the park is kept
+/// (wake_pending).
+var child_waiters: [64]task_lists.List(.waiting) = @splat(.{});
 
-pub fn childWaitEnter(pid: usize) void {
-    child_waiters.enter(pid);
+fn childWaitersOf(tgid: tasks.Pid) *task_lists.List(.waiting) {
+    return &child_waiters[tgid % child_waiters.len];
+}
+
+/// `child`: the one it waits for by its slot, NO_PID for any of several.
+pub fn childWaitEnter(pid: usize, child: tasks.Pid) void {
+    @atomicStore(tasks.Pid, &process.procs[pid].awaits_child, child, .monotonic);
+    childWaitersOf(process.procs[pid].tgid).join(pid);
 }
 
 pub fn childWaitLeave(pid: usize) void {
-    child_waiters.leave(pid);
+    task_lists.leave(.waiting, pid);
 }
 
-/// The pids in wait4 now, as bits (diagnostics).
-pub fn childWaiterMask() [pid_set.WORDS]u64 {
-    return child_waiters.snapshot();
-}
-
-/// A child of process `parent` became reapable, stopped or continued: wake
-/// its wait4 sleepers. Interrupt context is fine.
-pub fn wakeChildWaiters(parent: u8) void {
-    if (parent >= MAX_PROCS) return;
+/// `child` of process `parent` became reapable, stopped or continued, or is
+/// gone: wake those who wait for it. Interrupt context is fine.
+pub fn wakeChildWaiters(parent: tasks.Pid, child: tasks.Pid) void {
+    if (parent >= tasks.count()) return;
     const group = process.procs[parent].tgid;
-    // The set's locked RMW orders the zombie state store before the read.
-    var it = child_waiters.members();
+    // The list's lock orders the zombie state store before the walk.
+    var it = childWaitersOf(group).members();
     while (it.next()) |w| {
-        if (process.procs[w].tgid == group) process.wake(@intCast(w));
+        const p = &process.procs[w];
+        const only = @atomicLoad(tasks.Pid, &p.awaits_child, .monotonic);
+        if (p.tgid == group and (only == tasks.NO_PID or only == child)) process.wake(w);
     }
 }
 
-/// True if any other process is currently blocked in waitpid waiting for this
-/// dying process. waitpid wakes when its child becomes a zombie, so a parent
-/// in waitpid(child_pid) or waitpid(any) needs the kid kept around as a zombie
-/// rather than freed outright.
-fn parentIsWaiting(child_pid: u8) bool {
-    const parent = process.procs[child_pid].parent_pid;
-    if (parent == 0 or parent >= MAX_PROCS) return false;
-    if (process.procs[parent].state == .unused) return false;
-    if (process.procs[parent].wait_kind != .waitpid) return false;
-    const target = process.procs[parent].wait_target;
-    return target == 0xFFFFFFFF or target == child_pid;
+/// True while a task of process `parent` waits for a child.
+fn waitsForChild(parent: tasks.Pid) bool {
+    var it = childWaitersOf(parent).members();
+    while (it.next()) |w| {
+        if (process.procs[w].tgid == parent) return true;
+    }
+    return false;
 }
 
 /// Kill a process by PID. Status code is recorded for the parent's waitpid.
@@ -1065,13 +1091,14 @@ var teardown_count_lock: SpinLock = .{};
 ///     survivors.
 ///
 /// The mark doubles as schedule()'s re-entry gate (see PCB.teardown_marked).
-/// Lock hold is a bounded 64-slot scan with no sleeps; SpinLock's preempt
-/// pin keeps the holder from being preempted mid-count.
-fn claimTeardown(pid: usize, tgid: u8) bool {
+/// The lock is held for a walk over the group with no sleeps; SpinLock's
+/// preempt pin keeps the holder from being preempted mid-count.
+fn claimTeardown(pid: usize, tgid: tasks.Pid) bool {
     teardown_count_lock.acquire();
     defer teardown_count_lock.release();
     @atomicStore(bool, &process.procs[pid].teardown_marked, true, .release);
-    for (0..MAX_PROCS) |k| {
+    var it = task_lists.groups.at(tgid).members();
+    while (it.next()) |k| {
         if (k == pid) continue;
         const p = &process.procs[k];
         const s = p.state;
@@ -1109,7 +1136,7 @@ var teardown_diag_suppressed: u32 = 0; // (a) teardowns hidden since then
 ///   * `destroy`: call `schedule()` + halt AFTER this returns (the
 ///     dying CPU is still on the dying kstack until it reschedules).
 fn tearDownTask(pid: usize, status: u32, op: TerminateOp, persist_shared_dirty: bool) void {
-    const my_tgid: u8 = process.procs[pid].tgid;
+    const my_tgid: tasks.Pid = process.procs[pid].tgid;
     // The lead as it is now: once this thread is gone its slot may be
     // reaped and taken by another.
     const lead_nr = process.procs[my_tgid].pid_nr;
@@ -1190,16 +1217,13 @@ fn tearDownTask(pid: usize, status: u32, op: TerminateOp, persist_shared_dirty: 
     // (2026-06-04 SMP ext2 on-disk-corruption fix.)
     @import("../fs/ext2/block.zig").releaseLockIfHeld(@intCast(pid));
 
-    // The group's address-space lock, likewise: a thread killed while it held
-    // the read side (a fault parked on swap-in or a page-cache fill) or waited
-    // for the lock would wedge every other thread of the group at its next
-    // fault or mmap.
-    if (process.procs[my_tgid].as_lock.dropPid(pid)) {
-        debug.klog("[proc] pid={d} died holding or awaiting the as_lock of pid {d}; released\n", .{ pid, my_tgid });
-    }
-    const foreign = process.procs[pid].foreign_as_lock;
-    if (foreign != process.NO_FOREIGN_LOCK and foreign < MAX_PROCS and process.procs[foreign].as_lock.dropPid(pid)) {
-        debug.klog("[proc] pid={d} died holding or awaiting the as_lock of pid {d}; released\n", .{ pid, foreign });
+    // Address-space locks, likewise, its group's or another's (the io_uring
+    // worker, copying for its owner): a thread killed while it held the read
+    // side (a fault parked on swap-in or a page-cache fill) or waited for the
+    // lock would wedge every other thread of the group at its next fault or
+    // mmap.
+    if (@import("spinlock.zig").dropRwMutexesOf(pid) != 0) {
+        debug.klog("[proc] pid={d} died holding or awaiting an as_lock; released\n", .{pid});
     }
 
     // io_uring instances owned by this pid: free the slot-table entries.
@@ -1211,12 +1235,8 @@ fn tearDownTask(pid: usize, status: u32, op: TerminateOp, persist_shared_dirty: 
     // completes, since the OP_POLL pending slots reference them by index
     // and the worker may already have recycled the Instance slot above.
     @import("../ipc/fdpoll.zig").releaseAllForPid(@intCast(pid));
-    // Killed inside poll, waitEvent, wait4 or a pipe: its bits would wake
-    // the slot's next task.
-    @import("../ipc/fdpoll.zig").sleeperLeave(pid);
-    @import("../ui/desktop/event_wait.zig").leave(pid);
-    childWaitLeave(pid);
-    @import("pipe.zig").leave(pid);
+    // Killed inside poll, waitEvent, wait4 or a pipe: it waits no more.
+    task_lists.leave(.waiting, pid);
 
     // A native thread's own copy of the table (a Linux thread's is empty).
     if (pid != my_tgid) dropFds(pid);
@@ -1273,6 +1293,7 @@ fn tearDownTask(pid: usize, status: u32, op: TerminateOp, persist_shared_dirty: 
         }
         dropFds(my_tgid);
         @import("../fs/locks.zig").processGone(lead.pid_nr);
+        process.setText(lead, 0);
         freeElfBuf(lead);
         const shm = @import("../mm/shm.zig");
         const page_cache = @import("../mm/page_cache.zig");
@@ -1417,8 +1438,7 @@ fn tearDownTask(pid: usize, status: u32, op: TerminateOp, persist_shared_dirty: 
         @atomicStore(bool, &process.procs[pid].exit_done, true, .release);
         process.setState(pid, .zombie);
         if (parent_alive) {
-            if (parentIsWaiting(@intCast(pid))) process.wake(parent);
-            wakeChildWaiters(parent);
+            wakeChildWaiters(parent, @intCast(pid));
             // SIGCHLD is default-ignored, so this is a no-op for shells
             // that don't care; shells with a SIGCHLD handler can do
             // non-blocking reaping. Sent regardless of waitpid state per POSIX.
@@ -1436,13 +1456,8 @@ fn tearDownTask(pid: usize, status: u32, op: TerminateOp, persist_shared_dirty: 
     } else {
         // A parent that keeps no zombies may be in wait4 all the same: it
         // looks again and finds this child gone. Read before the slot goes.
-        const tell = parent_there and !is_worker_thread;
-        const waiting = tell and parentIsWaiting(@intCast(pid));
         freeSlot(pid);
-        if (tell) {
-            if (waiting) process.wake(parent);
-            wakeChildWaiters(parent);
-        }
+        if (parent_there and !is_worker_thread) wakeChildWaiters(parent, @intCast(pid));
     }
 
     // After an execve from a thread the program's main thread is a worker:
@@ -1466,8 +1481,7 @@ fn tearDownTask(pid: usize, status: u32, op: TerminateOp, persist_shared_dirty: 
     if (is_worker_thread and process.procs[my_tgid].state == .zombie and process.procs[my_tgid].pid_nr == lead_nr) {
         const lp = process.procs[my_tgid].parent_pid;
         if (hasParent(my_tgid) and !signals.discardsChildren(&process.procs[lp])) {
-            if (parentIsWaiting(my_tgid)) process.wake(lp);
-            wakeChildWaiters(lp);
+            wakeChildWaiters(lp, my_tgid);
             if (last_in_group) notifyParentOfExit(lp, my_tgid);
         } else {
             dropZombie(my_tgid, lead_nr);
@@ -1525,8 +1539,8 @@ fn tearDownTask(pid: usize, status: u32, op: TerminateOp, persist_shared_dirty: 
 /// state is .zombie/.unused) means switchTo never lands an asm save in
 /// a doomed PCB slot, regardless of whose CPU is doing the teardown.
 /// That replaces the old save_in_flight_prev bracketing.
-pub fn killProcessWithStatus(pid: u8, status: u32) void {
-    if (pid >= MAX_PROCS) return;
+pub fn killProcessWithStatus(pid: tasks.Pid, status: u32) void {
+    if (pid >= tasks.count()) return;
     {
         const init_state = @atomicLoad(u8, @as(*const u8, @ptrCast(&process.procs[pid].state)), .acquire);
         if (init_state == @intFromEnum(State.unused) or
@@ -1581,6 +1595,7 @@ pub fn killProcessWithStatus(pid: u8, status: u32) void {
         // and asleep before the state read — case 3 closes with nokill_seq.
         const seq = @atomicLoad(u32, &process.procs[pid].nokill_seq, .acquire);
         if (!process.doomed(pid)) {
+            killed_in_call.join(pid);
             endWaitOfKilled(pid);
             return;
         }
@@ -1679,19 +1694,25 @@ pub fn killProcessWithStatus(pid: u8, status: u32) void {
 /// it ends as the call returns: a wait it sleeps in ends now, and a
 /// job-control stop no longer holds it. In a no-kill section or its own
 /// teardown it needs nothing.
-fn endWaitOfKilled(pid: u8) void {
+fn endWaitOfKilled(pid: tasks.Pid) void {
     const p = &process.procs[pid];
     if (!@atomicLoad(bool, &p.in_call, .acquire)) return;
-    @atomicStore(bool, &p.job_stopped, false, .seq_cst);
+    @import("sched.zig").unstop(pid);
     process.wake(pid);
     process.kickReschedule(pid);
 }
+
+/// Killed tasks that were in a Linux call or a no-kill section at the time.
+var killed_in_call: task_lists.List(.killed) = .{};
 
 /// Wake again the killed tasks that are still inside a Linux call: a wake
 /// that came before the call's wait began is not lost for good, and a call
 /// that does not end is named. From the timer, once a second.
 pub fn nudgeKilled() void {
-    for (&process.procs, 0..) |*p, i| {
+    if (killed_in_call.isEmpty()) return;
+    var it = killed_in_call.members();
+    while (it.next()) |i| {
+        const p = &process.procs[i];
         if (!@atomicLoad(bool, &p.exit_requested, .acquire) or !@atomicLoad(bool, &p.in_call, .acquire)) {
             p.kill_nudges = 0;
             continue;
@@ -1700,9 +1721,9 @@ pub fn nudgeKilled() void {
         p.kill_nudges +|= 1;
         if (p.kill_nudges == 5) {
             debug.klog("[kill] pid={d} '{s}' is killed and still inside a call after 5 s\n", .{ i, std.mem.sliceTo(&p.name, 0) });
-            process.dumpSyscallRing(@intCast(i));
+            process.dumpSyscallRing(i);
         }
-        endWaitOfKilled(@intCast(i));
+        endWaitOfKilled(i);
     }
 }
 
@@ -1711,7 +1732,7 @@ pub fn nudgeKilled() void {
 /// setState(.sleeping) and its yield, or a preempted task before its context
 /// is saved. Torn down from here, it could roll back to .running past the
 /// teardown and return to user mode on a freed address space.
-fn stillOnCpu(pid: u8, state: u8) bool {
+fn stillOnCpu(pid: tasks.Pid, state: u8) bool {
     if (state == @intFromEnum(State.running)) return true;
     if (state != @intFromEnum(State.sleeping) and state != @intFromEnum(State.ready)) return false;
     return @atomicLoad(bool, &process.procs[pid].on_cpu, .acquire);
@@ -1721,7 +1742,7 @@ fn stillOnCpu(pid: u8, state: u8) bool {
 /// loader step failed. Only the constructor may: killers wait for .loading
 /// to end (killProcess would wait on itself) and pickNext never dispatches
 /// it. With no parent yet, the slot goes straight back to .unused.
-pub fn abortLoading(pid: u8) void {
+pub fn abortLoading(pid: tasks.Pid) void {
     std.debug.assert(process.procs[pid].state == .loading);
     process.setState(pid, .zombie);
     tearDownTask(pid, 0, .kill, false);
@@ -1730,7 +1751,7 @@ pub fn abortLoading(pid: u8) void {
 /// Kill a process by PID (status defaults to 0 — for callers that don't care
 /// or aren't routing through sysKill). Most internal callers (desktop
 /// close-button, cli `kill` command) use this.
-pub fn killProcess(pid: u8) void {
+pub fn killProcess(pid: tasks.Pid) void {
     killProcessWithStatus(pid, 0);
 }
 
@@ -1741,7 +1762,7 @@ pub fn killProcess(pid: u8) void {
 /// (Without this, ^C on mtswap kills only the leader; pid 5 / pid 6 peers
 /// keep evicting until OOM. See [[ctrlc-mtswap-wedge]].)
 ///
-/// Walks every PCB whose `tgid` matches and kills it via the existing
+/// Walks the group's list and kills each via the existing
 /// killProcessWithStatus path — peers first, self last. The self-kill
 /// (destroyCurrentWithStatus inside killProcessWithStatus's case-1) never
 /// returns. Idempotent re: peers racing into this from concurrent fatal
@@ -1749,19 +1770,20 @@ pub fn killProcess(pid: u8) void {
 /// ctx: irq-ok — from IRQ0 (a signal's default action) the group is the
 /// caller's own: no peer is last_in_group while the caller lives, so the
 /// Mutex-taking teardown runs in its self-destroy, past hardirqReset().
-pub fn killThreadGroup(tgid: u8, status: u32) void {
+pub fn killThreadGroup(tgid: tasks.Pid, status: u32) void {
     const my_pid_opt = smp.currentPid();
 
     // A lead whose thread went first sits pinned while the group lives (a
     // main thread that exited, an execve from another thread): the status
     // its parent reads is how the group ends.
-    if (tgid < MAX_PROCS and process.procs[tgid].state == .zombie and groupHasOtherLive(tgid)) {
+    if (tgid >= tasks.count()) return;
+    if (process.procs[tgid].state == .zombie and groupHasOtherLive(tgid)) {
         process.procs[tgid].exit_status = status;
     }
     // Phase 1: kill every peer OTHER than the current thread. Defer self so
     // tearDownTask on peers (which reads procs[tgid].regions etc) can
     // finish before we tear our own kstack out from under this call.
-    if (tgid < MAX_PROCS) @atomicStore(bool, &process.procs[tgid].group_exiting, true, .seq_cst);
+    @atomicStore(bool, &process.procs[tgid].group_exiting, true, .seq_cst);
     killPeers(tgid, my_pid_opt, status);
 
     // Phase 2: if current is in the group, self-destroy. Mirrors the case-1
@@ -1782,9 +1804,9 @@ pub fn killThreadGroup(tgid: u8, status: u32) void {
 }
 
 /// Kill every live member of `tgid` but `except`.
-fn killPeers(tgid: u8, except: ?usize, status: u32) void {
-    var i: u8 = 0;
-    while (i < MAX_PROCS) : (i += 1) {
+fn killPeers(tgid: tasks.Pid, except: ?usize, status: u32) void {
+    var it = task_lists.groups.at(tgid).members();
+    while (it.next()) |i| {
         const p = &process.procs[i];
         const s = p.state;
         if (s == .unused or s == .zombie) continue;
@@ -1835,8 +1857,9 @@ pub fn execEnd() void {
 }
 
 /// True while group `tgid` has a live member other than `me`.
-fn groupHasLiveBeside(tgid: u8, me: usize) bool {
-    for (0..MAX_PROCS) |k| {
+fn groupHasLiveBeside(tgid: tasks.Pid, me: usize) bool {
+    var it = task_lists.groups.at(tgid).members();
+    while (it.next()) |k| {
         if (k == me) continue;
         const s = process.procs[k].state;
         if (s == .unused or s == .loading or s == .zombie) continue;
@@ -1957,7 +1980,7 @@ pub fn exitThreadGroup(exit_code: u32) void {
 
 /// SIGCHLD for process `parent`: its child in slot `child` has ended, with
 /// an exit code or by a signal.
-fn notifyParentOfExit(parent: u8, child: usize) void {
+fn notifyParentOfExit(parent: tasks.Pid, child: usize) void {
     const st = process.procs[child].exit_status;
     const by_signal = st > 0xFF;
     _ = signals.sendProcess(parent, signals.SIGCHLD, .{
@@ -1967,7 +1990,7 @@ fn notifyParentOfExit(parent: u8, child: usize) void {
     });
 }
 
-const INIT_PID: u8 = 1; // desktop, by convention
+const INIT_PID: tasks.Pid = 1; // desktop, by convention
 
 /// The process in slot `dying` ends. A process group that is left with no
 /// member whose parent is in another group of its session is orphaned: no
@@ -1975,19 +1998,21 @@ const INIT_PID: u8 = 1; // desktop, by convention
 /// of a group this end orphans, one of them stopped, sent SIGHUP and then
 /// SIGCONT. The groups it can orphan are its own and its children's.
 /// Before the children are given a new parent.
-fn hangUpOrphanedGroups(dying: u8) void {
+fn hangUpOrphanedGroups(dying: tasks.Pid) void {
     const d = &process.procs[dying];
     @atomicStore(bool, &d.leaving, true, .seq_cst);
     // Only a group it held until now: its own through its parent, a
     // child's through itself.
     if (hasParent(dying)) {
         const pt = &process.procs[d.parent_pid];
-        if (pt.state != .loading and pt.tgid < MAX_PROCS) {
+        if (pt.state != .loading and pt.tgid < tasks.count()) {
             const pp = process.leader(pt);
             if (pp.pgid != d.pgid and pp.sid == d.sid) hangUpIfOrphaned(d.pgid, dying);
         }
     }
-    for (&process.procs, 0..) |*c, i| {
+    var it = task_lists.children.at(dying).members();
+    while (it.next()) |i| {
+        const c = &process.procs[i];
         if (i == dying or c.state == .unused or c.state == .loading) continue;
         if (c.tgid != i or c.parent_pid != dying) continue;
         if (c.pgid == d.pgid or c.sid != d.sid) continue;
@@ -2006,55 +2031,61 @@ fn liveProcess(i: usize) bool {
 /// threads of its process live (a main thread that exited first, an execve
 /// from another thread): the process is there, under this slot's number.
 pub fn pinnedLead(slot: usize) bool {
-    if (slot >= MAX_PROCS) return false;
+    if (slot >= tasks.count()) return false;
     const p = &process.procs[slot];
     return p.state == .zombie and p.tgid == slot and groupHasOtherLive(@intCast(slot));
 }
 
 /// Hang up process group `pgid` if, `dying` not counted as a member or as a
 /// parent, it is orphaned and has a stopped member.
-fn hangUpIfOrphaned(pgid: u32, dying: u8) void {
+fn hangUpIfOrphaned(pgid: u32, dying: tasks.Pid) void {
     if (pgid == 0) return;
     var stopped = false;
-    for (&process.procs, 0..) |*t, i| {
-        if (t.state == .unused or t.state == .loading or t.state == .zombie) continue;
-        if (t.tgid == dying or t.tgid >= MAX_PROCS) continue;
-        const lead = &process.procs[t.tgid];
-        if (lead.pgid != pgid) continue;
+    var it = session.groupMembers(pgid);
+    while (it.next()) |i| {
+        if (i == dying or !liveProcess(i)) continue;
+        const lead = &process.procs[i];
         // One that is ending too is no member any more.
         if (@atomicLoad(bool, &lead.leaving, .seq_cst)) continue;
-        if (@atomicLoad(bool, &t.job_stopped, .seq_cst)) stopped = true;
-        if (t.tgid != i and lead.state != .zombie) continue; // the lead answers for the process
+        if (hasStoppedThread(i)) stopped = true;
         // A parent in another group of the session holds the group.
         const par = lead.parent_pid;
-        if (par == dying or par == 0 or par == INIT_PID or par >= MAX_PROCS) continue;
+        if (par == dying or par == 0 or par == INIT_PID or par >= tasks.count()) continue;
         if (@atomicLoad(bool, &lead.orphan, .seq_cst)) continue;
-        const pt = &process.procs[par];
-        if (pt.state == .unused or pt.state == .loading or pt.tgid >= MAX_PROCS) continue;
-        // The parent's group and session are its lead's (a native task's
-        // parent may be a thread, whose copies go stale).
-        const pp = process.leader(pt);
+        const pp = &process.procs[par];
+        if (pp.state == .unused or pp.state == .loading) continue;
         // Nor does a parent that is ending hold the group.
         if (@atomicLoad(bool, &pp.leaving, .seq_cst)) continue;
         if (pp.pgid != pgid and pp.sid == lead.sid) return;
     }
     if (!stopped) return;
-    for (0..MAX_PROCS) |i| {
-        if (i == dying or !liveProcess(i) or process.procs[i].pgid != pgid) continue;
+    it = session.groupToSignal(pgid, signals.SIGHUP);
+    while (it.next()) |i| {
+        if (i == dying or !(liveProcess(i) or process.procs[i].state == .loading)) continue;
         if (@atomicLoad(bool, &process.procs[i].leaving, .seq_cst)) continue;
-        _ = signals.sendProcess(@intCast(i), signals.SIGHUP, .{});
-        _ = signals.sendProcess(@intCast(i), signals.SIGCONT, .{});
+        _ = signals.sendProcess(i, signals.SIGHUP, .{});
+        _ = signals.sendProcess(i, signals.SIGCONT, .{});
     }
 }
 
-/// Walk every PCB and reparent any whose parent_pid == dead_pid to INIT_PID.
+/// True if a live thread of process `tgid` is stopped by job control.
+fn hasStoppedThread(tgid: tasks.Pid) bool {
+    var it = task_lists.groups.at(tgid).members();
+    while (it.next()) |i| {
+        const t = &process.procs[i];
+        if (t.state == .unused or t.state == .loading or t.state == .zombie) continue;
+        if (t.tgid == tgid and @atomicLoad(bool, &t.job_stopped, .seq_cst)) return true;
+    }
+    return false;
+}
+
+/// Give the children of `dead_pid` to INIT_PID.
 /// Called from the destroy paths just before flipping state to .zombie or
 /// .unused — order matters because we want children to see the new parent
 /// BEFORE their old parent's slot gets reused.
-pub fn reparentChildren(dead_pid: u8) void {
-    var i: u8 = 0;
-    while (i < MAX_PROCS) : (i += 1) {
-        if (i == dead_pid) continue;
+pub fn reparentChildren(dead_pid: tasks.Pid) void {
+    var it = task_lists.children.at(dead_pid).members();
+    while (it.next()) |i| {
         const p = &process.procs[i];
         var nr: u32 = 0;
         {
@@ -2063,11 +2094,13 @@ pub fn reparentChildren(dead_pid: u8) void {
             const flags = reap_lock.acquireIrqSave();
             defer reap_lock.releaseIrqRestore(flags);
             // A slot being set up is not the dying process's: it forks no
-            // more. Its own threads are not its children.
+            // more.
             if (p.state == .unused or p.state == .loading) continue;
-            if (p.parent_pid != dead_pid or p.tgid == dead_pid) continue;
+            if (p.parent_pid != dead_pid) continue;
             nr = p.pid_nr;
             p.parent_pid = INIT_PID;
+            // INIT_PID waits for nobody and keeps no list.
+            it.takeOut();
             // Nobody waits for it now. `orphan` goes up before the look at
             // its state; the child looks at `orphan` after it becomes a
             // zombie.
@@ -2080,15 +2113,11 @@ pub fn reparentChildren(dead_pid: u8) void {
 /// Free the zombie numbered `nr` in slot `pid`, which no parent will wait
 /// for. A parent that keeps no zombies may be in wait4 all the same: it
 /// looks again and finds the child gone.
-fn dropZombie(pid: u8, nr: u32) void {
+fn dropZombie(pid: tasks.Pid, nr: u32) void {
     const parent = process.procs[pid].parent_pid;
     const tell = hasParent(pid);
-    const waiting = tell and parentIsWaiting(pid);
     if (!reapZombieOf(pid, nr)) return;
-    if (tell) {
-        if (waiting) process.wake(parent);
-        wakeChildWaiters(parent);
-    }
+    if (tell) wakeChildWaiters(parent, pid);
 }
 
 /// True when the process in slot `pid` has a parent that may wait for it: a
@@ -2097,7 +2126,7 @@ fn hasParent(pid: usize) bool {
     const p = &process.procs[pid];
     if (@atomicLoad(bool, &p.orphan, .seq_cst)) return false;
     const parent = p.parent_pid;
-    return parent != 0 and parent < MAX_PROCS and process.procs[parent].state != .unused;
+    return parent != 0 and parent < tasks.count() and process.procs[parent].state != .unused;
 }
 
 /// Convenience wrapper for callers that don't want to track timing.
@@ -2125,22 +2154,23 @@ pub fn maybeReapZombies() void {
 /// flooding the log on the common no-op case.
 pub fn reapStaleZombies(max_age_ticks: u64) u32 {
     var reaped: u32 = 0;
-    var i: u8 = 0;
-    while (i < MAX_PROCS) : (i += 1) {
+    var it = tasks.live();
+    while (it.next()) |slot| {
+        const i: tasks.Pid = @intCast(slot);
         // The occupant looked at: a slot freed and taken again meanwhile is
         // not the one the checks below were made for.
         const nr = process.procs[i].pid_nr;
         if (process.procs[i].state != .zombie) continue;
-        // Parent might be waiting; if so, leave it for the normal path.
-        // (parentIsWaiting is the same predicate killProcessWithStatus uses.)
-        if (parentIsWaiting(i)) continue;
         // Pinned lead — live workers still deref this PCB via leader().
         if (groupHasOtherLive(i)) continue;
         // A Linux parent may wait4 whenever it likes, and reads ECHILD for
         // a child taken from it as a bug (Zig's std: unreachable).
         const parent = process.procs[i].parent_pid;
-        if (parent != 0 and parent < MAX_PROCS and process.procs[parent].state != .unused and
-            process.procs[parent].personality == .linux) continue;
+        if (hasParent(i)) {
+            if (process.procs[parent].personality == .linux) continue;
+            // Someone waits: leave it for the normal path.
+            if (waitsForChild(parent)) continue;
+        }
         // Age from the DEATH stamp, not acct_start_tick: aging from creation
         // gave any process older than the threshold a zero-second grace
         // window between exit and force-reap, racing the parent's waitpid
@@ -2222,8 +2252,8 @@ pub fn destroyCurrent() void {
 /// sysWaitpid. Safe to call only when procs[pid].state == .zombie — the heavy
 /// teardown (page tables, fd_table, ELF buf, etc.) was already done at exit
 /// time, so this is just a state flip.
-pub fn reapZombie(pid: u8) void {
-    if (pid >= MAX_PROCS) return;
+pub fn reapZombie(pid: tasks.Pid) void {
+    if (pid >= tasks.count()) return;
     _ = reapZombieOf(pid, process.procs[pid].pid_nr);
 }
 
@@ -2241,7 +2271,7 @@ pub fn hasEnded(pid: usize) bool {
 /// reapZombie for the occupant numbered `nr`: a slot freed and taken again
 /// since the caller looked is left alone, and so is a killed task its
 /// killer is still tearing down. True if this call freed it.
-pub fn reapZombieOf(pid: u8, nr: u32) bool {
+pub fn reapZombieOf(pid: tasks.Pid, nr: u32) bool {
     const flags = reap_lock.acquireIrqSave();
     defer reap_lock.releaseIrqRestore(flags);
     if (!hasEnded(pid) or process.procs[pid].pid_nr != nr) return false;
@@ -2263,40 +2293,65 @@ fn freeSlot(pid: usize) void {
 
 fn releaseSlot(pid: usize) void {
     process.setState(pid, .unused);
-    @atomicStore(usize, &process.expected_kstack_tops[pid], 0, .release);
-    @import("../debug/kasan.zig").markPcbDead(@intFromPtr(&process.kstack_pool[pid]) + KSTACK_GUARD_SIZE, KSTACK_SIZE);
+    @atomicStore(usize, process.expected_kstack_tops.at(pid), 0, .release);
+    pid_nr.retire(pid);
+    task_lists.leaveAll(pid);
+    @import("../debug/kasan.zig").markPcbDead(tasks.stackTop(pid) - KSTACK_SIZE, KSTACK_SIZE);
+    // Another CPU may give the slot to a new task from here on.
+    tasks.release(pid);
 }
 
-/// True if any live thread OTHER than `tgid` itself still belongs to the
-/// group — i.e. the zombie lead must stay pinned (not reapable). Excludes
-/// .loading like countThreadsInGroup (a slot stranded mid-construction must
-/// not pin the lead forever) but does NOT exclude teardown_marked members:
-/// a marked worker is still mid-teardown and reads the lead PCB for the
-/// group cleanup, so the lead must outlive it.
-fn groupHasOtherLive(tgid: u8) bool {
-    for (0..MAX_PROCS) |k| {
+/// True if any thread OTHER than `tgid` itself still belongs to the group —
+/// i.e. the zombie lead must stay pinned (not reapable). Excludes .loading
+/// like countThreadsInGroup (a slot stranded mid-construction must not pin
+/// the lead forever) but NOT one that is being torn down, marked or a
+/// zombie already (a killed one is from the start): it reads the lead's PCB
+/// for the group cleanup, so the lead must outlive it. A thread's slot is
+/// freed as its teardown ends; none stays a zombie.
+fn groupHasOtherLive(tgid: tasks.Pid) bool {
+    var it = task_lists.groups.at(tgid).members();
+    while (it.next()) |k| {
         if (k == tgid) continue;
         const s = process.procs[k].state;
-        if (s == .unused or s == .loading or s == .zombie) continue;
+        if (s == .unused or s == .loading) continue;
         if (process.procs[k].tgid == tgid) return true;
     }
     return false;
 }
 
-/// Find the lowest-pid zombie child of `parent`. Returns null if none.
-/// `target_pid == 0xFFFFFFFF` means "any child"; otherwise wait for exactly
-/// that pid.
-pub fn findZombieChild(parent: u8, target_pid: u32) ?u8 {
-    for (0..MAX_PROCS) |i| {
-        // Not one its killer is still tearing down: no exit status yet.
-        if (!hasEnded(i)) continue;
-        if (process.procs[i].parent_pid != parent) continue;
-        if (target_pid != 0xFFFFFFFF and i != @as(usize, @intCast(target_pid))) continue;
-        // Pinned lead — the process isn't fully dead until its workers exit
-        // (POSIX: waitpid returns when the whole process is gone). The last
-        // worker's teardown re-wakes the parent once the group empties.
-        if (groupHasOtherLive(@intCast(i))) continue;
-        return @intCast(i);
+/// True if the process in slot `i` is a child of process `parent` and a
+/// zombie wait4 may reap. Not one its killer is still tearing down (no exit
+/// status yet), nor a pinned lead: the process isn't fully dead until its
+/// workers exit (POSIX: waitpid returns when the whole process is gone). The
+/// last worker's teardown re-wakes the parent once the group empties.
+pub fn isZombieChild(i: tasks.Pid, parent: tasks.Pid) bool {
+    return hasEnded(i) and isChild(i, parent) and !groupHasOtherLive(i);
+}
+
+/// The slot holds a child of process `parent`, alive or a zombie: a process,
+/// not a thread of the parent's, whose PCB names it as the parent too.
+pub fn isChild(i: tasks.Pid, parent: tasks.Pid) bool {
+    const p = &process.procs[i];
+    return p.state != .unused and p.tgid == i and p.parent_pid == parent;
+}
+
+/// Whether process `parent` has a child, alive or a zombie. By its state, not
+/// by the list: a slot being freed is in there for a moment yet.
+pub fn hasChild(parent: tasks.Pid) bool {
+    var it = task_lists.children.at(parent).members();
+    while (it.next()) |i| {
+        if (isChild(i, parent)) return true;
+    }
+    return false;
+}
+
+/// The first zombie child of `parent`, null if none. `target` NO_PID means
+/// any child, else exactly that slot's.
+pub fn findZombieChild(parent: tasks.Pid, target: tasks.Pid) ?tasks.Pid {
+    if (target != tasks.NO_PID) return if (isZombieChild(target, parent)) target else null;
+    var it = task_lists.children.at(parent).members();
+    while (it.next()) |i| {
+        if (isZombieChild(i, parent)) return i;
     }
     return null;
 }

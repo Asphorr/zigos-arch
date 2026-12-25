@@ -18,9 +18,12 @@
 
 %define MSR_EFER                0xC0000080
 %define EFER_LME                (1 << 8)
+%define EFER_NXE                (1 << 11)
 
-; What a CPU enters long mode with. NXE stays 0 until syscall/entry.zig
-; init(); see the NXE notes in smp.zig.
+; What a CPU enters long mode with. The trampoline adds NXE: the kernel's
+; tables have pages mapped no-execute by then, and without it touching one is
+; a reserved-bit fault. At boot there are none until syscall/entry.zig init()
+; sets it, on a CPU whose features have been looked at.
 %define LONG_MODE_CR4           (CR4_PAE | CR4_OSFXSR | CR4_OSXMMEXCPT)
 %define LONG_MODE_EFER          EFER_LME
 %define LONG_MODE_CR0           (CR0_PE | CR0_MP | CR0_NE | CR0_PG)

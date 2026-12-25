@@ -45,7 +45,7 @@
 const std = @import("std");
 const serial = @import("serial.zig");
 const symbols = @import("symbols.zig");
-const config = @import("../config.zig");
+const tasks = @import("../proc/tasks.zig");
 
 /// Number of trackable lock classes. KEEP IN SYNC with
 /// spinlock.MAX_NAMED_LOCKS — every registered lock maps 1:1 to a class.
@@ -53,7 +53,6 @@ pub const MAX_CLASSES: u8 = 32;
 /// KEEP IN SYNC with smp.MAX_CPUS. (Imported indirectly would cycle:
 /// witness ← spinlock ← smp, and smp embeds a SpinLock by value.)
 const MAX_CPUS: usize = 32;
-const MAX_PROCS: usize = config.MAX_PROCS;
 
 /// Compile-time master switch. Tracks under Debug/ReleaseSafe (the dev
 /// builds, where runtime_safety is on); the hooks dead-strip entirely under
@@ -102,7 +101,7 @@ var spin_held: [MAX_CPUS]HeldWord align(CACHELINE) = [_]HeldWord{.{}} ** MAX_CPU
 // Per-PID mutex held-set. NOT cache-line padded: Mutex is reserved for
 // low-contention long-wait locks (see spinlock.zig), so these hooks are cold
 // and false sharing here doesn't matter.
-var mutex_held: [MAX_PROCS]u32 = [_]u32{0} ** MAX_PROCS;
+const mutex_held = tasks.Field(.witness_held);
 
 // --- internal graph lock ---------------------------------------------------
 // A bare ticket lock, deliberately NOT a spinlock.SpinLock: (a) avoids an
@@ -156,7 +155,7 @@ inline fn heldMask(cpu: usize, pid: ?usize) u32 {
     var m: u32 = 0;
     if (cpu < MAX_CPUS) m |= @atomicLoad(u32, &spin_held[cpu].bits, .acquire);
     if (pid) |p| {
-        if (p < MAX_PROCS) m |= @atomicLoad(u32, &mutex_held[p], .acquire);
+        if (p < tasks.count()) m |= @atomicLoad(u32, mutex_held.at(p), .acquire);
     }
     return m;
 }
@@ -232,13 +231,13 @@ pub fn mutexAcquire(class: u8, cpu: usize, pid: usize, ra: usize) void {
         reportSleepWithSpin(class, cpu, ra);
     }
     checkOrder(class, heldMask(cpu, pid), ra);
-    if (pid < MAX_PROCS) orInto(&mutex_held[pid], bit(class));
+    if (pid < tasks.count()) orInto(mutex_held.at(pid), bit(class));
 }
 
 /// A registered Mutex is about to be released by `pid`.
 pub fn mutexRelease(class: u8, pid: usize) void {
     if (comptime !enabled) return;
-    if (class < MAX_CLASSES and pid < MAX_PROCS) andClear(&mutex_held[pid], bit(class));
+    if (class < MAX_CLASSES and pid < tasks.count()) andClear(mutex_held.at(pid), bit(class));
 }
 
 /// A task is being torn down — drop any mutex-held bookkeeping for its pid
@@ -246,7 +245,7 @@ pub fn mutexRelease(class: u8, pid: usize) void {
 /// stale held bit that taints the next task to reuse the slot.
 pub fn threadExit(pid: usize) void {
     if (comptime !enabled) return;
-    if (pid < MAX_PROCS) @atomicStore(u32, &mutex_held[pid], 0, .release);
+    if (pid < tasks.count()) @atomicStore(u32, mutex_held.at(pid), 0, .release);
 }
 
 // --- reporting -------------------------------------------------------------
@@ -324,8 +323,8 @@ pub fn dump() void {
         printHeldSpins(m);
     }
     var pid: usize = 0;
-    while (pid < MAX_PROCS) : (pid += 1) {
-        const m = @atomicLoad(u32, &mutex_held[pid], .acquire);
+    while (pid < tasks.count()) : (pid += 1) {
+        const m = @atomicLoad(u32, mutex_held.at(pid), .acquire);
         if (m == 0) continue;
         serial.print("[witness] pid{d} holds mutex(es):\n", .{pid});
         printHeldSpins(m);

@@ -30,6 +30,7 @@ const vg = @import("../virtio_gpu.zig");
 const virtio = @import("../../bus/virtio.zig");
 const proto = @import("protocol.zig");
 const present = @import("present.zig");
+const tasks = @import("../../../proc/tasks.zig");
 
 /// A wait at least this long is logged with its command type.
 pub const SLOW_GPU_SUBMIT_THRESHOLD_MS: u64 = 50;
@@ -49,7 +50,8 @@ pub const MAX_GROUP: usize = 17;
 const LARGE: u8 = 0;
 const MAX_SLOTS: usize = vg.MAX_QUEUE_SIZE / 2;
 const SLOT_PAGES: u32 = ((MAX_SLOTS - 1) * SLOT_BYTES + 4095) / 4096;
-const NO_PID: u8 = 0xFF;
+const NO_PID = tasks.NO_PID;
+const task_lists = @import("../../../proc/task_lists.zig");
 
 comptime {
     // The device writes responses: a cache line of their own.
@@ -88,9 +90,9 @@ const Slot = struct {
     state: State = .free,
     posted: bool = false,
     /// Sync: the task that sent it, so that its end gives the slot up.
-    owner: u8 = NO_PID,
+    owner: tasks.Pid = NO_PID,
     /// Asleep on it; read by the IRQ without q_lock.
-    waiter: u8 = NO_PID,
+    waiter: tasks.Pid = NO_PID,
     cmd_type: u32 = 0,
     group: ?*Group = null,
     /// Bumped each time the slot is freed: a ticket of an older use no
@@ -123,17 +125,17 @@ var slot_count: u8 = 0;
 var q_lock: SpinLock = .{};
 var large_lock: Mutex = .{};
 var kick_pending: bool = false;
-/// Tasks asleep on a slot or for a free one, and how many (q_lock).
-var asleep: [4]u64 = .{ 0, 0, 0, 0 };
-var sleepers: u8 = 0;
-/// Tasks waiting for a free slot (q_lock).
-var slot_wanted: [4]u64 = .{ 0, 0, 0, 0 };
+/// How many tasks are asleep on a slot or for a free one: those with
+/// PCB.gpu_asleep set (q_lock).
+var sleepers: u32 = 0;
+/// Tasks waiting for a free slot.
+var slot_wanted: task_lists.List(.waiting) = .{};
 /// Posted commands the device holds. Written under q_lock, read by the IRQ.
 var posted_out: u8 = 0;
 /// The group the IRQ is armed for, if any (q_lock).
 var group_out: ?*Group = null;
 /// The task waiting for posted commands (waitGroup). Atomic.
-var posted_waiter: u8 = NO_PID;
+var posted_waiter: tasks.Pid = NO_PID;
 /// APIC id the MSI-X entry points at (q_lock); 0xFFFFFFFF = unknown.
 var steered_apic: u32 = 0xFFFF_FFFF;
 
@@ -335,7 +337,7 @@ fn drainLocked() bool {
                 freed = true;
             } else {
                 s.state = .returned;
-                const w = @atomicLoad(u8, &s.waiter, .acquire);
+                const w = @atomicLoad(tasks.Pid, &s.waiter, .acquire);
                 if (w != NO_PID) wakeTask(w);
             },
             .abandoned => {
@@ -387,8 +389,8 @@ fn postedReturnedLocked(i: u8) bool {
             if (group_out == g) group_out = null;
             @atomicStore(bool, &g.done, true, .release);
             group_done = true;
-            const pw = @atomicLoad(u8, &posted_waiter, .acquire);
-            if (pw != NO_PID and pw != currentPid8()) wakeTask(pw);
+            const pw = @atomicLoad(tasks.Pid, &posted_waiter, .acquire);
+            if (pw != NO_PID and pw != currentTask()) wakeTask(pw);
         }
     }
     freeLocked(i);
@@ -421,42 +423,30 @@ fn armLocked() void {
 
 // --- Sleeping ---
 
-fn bitSet(m: *[4]u64, pid: u8) void {
-    m[pid >> 6] |= @as(u64, 1) << @intCast(pid & 63);
+fn enrollLocked(me: tasks.Pid) void {
+    const flag = &@import("../../../proc/process.zig").procs[me].gpu_asleep;
+    if (flag.*) return;
+    flag.* = true;
+    @atomicStore(u32, &sleepers, sleepers + 1, .monotonic);
 }
 
-/// Clear `pid`'s bit; whether it was set.
-fn bitClear(m: *[4]u64, pid: u8) bool {
-    const b = @as(u64, 1) << @intCast(pid & 63);
-    const was = m[pid >> 6] & b != 0;
-    m[pid >> 6] &= ~b;
-    return was;
-}
-
-fn enrollLocked(me: u8) void {
-    if (asleep[me >> 6] & (@as(u64, 1) << @intCast(me & 63)) != 0) return;
-    bitSet(&asleep, me);
-    sleepers += 1;
-}
-
-fn unenrollLocked(me: u8) void {
-    if (bitClear(&asleep, me)) sleepers -= 1;
+fn unenrollLocked(me: tasks.Pid) void {
+    const flag = &@import("../../../proc/process.zig").procs[me].gpu_asleep;
+    if (!flag.*) return;
+    flag.* = false;
+    @atomicStore(u32, &sleepers, sleepers - 1, .monotonic);
 }
 
 fn wakeSlotWantersLocked() void {
-    for (&slot_wanted, 0..) |*w, word| {
-        var m = w.*;
-        w.* = 0;
-        while (m != 0) : (m &= m - 1) {
-            wakeTask(@intCast(word * 64 + @ctz(m)));
-        }
-    }
+    if (slot_wanted.isEmpty()) return;
+    var it = slot_wanted.members();
+    while (it.takeNext()) |pid| wakeTask(pid);
 }
 
 /// Wake a task waiting here. One that moved on to another wait is left to
 /// that wait's waker; one about to sleep (wait_kind still .none) gets
 /// wake_pending, which blockOn's handshake honours.
-fn wakeTask(pid: u8) void {
+fn wakeTask(pid: tasks.Pid) void {
     if (emergency()) return; // the scheduler may be held by a stopped CPU
     const process = @import("../../../proc/process.zig");
     const kind = @atomicLoad(process.WaitKind, &process.procs[pid].wait_kind, .acquire);
@@ -482,7 +472,7 @@ fn irqWaitOk() bool {
     return smp.currentPid() != null;
 }
 
-fn currentPid8() u8 {
+fn currentTask() tasks.Pid {
     return if (smp.currentPid()) |p| @intCast(p) else NO_PID;
 }
 
@@ -532,7 +522,7 @@ fn waitSlots(tickets: []const Ticket, cmd_type: u32) WaitEnd {
     const t0 = perf.rdtsc();
     var d = Deadline.ms(SYNC_TIMEOUT_MS, "virtio-gpu command");
     const irq_wait = irqWaitOk();
-    const me = currentPid8();
+    const me = currentTask();
     const spun_back = irq_wait and spinBriefly();
     var sleeps: u32 = 0;
     var enrolled = false;
@@ -541,7 +531,7 @@ fn waitSlots(tickets: []const Ticket, cmd_type: u32) WaitEnd {
         q_lock.acquire();
         if (enrolled) {
             for (tickets) |t| {
-                if (ours(t)) @atomicStore(u8, &slots[t.idx].waiter, NO_PID, .release);
+                if (ours(t)) @atomicStore(tasks.Pid, &slots[t.idx].waiter, NO_PID, .release);
             }
             unenrollLocked(me);
             enrolled = false;
@@ -582,7 +572,7 @@ fn waitSlots(tickets: []const Ticket, cmd_type: u32) WaitEnd {
             continue;
         }
         for (tickets) |t| {
-            if (slots[t.idx].state == .queued) @atomicStore(u8, &slots[t.idx].waiter, me, .release);
+            if (slots[t.idx].state == .queued) @atomicStore(tasks.Pid, &slots[t.idx].waiter, me, .release);
         }
         enrollLocked(me);
         enrolled = true;
@@ -625,7 +615,7 @@ fn giveUpLocked(tickets: []const Ticket) void {
             .queued => {
                 slots[t.idx].state = .abandoned;
                 slots[t.idx].owner = NO_PID;
-                @atomicStore(u8, &slots[t.idx].waiter, NO_PID, .release);
+                @atomicStore(tasks.Pid, &slots[t.idx].waiter, NO_PID, .release);
                 stats.abandoned += 1;
             },
             .free, .abandoned => {},
@@ -657,7 +647,7 @@ fn takeResponses(tickets: []const Ticket, resps: []const []u8) bool {
 /// On true q_lock is held and the caller queues them.
 fn takeSlotsLocked(idx: []u8, cmd_type: u32) bool {
     var d = Deadline.ms(SYNC_TIMEOUT_MS, "virtio-gpu slot");
-    const me = currentPid8();
+    const me = currentTask();
     q_lock.acquire();
     while (true) {
         drainForeignLocked();
@@ -675,13 +665,13 @@ fn takeSlotsLocked(idx: []u8, cmd_type: u32) bool {
             q_lock.acquire();
             continue;
         }
-        bitSet(&slot_wanted, me);
+        slot_wanted.join(me);
         enrollLocked(me);
         armLocked();
         q_lock.release();
         sleepOn(cmd_type);
         q_lock.acquire();
-        _ = bitClear(&slot_wanted, me);
+        task_lists.leave(.waiting, me);
         unenrollLocked(me);
     }
 }
@@ -694,7 +684,7 @@ fn sendSmall(cmds: []const []const u8, resps: []const []u8) bool {
     const tickets = ticket_buf[0..cmds.len];
     const ct = cmdType(cmds[0]);
     if (!takeSlotsLocked(idx, ct)) return false;
-    const me = currentPid8();
+    const me = currentTask();
     for (cmds, resps, idx, tickets) |c, r, i, *t| {
         @memcpy(virt(cmdPhysOf(i))[0..c.len], c);
         @memset(virt(respPhysOf(i))[0..r.len], 0);
@@ -781,7 +771,7 @@ pub const Large = struct {
         @memset(virt(resp_phys)[0..resp_len], 0);
         const ct = @as(*const volatile u32, @ptrFromInt(paging.physToVirt(cmd_phys))).*;
         q_lock.acquire();
-        slots[LARGE].owner = currentPid8();
+        slots[LARGE].owner = currentTask();
         slots[LARGE].cmd_type = ct;
         large_ticket = queueLocked(LARGE, cmd_len, resp_len);
         stats.large += 1;
@@ -912,9 +902,9 @@ pub fn waitGroup(g: *Group) void {
         pollPast(consumed(), &d);
         return;
     }
-    const me = currentPid8();
-    @atomicStore(u8, &posted_waiter, me, .release);
-    defer @atomicStore(u8, &posted_waiter, NO_PID, .release);
+    const me = currentTask();
+    @atomicStore(tasks.Pid, &posted_waiter, me, .release);
+    defer @atomicStore(tasks.Pid, &posted_waiter, NO_PID, .release);
     collect();
     if (groupDone(g)) return;
     sleepOn(proto.CMD_RESOURCE_FLUSH);
@@ -932,13 +922,13 @@ pub fn collect() void {
 
 /// Task `pid` ended, perhaps asleep here: its slots go. One the device still
 /// holds stays given up until it comes back.
-pub fn releaseTask(pid: u8) void {
+pub fn releaseTask(pid: tasks.Pid) void {
     if (slot_count == 0) return;
     q_lock.acquire();
     defer q_lock.release();
     var freed = false;
     for (slots[0..slot_count], 0..) |*s, i| {
-        if (s.waiter == pid) @atomicStore(u8, &s.waiter, NO_PID, .release);
+        if (s.waiter == pid) @atomicStore(tasks.Pid, &s.waiter, NO_PID, .release);
         if (s.owner != pid) continue;
         switch (s.state) {
             .returned => {
@@ -953,9 +943,8 @@ pub fn releaseTask(pid: u8) void {
             .free, .abandoned => {},
         }
     }
-    _ = bitClear(&slot_wanted, pid);
     unenrollLocked(pid);
-    if (@atomicLoad(u8, &posted_waiter, .acquire) == pid) @atomicStore(u8, &posted_waiter, NO_PID, .release);
+    if (@atomicLoad(tasks.Pid, &posted_waiter, .acquire) == pid) @atomicStore(tasks.Pid, &posted_waiter, NO_PID, .release);
     if (freed) wakeSlotWantersLocked();
     armLocked();
 }
@@ -988,22 +977,22 @@ pub fn virtioGpuIrqHandler() callconv(.c) void {
     }) {
         const id = usedId(i);
         if (id & 1 != 0 or id / 2 >= slot_count) continue;
-        const w = @atomicLoad(u8, &slots[id / 2].waiter, .acquire);
+        const w = @atomicLoad(tasks.Pid, &slots[id / 2].waiter, .acquire);
         if (w != NO_PID) irqWake(w, cpu) else unclaimed = true;
     }
     const posted = @atomicLoad(u8, &posted_out, .acquire) != 0;
-    if (unclaimed and !posted and @atomicLoad(u8, &sleepers, .monotonic) != 0) {
+    if (unclaimed and !posted and @atomicLoad(u32, &sleepers, .monotonic) != 0) {
         _ = @import("../../../irq/softirq.zig").raise(.virtio_gpu);
     }
     if (posted) {
         _ = @import("../../../irq/softirq.zig").raise(.virtio_gpu);
         cpu.dynirq_preempt_pending = true;
-        const pw = @atomicLoad(u8, &posted_waiter, .acquire);
+        const pw = @atomicLoad(tasks.Pid, &posted_waiter, .acquire);
         if (pw != NO_PID) irqWake(pw, cpu);
     }
 }
 
-fn irqWake(pid: u8, cpu: anytype) void {
+fn irqWake(pid: tasks.Pid, cpu: anytype) void {
     const process = @import("../../../proc/process.zig");
     const kind = @atomicLoad(process.WaitKind, &process.procs[pid].wait_kind, .acquire);
     if (kind != .gpu_io and kind != .none) return;

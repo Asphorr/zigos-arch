@@ -9,7 +9,7 @@
 //!     in lifecycle.zig and the picker CAS in `schedule` here) flip the
 //!     byte directly and call `rqOnLeaveReady` to mirror the rq side.
 //!   * schedule / pickNext / pickMinVruntime — the dispatch loop. Per-CPU
-//!     runqueue scan in priority-band order, CFS min-vruntime within each
+//!     runqueue walk in priority-band order, CFS min-vruntime within each
 //!     band, exit-requested + wait_kind filters, falls back to own-cpu idle.
 //!   * accountRunningTick / checkPreempt — per-tick CFS vruntime
 //!     maintenance and per-band min_vruntime floor advancement.
@@ -49,6 +49,7 @@
 //! `process.kick_handler_runs[...]` / `process.wake_handler_runs[...]`.
 
 const std = @import("std");
+const tasks = @import("tasks.zig");
 // File-scope hoist — schedule() is exactly the giant-fn shape where an
 // inline decl-heavy @import rolls the LLVM Invalid-type dice.
 const SAVED_RIP_OFF: usize = @import("frames.zig").dispatch.saved_rip_off;
@@ -63,6 +64,8 @@ const memmap = @import("../mm/memmap.zig");
 const config = @import("../config.zig");
 const signals = @import("signals.zig");
 const runqueue = @import("runqueue.zig");
+const deadlines = @import("deadlines.zig");
+const task_lists = @import("task_lists.zig");
 const swap = @import("../mm/swap.zig");
 const spinlock = @import("spinlock.zig");
 const SpinLock = spinlock.SpinLock;
@@ -106,7 +109,6 @@ comptime {
 }
 const Priority = process.Priority;
 const WaitKind = process.WaitKind;
-const MAX_PROCS = process.MAX_PROCS;
 
 /// Targeted scheduler-trace gate. When non-zero, every setState CAS,
 /// rqEnter, rqLeave, and pickNext CAS for this pid prints a one-line
@@ -117,7 +119,7 @@ const MAX_PROCS = process.MAX_PROCS;
 /// pinpointing that `cpu.dispatching_in_pid = cand` happened AFTER
 /// rather than BEFORE the state CAS in pickNext. Bracket order fixed
 /// 2026-05-20; trace left in place (gated to 0) for next regression.
-const TRACE_PID: u8 = 0;
+const TRACE_PID: tasks.Pid = 0;
 
 // =============================================================================
 // Per-CPU runqueue membership
@@ -140,6 +142,43 @@ const TRACE_PID: u8 = 0;
 /// migration ping-pong when load differs by 1.
 const BALANCE_INTERVAL_TICKS: u64 = 50;
 const BALANCE_THRESHOLD: u16 = 2;
+
+/// The scheduler's own record of a slot, beside the PCB.
+pub const Slot = struct {
+    /// Serializes setState on the task. Held across the CAS + rq op so a
+    /// concurrent setState on the SAME pid (e.g., cpu1's nvme IRQ wake doing
+    /// .sleeping→.ready while cpu0's preempt does .running→.ready) cannot
+    /// interleave the state byte write with the rq insert/remove. Without
+    /// this, a wake's `CAS .sleeping→.ready then rqEnter` could overlap with
+    /// a picker's `CAS .ready→.running then rqLeave`: picker's rqLeave finds
+    /// pid not yet in rq (no-op), wake's rqEnter then inserts pid AFTER
+    /// picker already dispatched it — pid ends up .running AND in rq. On the
+    /// next .running→.sleeping transition, was_ready=false skips rqLeave and
+    /// pid stays in rq as .sleeping forever; picker keeps fishing it out,
+    /// transitioning .sleeping→.running via CAS, dispatching, blockOn-yields
+    /// immediately — tight schedule-park loop, system wedges.
+    /// Caught 2026-05-19: audit reported `pid=2 state=3 in_rq=true want=false`
+    /// right before all four pids stalled on (.nvme_io, target=0x10000).
+    lock: SpinLock = .{},
+    /// (a) Bracket for the rq audit: up from before a change to the task's
+    /// state or rq membership until after it (setState, schedule()'s claim,
+    /// migrate). The audit skips a task that has it up, which rules out the
+    /// "CAS landed but rqEnter hasn't" transient. A counter: several CPUs
+    /// can be in setState for one task.
+    in_flight: u16 = 0,
+    /// (a) Bumped on entry to and exit from every bracket: the audit's reads
+    /// are separate loads, and a transition that runs start to finish
+    /// between two of them leaves the count at zero on both checks.
+    gen: u32 = 0,
+    /// What auditSleepers saw the task parked on last. The BSP's timer.
+    stuck_kind: ?WaitKind = null,
+    stuck_target: u32 = 0,
+};
+const slots = tasks.Field(.sched);
+
+pub fn initSlot(slot: usize) void {
+    slots.at(slot).* = .{};
+}
 
 /// CFS-style scheduling tunables.
 ///
@@ -243,7 +282,7 @@ fn effectiveLoad(cpu_idx: usize) u16 {
     if (!smp.cpus[cpu_idx].alive) return std.math.maxInt(u16);
     var load: u16 = @atomicLoad(u16, &smp.cpus[cpu_idx].runqueue.nr_runnable, .monotonic);
     if (smp.peekCurrentPid(cpu_idx)) |cur| {
-        if (cur < MAX_PROCS and !process.procs[cur].is_idle) load +%= 1;
+        if (!process.procs[cur].is_idle) load +%= 1;
     }
     return load;
 }
@@ -302,8 +341,8 @@ pub fn assignInitialCpu(pid: usize) void {
 /// The caller holds neither that lock nor a runqueue's.
 ///
 /// Returns true on a state-affecting move, false otherwise.
-pub fn migrate(pid: u8, new_cpu: u8) bool {
-    if (pid >= MAX_PROCS) return false;
+pub fn migrate(pid: tasks.Pid, new_cpu: u8) bool {
+    if (pid >= tasks.count()) return false;
     if (new_cpu >= smp.MAX_CPUS) return false;
     if (!smp.cpus[new_cpu].alive) return false;
 
@@ -313,8 +352,8 @@ pub fn migrate(pid: u8, new_cpu: u8) bool {
     // balancer respects pinning, but sysSetAffinity sets pinned_cpu first
     // and then calls migrate() to move the task to its pin.
     if (pcb.pinned_cpu != 0xFF and pcb.pinned_cpu != new_cpu) return false;
-    const ss_flags = setstate_locks[pid].acquireIrqSave();
-    defer setstate_locks[pid].releaseIrqRestore(ss_flags);
+    const ss_flags = slots.at(pid).lock.acquireIrqSave();
+    defer slots.at(pid).lock.releaseIrqRestore(ss_flags);
     const old_cpu = pcb.assigned_cpu;
     if (old_cpu == new_cpu) return false;
     if (old_cpu == 0xFF or old_cpu >= smp.MAX_CPUS) return false;
@@ -361,18 +400,11 @@ pub fn migrate(pid: u8, new_cpu: u8) bool {
     auditBracketEnter(pid);
     defer auditBracketExit(pid);
 
-    var removed = false;
-    if (old_rq.interactive.remove(pid)) {
+    if (old_rq.stopped.remove(pid)) {
+        new_rq.stopped.enter(pid, 0); // unstop places it
+    } else if (old_rq.queueOf(pid)) |q| {
+        _ = q.remove(pid);
         old_rq.nr_runnable -%= 1;
-        removed = true;
-    } else if (old_rq.normal.remove(pid)) {
-        old_rq.nr_runnable -%= 1;
-        removed = true;
-    } else if (old_rq.background.remove(pid)) {
-        old_rq.nr_runnable -%= 1;
-        removed = true;
-    }
-    if (removed) {
         // CFS vruntime translation: preserve the task's "fairness debt"
         // (lag above the source floor) and re-anchor on the destination
         // floor. Linux place_entity-style. Saturating subtract: if
@@ -387,12 +419,7 @@ pub fn migrate(pid: u8, new_cpu: u8) bool {
         const lag: u64 = if (pcb.vruntime > old_floor) pcb.vruntime - old_floor else 0;
         pcb.vruntime = new_floor +% lag;
 
-        const target_q = switch (pcb.priority) {
-            .interactive => &new_rq.interactive,
-            .normal => &new_rq.normal,
-            .background => &new_rq.background,
-        };
-        target_q.pushBack(pid);
+        rqQueueFor(new_rq, pcb.priority).enter(pid, pcb.vruntime);
         new_rq.nr_runnable +%= 1;
     }
 
@@ -433,8 +460,8 @@ pub fn migrate(pid: u8, new_cpu: u8) bool {
 ///
 /// Returns false on invalid args (bad pid, bad cpu, idle PCB). Caller
 /// (sysSetAffinity) is responsible for permission checks.
-pub fn setAffinity(pid: u8, cpu_id: u8) bool {
-    if (pid >= MAX_PROCS) return false;
+pub fn setAffinity(pid: tasks.Pid, cpu_id: u8) bool {
+    if (pid >= tasks.count()) return false;
     if (cpu_id != 0xFF) {
         if (cpu_id >= smp.MAX_CPUS) return false;
         if (!smp.cpus[cpu_id].alive) return false;
@@ -457,12 +484,12 @@ pub fn setAffinity(pid: u8, cpu_id: u8) bool {
     // itself updates assigned_cpu under both rq locks.
     // The state holds still under the setstate lock.
     const state: State = while (true) {
-        const f = setstate_locks[pid].acquireIrqSave();
+        const f = slots.at(pid).lock.acquireIrqSave();
         const now = pcb.state;
         // Not .ready: no rq membership to move. The next →.ready transition
         // (the demote in schedule, a wake) enters the new CPU's queue.
         if (now != .ready) pcb.assigned_cpu = cpu_id;
-        setstate_locks[pid].releaseIrqRestore(f);
+        slots.at(pid).lock.releaseIrqRestore(f);
         if (now != .ready) break now;
         if (pcb.assigned_cpu == cpu_id or migrate(pid, cpu_id)) return true;
         // Refused while its last CPU is switching away from it: again. Or
@@ -494,8 +521,8 @@ pub fn setAffinity(pid: u8, cpu_id: u8) bool {
 ///   Returns pid's `pinned_cpu`: 0..MAX_CPUS-1 = pinned to that CPU,
 ///   0xFF = unpinned (load balancer has discretion).
 /// Returns 0xFF for invalid pid (treat as unpinned).
-pub fn getAffinity(pid: u8) u8 {
-    if (pid >= MAX_PROCS) return 0xFF;
+pub fn getAffinity(pid: tasks.Pid) u8 {
+    if (pid >= tasks.count()) return 0xFF;
     return process.procs[pid].pinned_cpu;
 }
 
@@ -505,8 +532,8 @@ pub fn getAffinity(pid: u8) u8 {
 /// gradual convergence avoids migration storms.
 ///
 /// Migration source preference: lowest priority queue (least
-/// disruption to interactive/normal tasks); within a queue, TAIL
-/// (least recently dispatched, less hot in cache).
+/// disruption to interactive/normal tasks); within a queue, the one with
+/// the most vruntime, which would run last here.
 ///
 /// Called from handleIRQ0 BSP block every BALANCE_INTERVAL_TICKS.
 pub fn loadBalance() void {
@@ -547,13 +574,13 @@ pub fn loadBalance() void {
 }
 
 /// Pick a migratable task from `cpu_idx`'s runqueue: lowest-priority band first
-/// (least disruption to interactive/normal work), tail-end within the band
-/// (least recently dispatched, coldest in cache). Skips idle, pinned, and
+/// (least disruption to interactive/normal work), the most vruntime within
+/// the band (it would run last here). Skips idle, pinned, and
 /// job-control-stopped pids. Takes the target rq.lock for the scan; the
 /// returned pid is re-validated under both rq locks by migrate(), so a race
 /// between this scan and the move is benign (migrate() just returns false).
 /// Shared by loadBalance (periodic push) and tryStealWork (pull-on-idle).
-fn pickMigrationCandidate(cpu_idx: u8) ?u8 {
+fn pickMigrationCandidate(cpu_idx: u8) ?tasks.Pid {
     const rq = &smp.cpus[cpu_idx].runqueue;
     const f = rq.lock.acquireIrqSave();
     defer rq.lock.releaseIrqRestore(f);
@@ -561,11 +588,8 @@ fn pickMigrationCandidate(cpu_idx: u8) ?u8 {
         &rq.background, &rq.normal, &rq.interactive,
     };
     for (queues) |q| {
-        if (q.count == 0) continue;
-        var idx: i32 = @as(i32, @intCast(q.count)) - 1;
-        while (idx >= 0) : (idx -= 1) {
-            const candidate = q.pids[@intCast(idx)];
-            if (candidate >= MAX_PROCS) continue;
+        var at = q.last();
+        while (at) |candidate| : (at = q.before(candidate)) {
             const pcb = &process.procs[candidate];
             if (pcb.is_idle) continue;
             if (pcb.pinned_cpu != 0xFF) continue;
@@ -633,11 +657,8 @@ inline fn rqQueueFor(rq: *runqueue.Rq, prio: Priority) *runqueue.PriQueue {
 /// not via the rq scan. Same for unassigned (assigned_cpu == 0xFF)
 /// PCBs that haven't been through `assignInitialCpu` yet.
 ///
-/// Idempotent across ALL queues — same reasoning as rqLeave's full
-/// scan: an out-of-band priority bump after enqueue could leave the
-/// pid in the OLD priority queue, and a subsequent rqEnter that only
-/// checked the current priority would double-enqueue (incrementing
-/// nr_runnable without being able to find the pid for removal later).
+/// Idempotent whatever queue it is in: an out-of-band priority bump after
+/// enqueue leaves the pid in the OLD priority's queue.
 ///
 /// CFS sleeper bonus: callers passing `from_sleep=true` (setState's
 /// .sleeping → .ready transition) get vruntime bumped to
@@ -710,19 +731,13 @@ fn rqEnter(pid: usize, from_sleep: bool) void {
     const h = acquireOwnRq(pid) orelse return;
     defer h.release();
     const rq = h.rq;
-    const pid_u8: u8 = @intCast(pid);
-    if (rq.interactive.contains(pid_u8)) {
-        if (TRACE_PID != 0 and pid == TRACE_PID) debug.klog("[trace pid={d} cpu={d}] rqEnter SKIP — already in interactive\n", .{ pid, smp.myCpu().cpu_id });
+    if (rq.queueOf(@intCast(pid)) != null) {
+        if (TRACE_PID != 0 and pid == TRACE_PID) debug.klog("[trace pid={d} cpu={d}] rqEnter SKIP — queued already\n", .{ pid, smp.myCpu().cpu_id });
         return; // already enqueued — idempotent
     }
-    if (rq.normal.contains(pid_u8)) {
-        if (TRACE_PID != 0 and pid == TRACE_PID) debug.klog("[trace pid={d} cpu={d}] rqEnter SKIP — already in normal\n", .{ pid, smp.myCpu().cpu_id });
-        return;
-    }
-    if (rq.background.contains(pid_u8)) {
-        if (TRACE_PID != 0 and pid == TRACE_PID) debug.klog("[trace pid={d} cpu={d}] rqEnter SKIP — already in background\n", .{ pid, smp.myCpu().cpu_id });
-        return;
-    }
+
+    // Stopped by job control: not for the pickers.
+    if (@atomicLoad(bool, &pcb.job_stopped, .seq_cst)) return rq.stopped.enter(@intCast(pid), 0);
 
     // CFS placement under the rq's own lock so a concurrent picker on the
     // same rq can't race against the vruntime adjustment.
@@ -753,7 +768,7 @@ fn rqEnter(pid: usize, from_sleep: bool) void {
     // vruntime as-is; the task already accumulated its slice via
     // checkPreempt/schedule's slice-end accounting.
 
-    rqQueueFor(rq, pcb.priority).pushBack(pid_u8);
+    rqQueueFor(rq, pcb.priority).enter(@intCast(pid), pcb.vruntime);
     rq.nr_runnable +%= 1;
     @import("../debug/pid_act.zig").record(
         pid, .rq_enter, @intFromEnum(pcb.priority), 0xFF, @returnAddress(),
@@ -765,18 +780,38 @@ fn rqEnter(pid: usize, from_sleep: bool) void {
     }
 }
 
+/// `pid`, found among the ready in `q`, has been stopped by job control since
+/// it was queued: out of the pickers' way. Under rq.lock. Its flag is read
+/// under it: unstop clears the flag first and then takes the lock to look for
+/// the task here.
+fn setAside(rq: *runqueue.Rq, q: *runqueue.PriQueue, pid: tasks.Pid) void {
+    _ = q.remove(pid);
+    rq.nr_runnable -%= 1;
+    rq.stopped.enter(pid, 0);
+}
+
+/// End a job-control stop of `pid`: it may run again. The caller kicks its
+/// CPU if it is to be soon.
+pub fn unstop(pid: usize) void {
+    const pcb = &process.procs[pid];
+    @atomicStore(bool, &pcb.job_stopped, false, .seq_cst);
+    const h = acquireOwnRq(pid) orelse return;
+    defer h.release();
+    if (!h.rq.stopped.remove(@intCast(pid))) return;
+    // As after a sleep: the time it was stopped is no credit.
+    const floor = h.rq.min_vruntime[@intFromEnum(pcb.priority)];
+    pcb.vruntime = @max(pcb.vruntime, floor -| SLEEPER_CREDIT);
+    rqQueueFor(h.rq, pcb.priority).enter(@intCast(pid), pcb.vruntime);
+    h.rq.nr_runnable +%= 1;
+}
+
 /// Remove a pid from its assigned CPU's runqueue. Idempotent — if the
 /// pid isn't there (already dispatched, or never was), this is a no-op.
 ///
-/// Scans ALL THREE priority queues, not just the one matching the PCB's
-/// current priority. Reason: several callsites mutate `pcb.priority`
-/// directly after the PCB has been enqueued (smp.pollAppLoad bumps
-/// background→interactive; sysExec / desktop.foreground likewise). If
-/// rqLeave only consulted the current priority, it would miss the pid
-/// in the OLD priority's queue and leave a phantom entry — the audit
-/// drift class first reproduced as `pid=3 state=4 assigned_cpu=1
-/// in_rq=true` (process slept after a priority bump). Three queues of
-/// MAX_PROCS entries each is trivial to scan.
+/// From the queue it was put in, not the one of the PCB's current priority:
+/// several callsites mutate `pcb.priority` directly after the PCB has been
+/// enqueued (smp.pollAppLoad bumps background→interactive; sysExec /
+/// desktop.foreground likewise).
 fn rqLeave(pid: usize) void {
     const pcb = &process.procs[pid];
     if (TRACE_PID != 0 and pid == TRACE_PID) {
@@ -790,28 +825,17 @@ fn rqLeave(pid: usize) void {
     const h = acquireOwnRq(pid) orelse return;
     defer h.release();
     const rq = h.rq;
-    const pid_u8: u8 = @intCast(pid);
     const ra = @returnAddress();
-    const pid_act = @import("../debug/pid_act.zig");
-    if (rq.interactive.remove(pid_u8)) {
-        rq.nr_runnable -%= 1;
-        pid_act.record(pid, .rq_leave, @intFromEnum(Priority.interactive), 0xFF, ra);
-        if (TRACE_PID != 0 and pid == TRACE_PID) debug.klog("[trace pid={d} cpu={d}] rqLeave REMOVED from interactive nr_runnable={d}\n", .{ pid, smp.myCpu().cpu_id, rq.nr_runnable });
+    const q = rq.queueOf(@intCast(pid)) orelse {
+        if (TRACE_PID != 0 and pid == TRACE_PID) debug.klog("[trace pid={d} cpu={d}] rqLeave NO-OP — not in any queue\n", .{ pid, smp.myCpu().cpu_id });
         return;
-    }
-    if (rq.normal.remove(pid_u8)) {
-        rq.nr_runnable -%= 1;
-        pid_act.record(pid, .rq_leave, @intFromEnum(Priority.normal), 0xFF, ra);
-        if (TRACE_PID != 0 and pid == TRACE_PID) debug.klog("[trace pid={d} cpu={d}] rqLeave REMOVED from normal nr_runnable={d}\n", .{ pid, smp.myCpu().cpu_id, rq.nr_runnable });
-        return;
-    }
-    if (rq.background.remove(pid_u8)) {
-        rq.nr_runnable -%= 1;
-        pid_act.record(pid, .rq_leave, @intFromEnum(Priority.background), 0xFF, ra);
-        if (TRACE_PID != 0 and pid == TRACE_PID) debug.klog("[trace pid={d} cpu={d}] rqLeave REMOVED from background nr_runnable={d}\n", .{ pid, smp.myCpu().cpu_id, rq.nr_runnable });
-        return;
-    }
-    if (TRACE_PID != 0 and pid == TRACE_PID) debug.klog("[trace pid={d} cpu={d}] rqLeave NO-OP — not in any queue\n", .{ pid, smp.myCpu().cpu_id });
+    };
+    _ = q.remove(@intCast(pid));
+    if (q == &rq.stopped) return;
+    rq.nr_runnable -%= 1;
+    const band: Priority = if (q == &rq.interactive) .interactive else if (q == &rq.normal) .normal else .background;
+    @import("../debug/pid_act.zig").record(pid, .rq_leave, @intFromEnum(band), 0xFF, ra);
+    if (TRACE_PID != 0 and pid == TRACE_PID) debug.klog("[trace pid={d} cpu={d}] rqLeave REMOVED from {s} nr_runnable={d}\n", .{ pid, smp.myCpu().cpu_id, @tagName(band), rq.nr_runnable });
 }
 
 /// Centralized state setter. ALL non-CAS state writes go through here so
@@ -825,47 +849,19 @@ fn rqLeave(pid: usize) void {
 /// Phase 6: after rqEnter, fire a preempt IPI to the assigned CPU when
 /// appropriate (target is idle or running a lower-priority task). Keeps
 /// IPC wake latency at ~μs instead of waiting up to a 10 ms timer tick.
-/// Per-pid bracket counter for the rq audit. Incremented at the top of
-/// setState (BEFORE the state CAS); decremented at the bottom (AFTER the
-/// rq op). Audit skips pids whose counter is non-zero, structurally
-/// eliminating the "CAS landed but rqEnter hasn't" transient FP. Counter
-/// (not bool) because the same pid can hit setState concurrently from
-/// multiple CPUs — the CAS loop reconciles state, but each caller's
-/// bracket must independently increment/decrement.
-pub var setstate_in_flight: [MAX_PROCS]u8 = [_]u8{0} ** MAX_PROCS;
-
-/// Bumped on entry to and exit from every bracket: the audit's reads are
-/// separate loads, and a transition that runs start to finish between two
-/// of them leaves the in-flight count at zero on both checks.
-var setstate_gen: [MAX_PROCS]u32 = [_]u32{0} ** MAX_PROCS;
-
+/// (setState itself is further down, past what it uses.)
+///
 /// rqAuditFull's bracket around a change to `pid`'s state or rq membership
-/// (setState, schedule()'s claim, migrate).
+/// (Slot.in_flight).
 inline fn auditBracketEnter(pid: usize) void {
-    _ = @atomicRmw(u32, &setstate_gen[pid], .Add, 1, .acq_rel);
-    _ = @atomicRmw(u8, &setstate_in_flight[pid], .Add, 1, .acquire);
+    _ = @atomicRmw(u32, &slots.at(pid).gen, .Add, 1, .acq_rel);
+    _ = @atomicRmw(u16, &slots.at(pid).in_flight, .Add, 1, .acquire);
 }
 
 inline fn auditBracketExit(pid: usize) void {
-    _ = @atomicRmw(u8, &setstate_in_flight[pid], .Sub, 1, .release);
-    _ = @atomicRmw(u32, &setstate_gen[pid], .Add, 1, .release);
+    _ = @atomicRmw(u16, &slots.at(pid).in_flight, .Sub, 1, .release);
+    _ = @atomicRmw(u32, &slots.at(pid).gen, .Add, 1, .release);
 }
-
-/// Per-pid setState serializing lock. Held across the CAS + rq op so a
-/// concurrent setState on the SAME pid (e.g., cpu1's nvme IRQ wake doing
-/// .sleeping→.ready while cpu0's preempt does .running→.ready) cannot
-/// interleave the state byte write with the rq insert/remove. Without
-/// this, a wake's `CAS .sleeping→.ready then rqEnter` could overlap with
-/// a picker's `CAS .ready→.running then rqLeave`: picker's rqLeave finds
-/// pid not yet in rq (no-op), wake's rqEnter then inserts pid AFTER
-/// picker already dispatched it — pid ends up .running AND in rq. On the
-/// next .running→.sleeping transition, was_ready=false skips rqLeave and
-/// pid stays in rq as .sleeping forever; picker keeps fishing it out,
-/// transitioning .sleeping→.running via CAS, dispatching, blockOn-yields
-/// immediately — tight schedule-park loop, system wedges.
-/// Caught 2026-05-19: audit reported `pid=2 state=3 in_rq=true want=false`
-/// right before all four pids stalled on (.nvme_io, target=0x10000).
-var setstate_locks: [MAX_PROCS]SpinLock = [_]SpinLock{.{}} ** MAX_PROCS;
 
 // =============================================================================
 // Mode-A wedge diagnostics — candidate-claim-loop spin tracking.
@@ -919,17 +915,15 @@ pub fn dumpSchedLoopStats() void {
 /// Classify a raw lock address as one of the scheduler's INTERNAL, normally-
 /// unregistered locks — the ones the registry-based [lock-dump] can't name.
 /// Writes the family index into `idx_out`. Returns a static family name or
-/// null. Covers setstate_locks[] (per-PID, indexed) and each CPU's sched_lock
-/// (lives in CpuLocal). Used by the wedge profiler to label a bare lock addr.
+/// null. Covers each slot's (Slot.lock) and each CPU's sched_lock (lives in
+/// CpuLocal). Used by the wedge profiler to label a bare lock addr.
 pub fn classifySchedLock(addr: usize, idx_out: *usize) ?[]const u8 {
     idx_out.* = 0;
     if (addr == 0) return null;
-    const ss_base = @intFromPtr(&setstate_locks[0]);
-    const ss_end = ss_base + @sizeOf(SpinLock) * setstate_locks.len;
-    if (addr >= ss_base and addr < ss_end) {
-        idx_out.* = (addr - ss_base) / @sizeOf(SpinLock);
-        return "setstate_locks";
-    }
+    if (tasks.recordAddr(addr)) |slot| if (addr == @intFromPtr(&slots.at(slot).lock)) {
+        idx_out.* = slot;
+        return "sched slot";
+    };
     var c: usize = 0;
     while (c < smp.MAX_CPUS) : (c += 1) {
         if (addr == @intFromPtr(&smp.cpus[c].sched_lock)) {
@@ -958,9 +952,9 @@ pub noinline fn setStateFrom(pid: usize, from: State, new_state: State) bool {
 
 /// `ra`: the setState / setStateFrom caller, for the traces.
 fn transition(pid: usize, from: ?State, new_state: State, ra: usize) bool {
-    if (pid >= MAX_PROCS) return false;
-    const lock_flags = setstate_locks[pid].acquireIrqSave();
-    defer setstate_locks[pid].releaseIrqRestore(lock_flags);
+    if (pid >= tasks.count()) return false;
+    const lock_flags = slots.at(pid).lock.acquireIrqSave();
+    defer slots.at(pid).lock.releaseIrqRestore(lock_flags);
     auditBracketEnter(pid);
     defer auditBracketExit(pid);
     const pcb = &process.procs[pid];
@@ -1087,7 +1081,7 @@ fn transition(pid: usize, from: ?State, new_state: State, ra: usize) bool {
 fn cpuBusy(cpu_id: u8) bool {
     if (cpu_id >= smp.MAX_CPUS) return false;
     const cur = smp.peekCurrentPid(cpu_id) orelse return false;
-    return cur < MAX_PROCS and !process.procs[cur].is_idle;
+    return !process.procs[cur].is_idle;
 }
 
 /// The ticks task `pcb` has been on a CPU: counted as it comes off one and
@@ -1097,17 +1091,31 @@ pub fn cpuTicksOf(pcb: *const PCB) u64 {
     return @atomicLoad(u64, &pcb.acct_run_ticks, .monotonic);
 }
 
-/// A dying thread's ticks move to its lead under this, so a sum over the
-/// group counts each tick once.
+/// A dying thread's ticks move to its lead under this, and between two steps
+/// of the lead's fold_seq, so a sum over the group counts each tick once.
 var cpu_fold_lock: SpinLock = .{};
 
 /// CPU ticks of the whole group `tgid`: its threads' and those of the
 /// threads that ended.
-pub fn groupCpuTicks(tgid: u8) u64 {
+pub fn groupCpuTicks(tgid: tasks.Pid) u64 {
+    const seq = &process.procs[tgid].fold_seq;
+    for (0..8) |_| {
+        const before = @atomicLoad(u32, seq, .seq_cst);
+        if (before & 1 != 0) continue;
+        const sum = sumTicks(tgid);
+        if (@atomicLoad(u32, seq, .seq_cst) == before) return sum;
+    }
+    // Threads end all the time: they wait for once.
     const flags = cpu_fold_lock.acquireIrqSave();
     defer cpu_fold_lock.releaseIrqRestore(flags);
-    var sum = process.procs[tgid].ended_run_ticks;
-    for (&process.procs) |*p| {
+    return sumTicks(tgid);
+}
+
+fn sumTicks(tgid: tasks.Pid) u64 {
+    var sum = @atomicLoad(u64, &process.procs[tgid].ended_run_ticks, .monotonic);
+    var it = task_lists.groups.at(tgid).members();
+    while (it.next()) |i| {
+        const p = &process.procs[i];
         if (p.state == .unused or p.state == .loading or p.tgid != tgid) continue;
         sum += cpuTicksOf(p);
     }
@@ -1118,13 +1126,16 @@ pub fn groupCpuTicks(tgid: u8) u64 {
 /// The caller has it off its CPU, or is the thread itself with interrupts
 /// off, so nothing accounts for it meanwhile; the slice start goes out of
 /// reach so the state change still to come adds nothing after the move.
-pub fn foldCpuTicks(pid: usize, tgid: u8) void {
+pub fn foldCpuTicks(pid: usize, tgid: tasks.Pid) void {
     const flags = cpu_fold_lock.acquireIrqSave();
     defer cpu_fold_lock.releaseIrqRestore(flags);
     const t = &process.procs[pid];
     t.slice_start_tick = std.math.maxInt(u64);
-    process.procs[tgid].ended_run_ticks += t.acct_run_ticks;
+    const lead = &process.procs[tgid];
+    _ = @atomicRmw(u32, &lead.fold_seq, .Add, 1, .seq_cst);
+    @atomicStore(u64, &lead.ended_run_ticks, lead.ended_run_ticks + t.acct_run_ticks, .monotonic);
     @atomicStore(u64, &t.acct_run_ticks, 0, .monotonic);
+    _ = @atomicRmw(u32, &lead.fold_seq, .Add, 1, .seq_cst);
 }
 
 /// CFS: bump current.vruntime by ticks consumed since slice start, and
@@ -1198,7 +1209,6 @@ fn accountRunningTick(pid: usize, commit_slice_start: bool) void {
 pub fn checkPreempt() void {
     const cpu = smp.myCpu();
     const cur = cpu.current_pid orelse return;
-    if (cur >= MAX_PROCS) return;
     const pcb = &process.procs[cur];
     if (pcb.is_idle) return;
     if (pcb.state != .running) return;
@@ -1216,7 +1226,7 @@ pub fn checkPreempt() void {
 /// "any reason to reschedule NOW" — kill, wake, or future events.)
 fn maybePreemptOnWake(pid: usize) void {
     const pcb = &process.procs[pid];
-    if (pcb.is_idle) return;
+    if (pcb.is_idle or @atomicLoad(bool, &pcb.job_stopped, .monotonic)) return;
     const target_cpu_id = pcb.assigned_cpu;
     if (target_cpu_id == 0xFF) return;
     if (target_cpu_id >= smp.MAX_CPUS) return;
@@ -1264,7 +1274,7 @@ fn idlePollingSees(cpu_id: u8) bool {
     asm volatile ("mfence" ::: .{ .memory = true });
     if (!idle_polling[cpu_id].load(.seq_cst)) return false;
     const cur = smp.peekCurrentPid(cpu_id) orelse return false;
-    return cur < MAX_PROCS and process.procs[cur].is_idle;
+    return process.procs[cur].is_idle;
 }
 
 /// The idle task, before it halts: spin up to IDLE_POLL_US on this CPU's
@@ -1311,7 +1321,6 @@ const WAKEUP_GRANULARITY: u64 = VRUNTIME_SCALE;
 /// Unlocked reads: a stale value costs a needless IPI or one tick of
 /// latency, never correctness.
 fn wakeupPreempts(pid: usize, cur: usize) bool {
-    if (cur >= MAX_PROCS) return false;
     // Still current there: it blocked and that CPU is mid-switch, past its
     // pick. Kick it, or the wakee waits out whatever it picked instead.
     if (cur == pid) return true;
@@ -1351,25 +1360,24 @@ pub fn takeLocalWakePreempt() bool {
 /// Per CPU: a task that tore itself down (lifecycle.tearDownTask) and is
 /// still on its kstack until its final schedule() switches away. That
 /// switch clears its on_cpu, and allocSlot does not reuse the slot before.
-var dying_pid: [smp.MAX_CPUS]u8 = .{0xFF} ** smp.MAX_CPUS;
+var dying_pid: [smp.MAX_CPUS]tasks.Pid = @splat(tasks.NO_PID);
 
 pub fn noteDying(pid: usize) void {
-    if (pid >= MAX_PROCS) return;
     dying_pid[smp.myCpu().cpu_id] = @intCast(pid);
 }
 
-fn takeDying(cpu_id: u8) ?u8 {
+fn takeDying(cpu_id: u8) ?tasks.Pid {
     if (cpu_id >= smp.MAX_CPUS) return null;
     const d = dying_pid[cpu_id];
-    if (d == 0xFF) return null;
-    dying_pid[cpu_id] = 0xFF;
+    if (d == tasks.NO_PID) return null;
+    dying_pid[cpu_id] = tasks.NO_PID;
     return d;
 }
 
 /// wakeupPreempts against this CPU's current task, for a device IRQ that
 /// just woke `pid`: true = let its dynirq epilogue schedule.
 pub fn wakeupPreemptsLocal(pid: usize) bool {
-    if (pid >= MAX_PROCS) return false;
+    if (pid >= tasks.count()) return false;
     const cpu = smp.myCpu();
     if (process.procs[pid].assigned_cpu != cpu.cpu_id) return false;
     const cur = cpu.current_pid orelse return false;
@@ -1387,7 +1395,7 @@ pub fn wakeupPreemptsLocal(pid: usize) bool {
 /// remote-CPU guard but unconditional (no priority gate — resume always wants
 /// the task reconsidered).
 pub fn kickReschedule(pid: usize) void {
-    if (pid >= MAX_PROCS) return;
+    if (pid >= tasks.count()) return;
     const target_cpu_id = process.procs[pid].assigned_cpu;
     if (target_cpu_id >= smp.MAX_CPUS) return;
     if (target_cpu_id == smp.myCpu().cpu_id) return; // same-cpu: local schedule picks it
@@ -1416,7 +1424,7 @@ fn rqOnLeaveReady(pid: usize) void {
 ///       rq. This one is FP-prone — setState's state CAS happens BEFORE
 ///       rqEnter (deliberate ordering documented at setState — chosen to
 ///       avoid the *reverse* "in rq but not .ready" class). The per-pid
-///       `setstate_in_flight[pid]` bracket counter is set BEFORE the CAS
+///       bracket counter (Slot.in_flight) is set BEFORE the CAS
 ///       and cleared AFTER the rq op; the cross-check skips bracketed
 ///       pids, structurally eliminating the FP. (Caught 2026-05-19 once
 ///       the pcb-invariant FP was suppressed and the rq drift became
@@ -1443,28 +1451,31 @@ pub fn rqAudit() void {
     rqAuditFull();
 }
 
-/// Slow walk that names the drifting pid(s). Skips any pid whose
-/// `setstate_in_flight` counter is non-zero — that pid is mid-setState
+/// Where rqAuditFull goes on.
+var audit_cursor: std.atomic.Value(usize) = .init(0);
+
+/// Slow walk that names the drifting pid(s), AUDIT_SLOTS at a time. Skips any
+/// pid whose Slot.in_flight counter is non-zero — that pid is mid-setState
 /// on another CPU and the state-byte ↔ rq-membership cross-check would
 /// fire spuriously inside the CAS-to-rqEnter window. The bracket is set
 /// at the top of setState and cleared at the bottom; on no-CPU-in-flight
-/// the cross-check is structurally consistent. `setstate_gen` covers a
+/// the cross-check is structurally consistent. `Slot.gen` covers a
 /// bracket that opens and closes between the reads.
 fn rqAuditFull() void {
-    var p: usize = 0;
-    while (p < MAX_PROCS) : (p += 1) {
+    const n = tasks.count();
+    const from = audit_cursor.fetchAdd(AUDIT_SLOTS, .monotonic) % n;
+    for (0..@min(n, AUDIT_SLOTS)) |k| {
+        const p = (from + k) % n;
         if (process.procs[p].is_idle) continue;
-        const gen = @atomicLoad(u32, &setstate_gen[p], .acquire);
-        if (@atomicLoad(u8, &setstate_in_flight[p], .acquire) > 0) continue;
+        const gen = @atomicLoad(u32, &slots.at(p).gen, .acquire);
+        if (@atomicLoad(u16, &slots.at(p).in_flight, .acquire) > 0) continue;
         const s = @atomicLoad(u8, @as(*const u8, @ptrCast(&process.procs[p].state)), .acquire);
         const want_in_rq = (s == @intFromEnum(State.ready));
         const cpu_idx = process.procs[p].assigned_cpu;
         const cpu_ok = cpu_idx < smp.MAX_CPUS;
         var in_rq = cpu_ok and smp.cpus[cpu_idx].runqueue.contains(@intCast(p));
         if (want_in_rq == in_rq) continue;
-        // The unlocked scan races a remove of another pid from that queue,
-        // which drops the count before it shifts the tail down: settle it
-        // under the lock.
+        // Settle it under the lock.
         if (cpu_ok) {
             const rq = &smp.cpus[cpu_idx].runqueue;
             const f = rq.lock.acquireIrqSave();
@@ -1474,8 +1485,8 @@ fn rqAuditFull() void {
         if (want_in_rq == in_rq) continue;
         // Re-check bracket after the in_rq load: a setState may have started
         // between our skip-check and the in_rq read, or run whole.
-        if (@atomicLoad(u8, &setstate_in_flight[p], .acquire) > 0) continue;
-        if (@atomicLoad(u32, &setstate_gen[p], .acquire) != gen) continue;
+        if (@atomicLoad(u16, &slots.at(p).in_flight, .acquire) > 0) continue;
+        if (@atomicLoad(u32, &slots.at(p).gen, .acquire) != gen) continue;
         debug.klog(
             "[rq-audit] pid={d} state={d} assigned_cpu={d} in_rq={any} want={any}\n",
             .{ p, s, cpu_idx, in_rq, want_in_rq },
@@ -1500,8 +1511,6 @@ pub fn enterFirstTask(desktop_entry: usize) noreturn {
 
     // BSP idle (legacy `idle_pid` global also set).
     process.createIdleProcess();
-    // Desktop needs a 64 KB kstack — its init+render path was sized for
-    // the 32 KB boot stack and overflows the 16 KB pool slot.
     const desktop_pid = process.createKernelTask(desktop_entry, "desktop", 0, .interactive, 32 * 1024) orelse {
         @panic("enterFirstTask: failed to create desktop kernel task");
     };
@@ -1577,21 +1586,22 @@ fn heldByOtherCpu(pid: usize, my_id: u8) bool {
 /// Picks refused at the claim because the task had been elsewhere since.
 var stale_picks: u32 = 0;
 
-/// Linear scan of a single priority queue picking the pid with the
-/// smallest `vruntime`, skipping any that are doomed (exit_requested),
-/// blocked (wait_kind != .none), or match `exclude_pid`. Returns null
-/// if the queue has no eligible pid.
-///
-/// Ties broken by FIFO position (smaller index = earlier-enqueued).
-/// O(N) where N <= MAX_PROCS per queue — fine without an rb-tree.
-fn pickMinVruntime(q: *const runqueue.PriQueue, exclude_pid: ?u8) ?u8 {
-    var best: ?u8 = null;
-    var best_vr: u64 = std.math.maxInt(u64);
+/// The pid of a priority queue with the smallest `vruntime`, the first to
+/// come among equals, skipping any that are doomed (exit_requested), blocked
+/// (wait_kind != .none), or match `exclude_pid`. Returns null if the queue
+/// has no eligible pid. The queue is in that order; those skipped are few.
+/// Under rq.lock.
+fn pickMinVruntime(rq: *runqueue.Rq, q: *runqueue.PriQueue, exclude_pid: ?tasks.Pid) ?tasks.Pid {
     const my_id = smp.myCpu().cpu_id;
-    var i: u8 = 0;
-    while (i < q.count) : (i += 1) {
-        const pid: u8 = q.pids[i];
-        if (pid >= MAX_PROCS) continue;
+    var at = q.first();
+    while (at) |pid| {
+        at = q.after(pid);
+        // Job-control stopped (SIGSTOP/SIGTSTP) while it was queued. It sits
+        // aside until SIGCONT/SIGKILL (unstop); no other path leads to a CPU.
+        if (@atomicLoad(bool, &process.procs[pid].job_stopped, .acquire)) {
+            setAside(rq, q, pid);
+            continue;
+        }
         if (exclude_pid) |xp| if (pid == xp) continue;
         if (process.doomed(pid)) continue;
         // Cross-CPU dispatch gate: on_cpu ⇒ the pid's context save hasn't
@@ -1618,18 +1628,9 @@ fn pickMinVruntime(q: *const runqueue.PriQueue, exclude_pid: ?u8) ?u8 {
         // .release under the waiter's setstate lock, which this picker
         // does NOT hold (it holds rq.lock). Matches waitsOn's discipline.
         if (@atomicLoad(u8, @as(*const u8, @ptrCast(&process.procs[pid].wait_kind)), .acquire) != @intFromEnum(WaitKind.none)) continue;
-        // Job-control stopped (SIGSTOP/SIGTSTP): skip so it consumes no CPU.
-        // It sits .ready in the rq until SIGCONT/SIGKILL clears the flag (see
-        // signals.stopForJobControl / send()); this is the single dispatch
-        // chokepoint that realizes "stopped" — there is no other path to CPU.
-        if (@atomicLoad(bool, &process.procs[pid].job_stopped, .acquire)) continue;
-        const vr = process.procs[pid].vruntime;
-        if (best == null or vr < best_vr) {
-            best = pid;
-            best_vr = vr;
-        }
+        return pid;
     }
-    return best;
+    return null;
 }
 
 /// Pick the next runnable PCB from THIS CPU's per-CPU runqueue, in
@@ -1654,7 +1655,7 @@ fn pickMinVruntime(q: *const runqueue.PriQueue, exclude_pid: ?u8) ?u8 {
 ///
 /// CPU affinity is structural: a pid is in rq[pid.assigned_cpu] only.
 /// No two-pass affinity scan; no idle filter (idles aren't enqueued).
-pub fn pickNext(exclude_pid: ?u8) ?usize {
+pub fn pickNext(exclude_pid: ?tasks.Pid) ?usize {
     smp.verifyEndCanary();
     @import("../debug/iretq_canary.zig").check(@src());
 
@@ -1677,12 +1678,10 @@ pub fn pickNext(exclude_pid: ?u8) ?usize {
     const rq = &cpu.runqueue;
     // M5: hold rq.lock across the pickMinVruntime walks. A peer CPU's
     // setState→rqEnter (waking a pid whose assigned_cpu = this cpu) can
-    // mutate q.pids[]/q.count concurrently with our scan; without the
-    // lock, q.count shifts under us and pickMinVruntime indexes past
-    // the new count or reads a pid that was just shifted out.
+    // change the queue under us.
     const f = rq.lock.acquireIrqSave();
     defer rq.lock.releaseIrqRestore(f);
-    const queues = [_]*const runqueue.PriQueue{
+    const queues = [_]*runqueue.PriQueue{
         &rq.interactive,
         &rq.normal,
         &rq.background,
@@ -1692,14 +1691,14 @@ pub fn pickNext(exclude_pid: ?u8) ?usize {
     // bands highest-priority-first. Excludes exclude_pid in this pass.
     if (exclude_pid) |_| {
         for (queues) |q| {
-            if (pickMinVruntime(q, exclude_pid)) |pid| return pid;
+            if (pickMinVruntime(rq, q, exclude_pid)) |pid| return pid;
         }
     }
 
     // Phase B: no other candidate — accept exclude_pid (or scan when no
     // exclusion was specified).
     for (queues) |q| {
-        if (pickMinVruntime(q, null)) |pid| return pid;
+        if (pickMinVruntime(rq, q, null)) |pid| return pid;
     }
 
     // Fallback: this CPU's own idle PCB.
@@ -1856,7 +1855,7 @@ pub fn schedule() void {
     // task is about to be replaced). Picked here rather than later so we
     // capture even early-bail paths.
     {
-        const cur_now: u64 = if (smp.currentPid()) |p| @intCast(p) else 0xFF;
+        const cur_now: u64 = if (smp.currentPid()) |p| p else tasks.NO_PID;
         @import("../debug/breadcrumb.zig").stamp(.schedule_enter, cur_now);
     }
 
@@ -1872,8 +1871,7 @@ pub fn schedule() void {
     // the intended rate depending on which writes survived).
     const counter_after = @atomicRmw(u32, &sched_audit_counter, .Add, 1, .monotonic) +% 1;
     // Every 1024 schedules (~0.4 s at the observed 2800/s rate). Was every
-    // 64 (~44/s) but the audit does an O(MAX_PROCS²) walk and runs at consumer
-    // rate at idle — wasted cycles on a hot path. The audit catches drift
+    // 64 (~44/s): wasted cycles on a hot path. The audit catches drift
     // bugs over wall-clock seconds, not over micro-windows, so a coarser
     // cadence is structurally fine.
     if (counter_after & 0x3FF == 0) rqAudit();
@@ -2022,7 +2020,7 @@ pub fn schedule() void {
     // go to the back of the line for a whole quantum.
     const for_wake = wake_preempt_pick[cpu.cpu_id];
     wake_preempt_pick[cpu.cpu_id] = false;
-    const exclude: ?u8 = if (demoted_running_to_ready and !for_wake) @intCast(cpu.current_pid.?) else null;
+    const exclude: ?tasks.Pid = if (demoted_running_to_ready and !for_wake) @intCast(cpu.current_pid.?) else null;
     // Mode-A diagnostic: count re-picks so the wedge autopsy can SEE a
     // claim-loop livelock. Published to a per-CPU slot only once we re-pick
     // (loop_iters > 1) so the common single-pass dispatch pays nothing extra.
@@ -2056,7 +2054,7 @@ pub fn schedule() void {
         // it — cand ends up .running AND in rq, and any subsequent
         // .running→.sleeping skips rqLeave (was_ready=false), pinning
         // cand in rq as .sleeping forever. Caught 2026-05-19 by audit.
-        const ss_flags = setstate_locks[cand].acquireIrqSave();
+        const ss_flags = slots.at(cand).lock.acquireIrqSave();
         // The pick is some time old: rq.lock was let go, and a host pause here
         // lasts milliseconds. Another CPU may have taken the task over, run it
         // and had it woken again, so that it is .ready as it was, but on that
@@ -2064,7 +2062,7 @@ pub fn schedule() void {
         // CAS below can't tell. Under this lock neither changes: the state
         // is written and the task is moved between queues only with it held.
         if (process.procs[cand].assigned_cpu != cpu.cpu_id or heldByOtherCpu(cand, cpu.cpu_id)) {
-            setstate_locks[cand].releaseIrqRestore(ss_flags);
+            slots.at(cand).lock.releaseIrqRestore(ss_flags);
             const n = @atomicRmw(u32, &stale_picks, .Add, 1, .monotonic) + 1;
             if (n & (n - 1) == 0) debug.klog("[sched] pid={d} was elsewhere since cpu{d} picked it, picked again ({d} so far)\n", .{ cand, cpu.cpu_id, n });
             continue;
@@ -2094,7 +2092,7 @@ pub fn schedule() void {
         if (prev == null) {
             // CAS atomically claimed cand — sync the rq view (cand was
             // .ready, now .running, so it must leave its assigned_cpu's
-            // rq). Holding setstate_locks[cand] across CAS + rqLeave
+            // rq). Holding the slot's lock across CAS + rqLeave
             // closes the dispatch / wake race documented above.
             // Per-PID activity ring: this is the OTHER state-byte writer
             // (not via setState). Without this stamp, the autopsy ring
@@ -2108,14 +2106,14 @@ pub fn schedule() void {
             // above (skipped) — but accountRunningTick guards on is_idle.
             process.procs[cand].slice_start_tick = process.tick_count;
             @import("../debug/kdbg.zig").schedEvent(.dispatch, @intCast(cand), ready_val, running_val, 0);
-            setstate_locks[cand].releaseIrqRestore(ss_flags);
+            slots.at(cand).lock.releaseIrqRestore(ss_flags);
             break :blk cand;
         }
         // CAS failed — another CPU claimed cand first. Clear the bracket
         // so a subsequent pcb_invariants scan doesn't ghost-skip cand on
         // an unrelated future running state.
         cpu.dispatching_in_pid = 0xFFFF;
-        setstate_locks[cand].releaseIrqRestore(ss_flags);
+        slots.at(cand).lock.releaseIrqRestore(ss_flags);
         // CAS failed — another CPU got it first. Try again.
     };
 
@@ -2183,15 +2181,14 @@ pub fn schedule() void {
         gdt.setTssRsp0(next, process.procs[next].kernel_stack_top);
         loadTaskRegisters(next);
 
-        // First-occurrence-per-(CPU,PID) trace — confirms which CPU
-        // eventually dispatches each PID. Helps catch "PID never
-        // scheduled" bugs.
+        // First-occurrence-per-(CPU,PID) trace, for the first slots —
+        // confirms which CPU eventually dispatches each PID. Helps catch
+        // "PID never scheduled" bugs.
         {
             const trace_dbg = struct {
-                var seen: [@import("../cpu/smp.zig").MAX_CPUS][MAX_PROCS]bool =
-                    [_][MAX_PROCS]bool{[_]bool{false} ** MAX_PROCS} ** @import("../cpu/smp.zig").MAX_CPUS;
+                var seen: [smp.MAX_CPUS][128]bool = @splat(@splat(false));
             };
-            if (cpu.cpu_id < @import("../cpu/smp.zig").MAX_CPUS and !trace_dbg.seen[cpu.cpu_id][next]) {
+            if (next < trace_dbg.seen[0].len and !trace_dbg.seen[cpu.cpu_id][next]) {
                 trace_dbg.seen[cpu.cpu_id][next] = true;
                 debug.klog("[sched] cpu{d} -> PID={d}\n", .{ cpu.cpu_id, next });
             }
@@ -2233,8 +2230,8 @@ pub fn schedule() void {
         // qword (just above the guard page) — the class config.zig's 64 KB
         // bump was chasing. Check the OUTGOING task (caught in the act at
         // switch-out) and the INCOMING one (integrity before we resume it).
-        // Self-gates to pool-backed, properly-created pids → no false
-        // positives; compiles out when STACK_CANARY_ENABLE is false.
+        // Self-gates to properly-created pids → no false positives; compiles
+        // out when STACK_CANARY_ENABLE is false.
         if (process.STACK_CANARY_ENABLE) {
             var bad_pid: ?usize = null;
             var which: []const u8 = "incoming";
@@ -2249,7 +2246,7 @@ pub fn schedule() void {
             }
             if (bad_pid) |b| {
                 debug.klog("\n[stack-canary] !!! pid={d} ({s}) base-of-kstack canary CORRUPTED — deep overflow or wild write !!!\n", .{ b, which });
-                const cbase = @intFromPtr(&process.kstack_pool[b]) + config.KSTACK_GUARD_SIZE;
+                const cbase = tasks.stackTop(b) - config.KSTACK_SIZE;
                 debug.klog("[stack-canary]   canary @ 0x{X:0>16} = 0x{X:0>16}  (expected 0x{X:0>16})\n", .{
                     cbase, @as(*const u64, @ptrFromInt(cbase)).*, process.stackCanaryValue(b),
                 });
@@ -2284,7 +2281,7 @@ pub fn schedule() void {
         {
             const kstop = process.procs[next].kernel_stack_top;
             const rip_slot = next_kesp +% SAVED_RIP_OFF;
-            if (rip_slot + 8 <= kstop and rip_slot >= kstop -% (4 * @import("../config.zig").KSTACK_SIZE)) {
+            if (rip_slot + 8 <= kstop and rip_slot >= kstop -% (config.KSTACK_SIZE)) {
                 const saved_rip = @as(*const u64, @ptrFromInt(rip_slot)).*;
                 // Plausibility: saved RIP from switchTo's ret must be in
                 // kernel .text — either inside the image proper, OR the
@@ -2313,7 +2310,7 @@ pub fn schedule() void {
                     debug.klog("[sched-rip-guard]   kernel_esp     = 0x{X:0>16}\n", .{next_kesp});
                     debug.klog("[sched-rip-guard]   kstack_top     = 0x{X:0>16}\n", .{kstop});
                     debug.klog("[sched-rip-guard]   expected_top   = 0x{X:0>16}\n", .{
-                        @atomicLoad(usize, &process.expected_kstack_tops[next], .acquire),
+                        @atomicLoad(usize, process.expected_kstack_tops.at(next), .acquire),
                     });
                     debug.klog("[sched-rip-guard]   state          = {s}\n", .{@tagName(process.procs[next].state)});
                     const cur_pid: i32 = if (cpu.current_pid) |c| @intCast(c) else -1;
@@ -2324,9 +2321,9 @@ pub fn schedule() void {
                     // whether the bug is "kesp value changed" or "kesp+48
                     // memory got overwritten after save".
                     const st = @import("../debug/save_trace.zig");
-                    const saved_kesp = st.last_save_kesp[next];
-                    const saved_plus48_then = st.last_save_plus48[next];
-                    const saved_tsc = st.last_save_tsc[next];
+                    const saved_kesp = st.last_save.at(next).kesp;
+                    const saved_plus48_then = st.last_save.at(next).plus48;
+                    const saved_tsc = st.last_save.at(next).tsc;
                     const now_tsc: u64 = asm volatile (
                         "rdtsc\n\tshlq $32, %%rdx\n\torq %%rdx, %%rax"
                         : [r] "={rax}" (-> u64),
@@ -2359,7 +2356,7 @@ pub fn schedule() void {
                     // Scan the full kstack body to tell "task never ran"
                     // (all zero) vs "task ran but kesp now points at unused
                     // zeros" (top region has data, bottom is zero).
-                    const ktop_qwords: usize = (kstop - (kstop -% (4 * @import("../config.zig").KSTACK_SIZE))) / 8;
+                    const ktop_qwords: usize = (kstop - (kstop -% (config.KSTACK_SIZE))) / 8;
                     var nonzero_count: usize = 0;
                     var first_nonzero_off: usize = 0xFFFFFFFFFFFFFFFF;
                     var last_nonzero_off: usize = 0;
@@ -2427,9 +2424,9 @@ pub fn schedule() void {
                 debug.klog("\n[sched-rip-guard] !!! pid={d} kernel_esp outside valid dispatch window — cannot validate saved RIP !!!\n", .{next});
                 debug.klog("[sched-rip-guard]   kernel_esp   = 0x{X:0>16}\n", .{next_kesp});
                 debug.klog("[sched-rip-guard]   kstack_top   = 0x{X:0>16}\n", .{kstop});
-                debug.klog("[sched-rip-guard]   rip_slot     = 0x{X:0>16}  (need within [top-0x{X}, top-8])\n", .{ rip_slot, 4 * @import("../config.zig").KSTACK_SIZE });
+                debug.klog("[sched-rip-guard]   rip_slot     = 0x{X:0>16}  (need within [top-0x{X}, top-8])\n", .{ rip_slot, config.KSTACK_SIZE });
                 debug.klog("[sched-rip-guard]   expected_top = 0x{X:0>16}\n", .{
-                    @atomicLoad(usize, &process.expected_kstack_tops[next], .acquire),
+                    @atomicLoad(usize, process.expected_kstack_tops.at(next), .acquire),
                 });
                 debug.klog("[sched-rip-guard]   state        = {s}\n", .{@tagName(process.procs[next].state)});
                 const from_pid_w: i32 = if (cpu.current_pid) |c| @intCast(c) else -1;
@@ -2450,7 +2447,7 @@ pub fn schedule() void {
         // a pid's kernel_esp, and only inside its own (single-threaded
         // wrt itself) schedule call. KASAN/iretq_canary/stack_alias
         // tripwires still catch wild writes from anywhere else.
-        const from_pid_a: u8 = if (cpu.current_pid) |c| @intCast(c) else 0xFE; // 0xFE = dying task
+        const from_pid_a: tasks.Pid = if (cpu.current_pid) |c| @intCast(c) else tasks.NO_PID; // NO_PID = dying task
         @import("../debug/pid_trace.zig").setCurrentPid(cpu, next);
         // Tickless: a non-idle `next` never starts on a stretched one-shot —
         // the structural guarantee behind "stretched ⇒ idle current"
@@ -2505,7 +2502,7 @@ pub fn schedule() void {
         {
             const rip_slot_l = next_kesp +% 48;
             const kstop_l = process.procs[next].kernel_stack_top;
-            if (rip_slot_l + 8 <= kstop_l and rip_slot_l >= kstop_l -% (4 * @import("../config.zig").KSTACK_SIZE)) {
+            if (rip_slot_l + 8 <= kstop_l and rip_slot_l >= kstop_l -% (config.KSTACK_SIZE)) {
                 const rip_l = @as(*const u64, @ptrFromInt(rip_slot_l)).*;
                 if (rip_l < memmap.KERNEL_VIRT_BASE or rip_l >= memmap.kernelEnd()) {
                     const st = @import("../debug/save_trace.zig");
@@ -2515,11 +2512,11 @@ pub fn schedule() void {
                         :: .{ .rdx = true });
                     debug.klog("\n[sched-rip-LATE] !!! pid={d} saved RIP went WILD between guard and switchTo: 0x{X:0>16} (CAUGHT POST-GUARD = TOCTOU on restore frame) !!!\n", .{ next, rip_l });
                     debug.klog("[sched-rip-LATE]   kernel_esp = 0x{X:0>16}  from_pid = {d}  cpu = {d}\n", .{ next_kesp, from_pid_a, cpu.cpu_id });
-                    debug.klog("[sched-rip-LATE]   last_save kesp = 0x{X:0>16}  last_save +48 = 0x{X:0>16}\n", .{ st.last_save_kesp[next], st.last_save_plus48[next] });
-                    debug.klog("[sched-rip-LATE]   save tsc = 0x{X:0>12}  now = 0x{X:0>12}  delta = {d} cyc\n", .{ st.last_save_tsc[next], now_tsc, now_tsc -% st.last_save_tsc[next] });
-                    if (st.last_save_kesp[next] != next_kesp) {
+                    debug.klog("[sched-rip-LATE]   last_save kesp = 0x{X:0>16}  last_save +48 = 0x{X:0>16}\n", .{ st.last_save.at(next).kesp, st.last_save.at(next).plus48 });
+                    debug.klog("[sched-rip-LATE]   save tsc = 0x{X:0>12}  now = 0x{X:0>12}  delta = {d} cyc\n", .{ st.last_save.at(next).tsc, now_tsc, now_tsc -% st.last_save.at(next).tsc });
+                    if (st.last_save.at(next).kesp != next_kesp) {
                         debug.klog("[sched-rip-LATE]   *** PCB.kernel_esp DIFFERS from last save (changed by a non-switchTo writer) ***\n", .{});
-                    } else if (st.last_save_plus48[next] != rip_l) {
+                    } else if (st.last_save.at(next).plus48 != rip_l) {
                         debug.klog("[sched-rip-LATE]   *** kesp+48 OVERWRITTEN since save — a racing writer hit this frame ***\n", .{});
                     } else {
                         debug.klog("[sched-rip-LATE]   *** save mirror MATCHES — frame was already wild at save time (missed by guard?) ***\n", .{});
@@ -2592,120 +2589,76 @@ pub fn reloadCurrentTaskRegisters() void {
     loadTaskRegisters(pid);
 }
 
-/// Lazy min-deadline caches for `wakeExpired` / `deliverDueAlarms`. Setters
-/// of `wake_tick` / `alarm_tick` must call the matching `register*Deadline`
-/// so the 100 Hz scan-skip fast-path can detect "nothing is due yet" and
-/// avoid walking MAX_PROCS PCBs. `maxInt` = no deadline pending.
+/// A tick deadline of task `pid` is set: `wake_tick` or, for `alarm`, its
+/// `alarm_tick`, stored in the PCB before this is called (deadlines.zig).
 ///
-/// Race tolerance: registrars only LOWER (never raise) the cached value via
-/// cmpxchgWeak loop, so a stale too-low value forces a no-op scan — harmless.
-/// wakeExpired/deliverDueAlarms recompute the new min from what actually
-/// remains after their scan and store it back, so the cache self-corrects
-/// every tick that crosses a deadline.
-pub var earliest_wake_tick: std.atomic.Value(u64) = std.atomic.Value(u64).init(std.math.maxInt(u64));
-pub var earliest_alarm_tick: std.atomic.Value(u64) = std.atomic.Value(u64).init(std.math.maxInt(u64));
-
-// Earliest pending hi-res (TSC-absolute) usleep deadline across all PCBs — the
-// min of every `.sleeping` PCB's `hires_wake_tsc`. `rearmTimerForCurrent` reads
-// it to clamp the one-shot to the soonest usleep due-time; `wakeHiresExpired`
-// gates its scan and recomputes it. hrtimer.NONE (maxInt) = nothing pending.
-pub var earliest_hires_tsc: std.atomic.Value(u64) = std.atomic.Value(u64).init(hrtimer.NONE);
-
-/// Lower the earliest-wake cache to `deadline`. CONTRACT for every
-/// registrar: store the deadline into the PCB (`wake_tick`, .release)
-/// BEFORE calling this. wakeExpired re-derives the cache from the PCB
-/// table with the cache parked at maxInt for the scan's duration, so a
-/// registration that compared against the expired pre-scan value (and
-/// was dropped here) is still seen by the scan through the PCB field —
-/// whatever state the pid is in at that instant (the scan reads every
-/// slot's wake_tick, sleeping or not).
-///
-/// Then the tickless kick: a deadline sooner than the fire the idle BSP
-/// has armed must not wait for that fire (up to 10 quanta) — see
-/// irq0.noteTickDeadline. Called unconditionally (cheap, two loads): a
-/// registration that did NOT lower the cache is covered by the earlier
-/// one that did, or by a pending scan of an expired value.
-pub fn registerWakeDeadline(deadline: u64) void {
+/// Then the tickless kick: a deadline sooner than the fire the idle BSP has
+/// armed must not wait for that fire (up to 10 quanta) — see
+/// irq0.noteTickDeadline.
+pub fn registerWakeDeadline(pid: usize, deadline: u64) void {
+    deadlines.arm(.wake, pid, deadline);
     registrarFence();
-    var cur = earliest_wake_tick.load(.monotonic);
-    while (deadline < cur) {
-        cur = earliest_wake_tick.cmpxchgWeak(cur, deadline, .release, .monotonic) orelse break;
-    }
     @import("../cpu/idt/irq0.zig").noteTickDeadline(deadline);
 }
 
-/// The registrar side of the scan protocol needs a full fence between the
-/// caller's PCB store and the cache load that follows. x86 TSO lets a store
-/// sit in the store buffer past the CPU's own later loads: without the
-/// fence an AP's `wake_tick = D` can still be invisible when the BSP — which
-/// has just swapped the cache to maxInt (a locked op, so ITS side is
-/// ordered) — reads that slot; and since D < (the expired cache value) is
-/// false, no locked cmpxchg happens on this side either. The walk misses D,
-/// the min-merge leaves maxInt, the sleeper has no waker. A seq_cst LOAD
-/// would not do (plain mov on x86); mfence does. One per registration.
+pub fn registerAlarmDeadline(pid: usize, deadline: u64) void {
+    deadlines.arm(.alarm, pid, deadline);
+    registrarFence();
+    @import("../cpu/idt/irq0.zig").noteTickDeadline(deadline);
+}
+
+/// The same for a usleep's absolute TSC deadline (`hires_wake_tsc`). The BSP
+/// brings its one-shot in for one due before its programmed fire, stretched
+/// or not (irq0.noteHiresDeadline).
+pub fn registerHiresWake(pid: usize, deadline: u64) void {
+    deadlines.arm(.hires, pid, deadline);
+    registrarFence();
+    @import("../cpu/idt/irq0.zig").noteHiresDeadline(deadline);
+}
+
+/// Between the store that makes a deadline the earliest and the look at what
+/// the BSP has armed: the BSP arms first and then looks at the earliest
+/// again, so one of the two sees the other. x86 would let the look pass the
+/// store.
 inline fn registrarFence() void {
     asm volatile ("mfence" ::: .{ .memory = true });
 }
 
-/// Register a hi-res usleep deadline (absolute TSC). CAS-min into the cache so
-/// the timer ISR's re-arm sees the soonest due-time. Mirrors
-/// registerWakeDeadline; the caller has already stored it in pcb.hires_wake_tsc.
-pub fn registerHiresWake(deadline: u64) void {
-    registrarFence(); // see registerWakeDeadline — same store-buffer window
-    var cur = earliest_hires_tsc.load(.monotonic);
-    while (deadline < cur) {
-        cur = earliest_hires_tsc.cmpxchgWeak(cur, deadline, .release, .monotonic) orelse break;
-    }
-    // The BSP brings its one-shot in for a usleep due before its programmed
-    // fire, stretched or not (irq0.noteHiresDeadline).
-    @import("../cpu/idt/irq0.zig").noteHiresDeadline(deadline);
-}
-
 /// Earliest pending hi-res deadline (absolute TSC), or hrtimer.NONE if none.
-/// Read by rearmTimerForCurrent on every timer re-arm — kept O(1) via the cache
-/// rather than rescanning the proc table each fire.
+/// Read by rearmTimerForCurrent on every timer re-arm.
 pub inline fn nextHiresTsc() u64 {
-    return earliest_hires_tsc.load(.acquire);
+    return deadlines.earliest(.hires);
 }
-
-pub fn registerAlarmDeadline(deadline: u64) void {
-    registrarFence(); // see registerWakeDeadline — same store-buffer window
-    var cur = earliest_alarm_tick.load(.monotonic);
-    while (deadline < cur) {
-        cur = earliest_alarm_tick.cmpxchgWeak(cur, deadline, .release, .monotonic) orelse break;
-    }
-    // Same registrar contract as registerWakeDeadline (alarm_tick is
-    // stored first; deliverDueAlarms reads every slot's alarm_tick).
-    @import("../cpu/idt/irq0.zig").noteTickDeadline(deadline);
+comptime {
+    if (hrtimer.NONE != deadlines.NEVER) @compileError("sched: no deadline is spelled two ways");
 }
 
 /// Does `cpu_id`'s run queue hold a task the picker would actually
 /// dispatch? The tickless predicate (irq0.rqHasWork). nr_runnable alone
-/// also counts job-control-stopped pids, which sit .ready in the queue
-/// until SIGCONT — an idle loop keyed on it spins at 100 % after one
-/// Ctrl-Z, and that CPU never stretches again (review B3). Walks the
-/// three bands under rq.lock: PriQueue.remove shrinks `count` before it
-/// compacts, so an unlocked reader can miss a live pid behind a
-/// stopped one and answer "nothing" over a runnable task — which on the
-/// arm path becomes a 10-quantum stretch over it (review SF5). Every
-/// rq.lock holder in the tree takes it IrqSave, so an IRQ0 / dynirq
-/// caller can never be the interrupted holder. Mirrors pickMinVruntime's
-/// PERMANENT skips (job_stopped, exit_requested) only; its transient gates
-/// (on_cpu, wait_kind) clear within µs — and the idle loop's dispatch-
-/// sequence guard bounds a false positive to one extra schedule().
+/// also counts pids stopped by job control since they were queued — an idle
+/// loop keyed on it spins at 100 % after one Ctrl-Z, and that CPU never
+/// stretches again (review B3). Walks the
+/// three bands under rq.lock. Every rq.lock holder in the tree takes it
+/// IrqSave, so an IRQ0 / dynirq caller can never be the interrupted holder.
+/// Mirrors pickMinVruntime's PERMANENT skips (job_stopped, exit_requested)
+/// only; its transient gates (on_cpu, wait_kind) clear within µs — and the
+/// idle loop's dispatch-sequence guard bounds a false positive to one extra
+/// schedule().
 pub fn rqHasDispatchable(cpu_id: u8) bool {
     if (cpu_id >= smp.MAX_CPUS) return false;
     const rq = &smp.cpus[cpu_id].runqueue;
     if (@atomicLoad(u16, &rq.nr_runnable, .monotonic) == 0) return false;
     const flags = rq.lock.acquireIrqSave();
     defer rq.lock.releaseIrqRestore(flags);
-    const bands = [_]*const runqueue.PriQueue{ &rq.interactive, &rq.normal, &rq.background };
+    const bands = [_]*runqueue.PriQueue{ &rq.interactive, &rq.normal, &rq.background };
     for (bands) |q| {
-        var i: u8 = 0;
-        while (i < q.count and i < q.pids.len) : (i += 1) {
-            const pid = q.pids[i];
-            if (pid >= MAX_PROCS) continue;
-            if (@atomicLoad(bool, &process.procs[pid].job_stopped, .acquire)) continue;
+        var at = q.first();
+        while (at) |pid| {
+            at = q.after(pid);
+            if (@atomicLoad(bool, &process.procs[pid].job_stopped, .acquire)) {
+                setAside(rq, q, pid);
+                continue;
+            }
             if (process.doomed(pid)) continue;
             return true;
         }
@@ -2723,200 +2676,67 @@ inline fn deadlineParked(kind: WaitKind) bool {
     return kind == .gpu_io or kind == .desktop or kind == .compositor or kind == .acpid or kind == .futex or kind == .poll or kind == .win_event or kind == .mutex;
 }
 
-/// Wake sleeping processes whose `sleep()` deadline has expired. Only
-/// considers processes with wait_kind == .none (those blocked via
-/// `sysSleep`) and the deadlineParked kinds — pipe/waitpid/etc.
-/// sleepers leave wait_kind set and must be woken by their respective
-/// explicit wake paths. Without the guard, every `.sleeping` PCB with the
-/// default wake_tick=0 would race to .ready on the very next tick, breaking
-/// blocking syscalls.
+/// Wake the tasks whose `wake_tick` has come: sleeps (wait_kind .none) and
+/// the waits deadlineParked names. From the BSP's timer.
 pub fn wakeExpired() void {
-    // Fast path: nothing is due yet. Was: full MAX_PROCS scan + 2 atomic loads
-    // per slot every tick. With the earliest cache + tick gating, idle ticks
-    // skip the scan entirely. ~6,400 PCB atomic loads/sec eliminated at idle.
-    if (process.tick_count < earliest_wake_tick.load(.acquire)) return;
-    // Re-derive from the PCB table. Park the cache at maxInt for the scan's
-    // duration: a registrar racing us then lowers from maxInt (kept by the
-    // min-merge at the end) instead of comparing against the expired value
-    // we are replacing. A registration that hit that expired value before
-    // the swap was dropped by registerWakeDeadline — but its wake_tick was
-    // stored first (the registrar contract), so the walk below sees it.
+    while (deadlines.popDue(.wake, process.tick_count)) |pid| endAtTick(pid);
+    auditSleepers();
+}
+
+/// Task `i` had an entry due in the queue of ticks: act on the deadline it
+/// has now.
+fn endAtTick(i: tasks.Pid) void {
+    const pcb = &process.procs[i];
+    const wt = @atomicLoad(u64, &pcb.wake_tick, .acquire);
+    if (wt == 0) return; // dropped since
+    if (process.tick_count < wt) {
+        // Another one, later.
+        deadlines.arm(.wake, i, wt);
+        return;
+    }
+    // Not asleep yet, or no longer. One on its way to sleep looks at its
+    // deadline once more after it is .sleeping (kernelSleepMs, blockOnDeadline).
+    if (pcb.state != .sleeping) return;
+    // A usleep, whose deadline is the other one (wakeHiresExpired).
+    if (@atomicLoad(u64, &pcb.hires_wake_tsc, .acquire) != 0) return;
+
+    // .gpu_io waiters set both wait_kind AND wake_tick as a safety net: the
+    // primary waker is virtio_gpu's MSI-X handler (wake()), but QEMU
+    // CVE-2024-3446 occasionally drops the notify. wake_tick guarantees the
+    // waiter re-runs and re-polls usedIdx after a bounded delay even if no
+    // IRQ arrives.
     //
-    // Until 2026-09-17 the store-back was "only lower", which can never
-    // raise the cache above the deadline that just expired: the first
-    // fired sleep left the cache in the past for the rest of the boot — a
-    // full scan every tick, and the BSP's tickless clamp (quantaUntil)
-    // permanently reading "due now", so the BSP never stretched a single
-    // quantum. (wakeHiresExpired had the healing store-back already.)
-    _ = earliest_wake_tick.swap(std.math.maxInt(u64), .acq_rel);
-    var new_earliest: u64 = std.math.maxInt(u64);
-    for (0..MAX_PROCS) |i| {
-        const pcb = &process.procs[i];
-        if (pcb.state != .sleeping) {
-            // Forward progress on this slot — clear any latched stuck
-            // state so the NEXT incident logs fresh.
-            stuck_last_seen_wait_kind[i] = null;
-            // A future wake_tick on a non-sleeping pid is a sleeper in
-            // flight (deadline stored, setState(.sleeping) not landed
-            // yet) or a one-shot left behind by an explicit wake().
-            // Tracking it costs one scan at that tick and closes the
-            // registered-but-not-yet-sleeping window for good — that is
-            // the race the old "only lower" store-back was written
-            // against (H5), solved here without pinning the cache.
-            const wt_nf = @atomicLoad(u64, &pcb.wake_tick, .acquire);
-            if (wt_nf > process.tick_count and wt_nf < new_earliest) new_earliest = wt_nf;
-            continue;
-        }
-        // Hi-res usleep sleepers carry hires_wake_tsc (not wake_tick) and are
-        // woken by wakeHiresExpired (#1006). Skip them here — otherwise their
-        // wait_kind==.none + wake_tick==0 shape trips the orphan-sleep
-        // diagnostic below.
-        if (@atomicLoad(u64, &pcb.hires_wake_tsc, .acquire) != 0) {
-            stuck_last_seen_wait_kind[i] = null;
-            continue;
-        }
-        const wt = @atomicLoad(u64, &pcb.wake_tick, .acquire);
-        // .gpu_io waiters set both wait_kind AND wake_tick as a safety
-        // net: the primary waker is virtio_gpu's MSI-X handler (wake()),
-        // but QEMU CVE-2024-3446 occasionally drops the
-        // notify. wake_tick guarantees the waiter re-runs and re-polls
-        // usedIdx after a bounded delay even if no IRQ arrives. We
-        // handle .gpu_io here (not in the .none branch) so the wake
-        // clears wait_kind back to .none on the same path as the IRQ
-        // wake — keeping a single "waiter resumed" code path.
-        //
-        // .desktop is deadline-woken on the same path: parkOrYield stores
-        // wake_tick (the pending self-wake, else the 1 s liveness
-        // backstop) before blocking, and the IRQ0 due-check retargets it
-        // to "now" when an input/wake source turns up mid-park. This
-        // branch is what makes both of those actually fire — it was
-        // MISSING until 2026-07-16, so the desktop's only real waker was
-        // the BSP idle loop after an input IRQ: freshly-launched windows
-        // and terminal output sat unrendered until the user moved the
-        // mouse, and the park backstop/self-wake deadlines were dead
-        // letters (animations/toasts survived only because the idle loop
-        // re-checked shouldResumeDesktop after every IRQ).
-        //
-        // .compositor parks the same way (gpu_compositor.parkUntilRender):
-        // requestRender's wake() is the real waker, wake_tick the backstop.
-        // .acpid too (main.parkAcpid): the SCI handler stamps wake_tick =
-        // now from the IRQ.
-        // A futex wait's timeout. Both steps are claims: since the reads
-        // above the waiter may have been woken and begun another wait, with
-        // its own deadline and word, and a futex waker counts only a wait it
-        // ended itself.
-        if (pcb.wait_kind == .futex and wt != 0 and process.tick_count >= wt) {
-            if (@cmpxchgStrong(u64, &pcb.wake_tick, wt, 0, .acq_rel, .monotonic) == null and claimFutexWait(pcb)) {
-                wakelat.hintWake(i, .parked);
-                _ = setStateFrom(i, .sleeping, .ready);
-            }
-            stuck_last_seen_wait_kind[i] = null;
-            continue;
-        }
-        // The other deadline parks, claimed the same way. A plain store and
-        // clearWait here could land on the waiter's next wait instead: zero
-        // a fresh deadline (a timed wait with no timeout left), or wipe the
-        // kind its waker scans for (.gpu_io leaves a due wake_tick behind
-        // when wake() ends it, so a mutex wait right after would match).
-        const parked_kind: WaitKind = @enumFromInt(@atomicLoad(u8, @as(*const u8, @ptrCast(&pcb.wait_kind)), .acquire));
-        if (deadlineParked(parked_kind) and wt != 0 and process.tick_count >= wt) {
-            if (@cmpxchgStrong(u64, &pcb.wake_tick, wt, 0, .acq_rel, .monotonic) == null and claimWait(pcb, parked_kind)) {
-                wakelat.hintWake(i, if (parked_kind == .gpu_io) .gpu_io else .parked);
-                _ = setStateFrom(i, .sleeping, .ready);
-            }
-            stuck_last_seen_wait_kind[i] = null;
-            continue;
-        }
-        if (pcb.wait_kind == .none and wt != 0 and process.tick_count >= wt) {
-            // ORDER MATTERS: clear wake_tick BEFORE setState. setState
-            // routes through rqEnter — once the pid is in the rq, an AP
-            // (or this CPU on its next schedule()) can pick it, dispatch
-            // it, run it, and call sysSleep AGAIN (fresh wake_tick) all
-            // before our `wake_tick = 0` line if it came after setState.
-            // That clobbers the fresh wake_tick to 0 → orphan sleep on
-            // the NEXT block. Reproduced as "shell freezes after a few
-            // keystrokes" — shell wakes from sysSleep, runs briefly,
-            // calls pipe.read → blockOn, then wakeExpired's stale
-            // wake_tick=0 store hits AFTER the new sleep. Clearing
-            // wake_tick first means the worst-case race re-wakes us on
-            // the next tick (we'd be sleeping with wake_tick=0 briefly,
-            // skipped by wakeExpired guard, but the fresh sysSleep would
-            // overwrite it before any harm). A cmpxchg, not a store: a
-            // sleeper that rolled back and re-armed since the read above
-            // keeps its new deadline (a plain 0 would park it for good).
-            if (@cmpxchgStrong(u64, &pcb.wake_tick, wt, 0, .acq_rel, .monotonic) != null) continue;
-            wakelat.hintWake(i, .tick);
-            // From .sleeping only: an already-due sleep rolls itself back
-            // to .running (kernelSleepMs, sysSleep).
-            _ = setStateFrom(i, .sleeping, .ready);
-            stuck_last_seen_wait_kind[i] = null;
-            continue;
-        }
-        // Sleeper remains parked. If it has a future deadline this function
-        // would honor (a deadlineParked kind or .none, with wt > now), track
-        // it for the post-scan earliest_wake_tick store. Other wait kinds
-        // are woken by explicit paths and their wake_tick (if any) is
-        // informational only.
-        if ((deadlineParked(pcb.wait_kind) or pcb.wait_kind == .none) and wt > process.tick_count and wt < new_earliest) {
-            new_earliest = wt;
-        }
-        // Diagnostic — pid is sleeping but neither wake path fires. Three cases:
-        //   (a) wait_kind=.none AND wake_tick=0  : orphan sleep (no waker)
-        //   (b) wait_kind=.none AND wake_tick>now : sleep still pending
-        //   (c) wait_kind!=.none                  : explicit waker not firing
-        // Per-pid latch keyed on (wait_kind, wait_target) so a permanently-
-        // stuck pid emits exactly ONE line per incident. Replaces the old
-        // every-200-ticks treadmill that drowned the log for the stuck shell
-        // (272 identical dumps observed in serial.log 2026-05-26 before fix).
-        if (process.tick_count -% wake_dbg_last_log < 200) continue;
-        const kind = pcb.wait_kind;
-        const target = pcb.wait_target;
-        if (stuck_last_seen_wait_kind[i]) |last_kind| {
-            if (last_kind == kind and stuck_last_seen_wait_target[i] == target) continue;
-        }
-        if (kind == .none) {
-            if (wt == 0) {
-                debug.klog("[wake-skip] pid={d} state=sleeping wait=none wake_tick=0 (orphan sleep)\n", .{i});
-            } else if (process.tick_count < wt) {
-                debug.klog("[wake-skip] pid={d} state=sleeping wait=none wake_tick={d} now={d} delta_future={d}\n", .{
-                    i, wt, process.tick_count, wt - process.tick_count,
-                });
-            } else {
-                continue; // race: wt became eligible, we'll wake on next pass
-            }
-        } else if (deadlineParked(kind) and wt != 0 and process.tick_count < wt) {
-            // A deadline-parked sleeper with a live deadline — the branch
-            // above wakes it at wt. Same shape as the .none "sleep still
-            // pending" case, not a stuck waiter.
-            continue;
-        } else {
-            debug.klog("[wake-skip] pid={d} state=sleeping wait_kind={d} wait_target=0x{x} (explicit waker not firing)\n", .{
-                i, @intFromEnum(kind), target,
-            });
-            // Stuck-waiter detector: one-shot full state dump after the
-            // pid has been parked on the same resource for ≥STUCK_TICKS.
-            // Single permanent park is the bug pattern that `observe()`
-            // can't catch — there are no repeated yields to compare.
-            @import("../debug/yield_loop.zig").checkStuck(i, kind, target);
-        }
-        stuck_last_seen_wait_kind[i] = kind;
-        stuck_last_seen_wait_target[i] = target;
-        wake_dbg_last_log = process.tick_count;
+    // .desktop is deadline-woken on the same path: parkOrYield stores
+    // wake_tick (the pending self-wake, else the 1 s liveness backstop)
+    // before blocking, and the IRQ0 due-check retargets it to "now" when an
+    // input/wake source turns up mid-park. .compositor parks the same way
+    // (gpu_compositor.parkUntilRender): requestRender's wake() is the real
+    // waker, wake_tick the backstop. .acpid too (main.parkAcpid): the SCI
+    // handler stamps wake_tick = now from the IRQ.
+    //
+    // Every step is a claim. Since the reads above the waiter may have been
+    // woken and begun another wait, with its own deadline and target: a
+    // plain store and clearWait here would zero a fresh deadline, or wipe
+    // the kind its waker scans for. And a futex waker counts only a wait it
+    // ended itself.
+    const kind: WaitKind = @enumFromInt(@atomicLoad(u8, @as(*const u8, @ptrCast(&pcb.wait_kind)), .acquire));
+    if (kind != .none and !deadlineParked(kind)) return;
+    // ORDER MATTERS: wake_tick goes BEFORE the state. Once the pid is in a
+    // runqueue a CPU can run it and have it sleep AGAIN, with a fresh
+    // wake_tick a later store would clobber to 0: a sleep with no waker.
+    if (@cmpxchgStrong(u64, &pcb.wake_tick, wt, 0, .acq_rel, .monotonic)) |now| {
+        if (now != 0) deadlines.arm(.wake, i, now);
+        return;
     }
-    // Min-merge with whatever registrars lowered the maxInt-parked cache
-    // during the scan: theirs wins when sooner. The swap at the top is
-    // what makes "only lower" correct here — the expired pre-scan value
-    // is gone, so this can no longer pin the cache in the past. (H5's
-    // concern, a kernelSleepMs registering DURING the scan for a pid that
-    // was still .running when walked, is covered twice over: its
-    // registration lands on the parked cache and survives this merge, and
-    // its stored wake_tick is read on the walk regardless of state.)
-    var cur_earliest = earliest_wake_tick.load(.acquire);
-    while (cur_earliest > new_earliest) {
-        const r = earliest_wake_tick.cmpxchgWeak(cur_earliest, new_earliest, .release, .acquire);
-        if (r == null) break;
-        cur_earliest = r.?;
-    }
+    if (kind != .none and !claimWait(pcb, kind)) return;
+    wakelat.hintWake(i, switch (kind) {
+        .none => .tick,
+        .gpu_io => .gpu_io,
+        else => .parked,
+    });
+    // From .sleeping only: an already-due sleep rolls itself back to
+    // .running (kernelSleepMs, sysSleep).
+    _ = setStateFrom(i, .sleeping, .ready);
 }
 
 /// Wake usleep sleepers whose hi-res (TSC-absolute) deadline has come due — the
@@ -2927,126 +2747,107 @@ pub fn wakeExpired() void {
 /// wait_kind==.none PCBs carrying a non-zero hires_wake_tsc (set by sysUsleep);
 /// tick-based sleepers keep wake_tick and are left to wakeExpired.
 pub fn wakeHiresExpired(now_tsc: u64) void {
-    // Fast path: nothing pending, or the soonest deadline isn't due yet. The
-    // cache is the min of all pending hires deadlines and is only ever raised by
-    // recomputing from the table (below) — so it can't read "not due" while a
-    // real deadline is due (no missed wake). This runs every timer fire, so the
-    // single-compare early-out matters. NONE must be checked explicitly:
-    // due(now, NONE) is true (maxInt is "1 ahead" under wrapping).
-    const earliest = earliest_hires_tsc.load(.acquire);
-    if (earliest == hrtimer.NONE or !hrtimer.due(now_tsc, earliest)) return;
-    // Park the cache at NONE for the walk — the tick path's protocol
-    // (wakeExpired): a registrar racing us lands on NONE and survives the
-    // min-merge below, and this locked op is what the registrar-side mfence
-    // proof needs (registrarFence) — the plain load above is not (review B4).
-    _ = earliest_hires_tsc.swap(hrtimer.NONE, .acq_rel);
-
-    var new_earliest: u64 = hrtimer.NONE;
-    for (0..MAX_PROCS) |i| {
+    while (deadlines.popDue(.hires, now_tsc)) |i| {
         const pcb = &process.procs[i];
         const dl = @atomicLoad(u64, &pcb.hires_wake_tsc, .acquire);
-        if (dl == 0) continue; // not a hi-res sleeper
-        if (pcb.state != .sleeping) {
-            // In flight: deadline stored (sysUsleep), setState(.sleeping) not
-            // landed yet. Track it so the heal below can't raise the cache
-            // past it — the tick path's registered-but-not-yet-sleeping
-            // hole (H5), same closure: the registrar stores the PCB field
-            // first and fences (registerHiresWake), the walk reads every slot.
-            if (!hrtimer.due(now_tsc, dl) and dl < new_earliest) new_earliest = dl;
+        if (dl == 0) continue;
+        if (dl > now_tsc) {
+            deadlines.arm(.hires, i, dl);
             continue;
         }
-        if (pcb.wait_kind == .none and hrtimer.due(now_tsc, dl)) {
-            // ORDER: clear the deadline BEFORE setState — same orphan-sleep rule
-            // as wakeExpired. setState routes into the run queue; the woken task
-            // can run and usleep again before our store lands, and a late store
-            // would clobber its fresh deadline, parking it with no waker. A
-            // cmpxchg for the same reason: a sleeper that rolled back and
-            // re-armed since the read above keeps its new deadline.
-            if (@cmpxchgStrong(u64, &pcb.hires_wake_tsc, dl, 0, .acq_rel, .monotonic) != null) continue;
-            wakelat.hintWake(i, .hires);
-            wakelat.noteLate(.hires, now_tsc -% dl);
-            // From .sleeping only: sysUsleep rolls itself back to .running
-            // when its deadline is already due.
-            if (setStateFrom(i, .sleeping, .ready) and wakeupPreemptsLocal(i))
-                local_wake_preempt[smp.myCpu().cpu_id] = true;
+        // On its way to sleep: sysUsleep looks at the deadline once more.
+        if (pcb.state != .sleeping or pcb.wait_kind != .none) continue;
+        // ORDER: clear the deadline BEFORE setState — same orphan-sleep rule
+        // as endAtTick, and a cmpxchg for the same reason: a sleeper that
+        // rolled back and re-armed since the read above keeps its new one.
+        if (@cmpxchgStrong(u64, &pcb.hires_wake_tsc, dl, 0, .acq_rel, .monotonic)) |now| {
+            if (now != 0) deadlines.arm(.hires, i, now);
             continue;
         }
-        if (pcb.wait_kind == .none and dl < new_earliest) new_earliest = dl;
-    }
-    // Min-merge with registrations that landed on the NONE-parked cache
-    // during the walk — all genuine future deadlines. The swap at the top
-    // removed the stale-past value the old "heal" loop existed for: THIS
-    // cache drives timer arming, and a past value made armDelta re-fire
-    // every tick (the livelock that wedged the box — BSP firing ~67×/quantum,
-    // tick_count crawling). Nothing past survives a scan now, so "only
-    // lower" is safe here too.
-    var cur = earliest_hires_tsc.load(.acquire);
-    while (cur > new_earliest) {
-        const r = earliest_hires_tsc.cmpxchgWeak(cur, new_earliest, .release, .acquire);
-        if (r == null) break;
-        cur = r.?;
+        wakelat.hintWake(i, .hires);
+        wakelat.noteLate(.hires, now_tsc -% dl);
+        // From .sleeping only: sysUsleep rolls itself back to .running
+        // when its deadline is already due.
+        if (setStateFrom(i, .sleeping, .ready) and wakeupPreemptsLocal(i))
+            local_wake_preempt[smp.myCpu().cpu_id] = true;
     }
 }
-
-var wake_dbg_last_log: u64 = 0;
-// Per-pid latch for the wake-skip diagnostic. Holds the (wait_kind, wait_target)
-// tuple last logged; cleared back to null when the pid leaves .sleeping. A
-// permanently-stuck pid emits ONE line per (kind, target) incident instead
-// of every 200 ticks forever.
-var stuck_last_seen_wait_kind: [MAX_PROCS]?WaitKind = [_]?WaitKind{null} ** MAX_PROCS;
-var stuck_last_seen_wait_target: [MAX_PROCS]u32 = [_]u32{0} ** MAX_PROCS;
 
 /// Deliver SIGALRM to any process whose `alarm()` deadline has come due.
 /// Called from the BSP timer IRQ alongside wakeExpired. Per-process — each
 /// PCB has at most one alarm pending; setting a new alarm cancels the old.
 pub fn deliverDueAlarms() void {
-    // Fast path mirrors wakeExpired: skip the MAX_PROCS scan when no alarm
-    // is due. Alarms are rare (sys_alarm only) so this is nearly always
-    // the case at runtime.
-    if (process.tick_count < earliest_alarm_tick.load(.acquire)) return;
-    // Park the cache at maxInt for the scan — same reasoning as
-    // wakeExpired: the expired value must not survive the store-back, and
-    // a sys_alarm racing the scan either lands on the parked cache or has
-    // already stored alarm_tick (read below for every slot).
-    _ = earliest_alarm_tick.swap(std.math.maxInt(u64), .acq_rel);
-    var new_earliest: u64 = std.math.maxInt(u64);
-    for (0..MAX_PROCS) |i| {
-        const at = @atomicLoad(u64, &process.procs[i].alarm_tick, .acquire);
-        if (at != 0 and process.tick_count >= at) {
-            // Claim-then-fire: only deliver if alarm_tick still holds the
-            // value we judged due. The old plain `alarm_tick = 0` could
-            // stomp a concurrent sys_alarm re-arm (the target's CPU storing
-            // a fresh deadline between our read and our clear) — the fresh
-            // alarm would be silently zeroed and never fire. Same lost-
-            // deadline class as wakeExpired's clear-before-setState rule,
-            // just on the other field. On CAS failure, fold the re-armed
-            // value into the cache recompute so the fast-path gate stays
-            // correct.
-            if (@cmpxchgStrong(u64, &process.procs[i].alarm_tick, at, 0, .acq_rel, .acquire)) |fresh| {
-                if (fresh != 0 and fresh < new_earliest) new_earliest = fresh;
-            } else {
-                _ = signals.sendProcess(@intCast(i), signals.SIGALRM, .{});
-                // An interval timer goes again, unless its owner has set
-                // another alarm since the claim above.
-                const every = @atomicLoad(u64, &process.procs[i].alarm_interval, .acquire);
-                if (every != 0) {
-                    const next = process.tick_count + every;
-                    const rearmed = @cmpxchgStrong(u64, &process.procs[i].alarm_tick, 0, next, .acq_rel, .acquire);
-                    const due = rearmed orelse next;
-                    if (due != 0 and due < new_earliest) new_earliest = due;
-                }
-            }
-        } else if (at != 0 and at < new_earliest) {
-            new_earliest = at;
+    while (deadlines.popDue(.alarm, process.tick_count)) |i| {
+        const pcb = &process.procs[i];
+        const at = @atomicLoad(u64, &pcb.alarm_tick, .acquire);
+        if (at == 0) continue;
+        if (process.tick_count < at) {
+            deadlines.arm(.alarm, i, at);
+            continue;
         }
+        // Claim-then-fire: only deliver if alarm_tick still holds the value
+        // we judged due. A plain `alarm_tick = 0` could stomp a concurrent
+        // sys_alarm re-arm, and the fresh alarm would never fire.
+        if (@cmpxchgStrong(u64, &pcb.alarm_tick, at, 0, .acq_rel, .acquire)) |fresh| {
+            if (fresh != 0) deadlines.arm(.alarm, i, fresh);
+            continue;
+        }
+        _ = signals.sendProcess(i, signals.SIGALRM, .{});
+        // An interval timer goes again, unless its owner has set another
+        // alarm since the claim above.
+        const every = @atomicLoad(u64, &pcb.alarm_interval, .acquire);
+        if (every == 0) continue;
+        const next = process.tick_count + every;
+        const due = @cmpxchgStrong(u64, &pcb.alarm_tick, 0, next, .acq_rel, .acquire) orelse next;
+        if (due != 0) deadlines.arm(.alarm, i, due);
     }
-    // Min-merge, as in wakeExpired — a registerAlarmDeadline that lowered
-    // the parked cache during our scan wins when sooner.
-    var cur_earliest = earliest_alarm_tick.load(.acquire);
-    while (cur_earliest > new_earliest) {
-        const r = earliest_alarm_tick.cmpxchgWeak(cur_earliest, new_earliest, .release, .acquire);
-        if (r == null) break;
-        cur_earliest = r.?;
+}
+
+/// How often auditSleepers looks, and at how many slots.
+const AUDIT_SLEEPERS_TICKS: u64 = 200;
+const AUDIT_SLOTS: usize = 256;
+var sleepers_looked_at: u64 = 0;
+var sleepers_cursor: usize = 0;
+
+/// Name a sleeper nobody will wake: one with no waker at all, or parked on
+/// the same thing since the last look at it. One line a look, and one per
+/// (kind, target) of a task (Slot.stuck_kind). From the timer; it goes round
+/// the slots piece by piece.
+fn auditSleepers() void {
+    if (process.tick_count -% sleepers_looked_at < AUDIT_SLEEPERS_TICKS) return;
+    sleepers_looked_at = process.tick_count;
+    const n = tasks.count();
+    for (0..@min(n, AUDIT_SLOTS)) |_| {
+        if (sleepers_cursor >= n) sleepers_cursor = 0;
+        const i = sleepers_cursor;
+        sleepers_cursor += 1;
+        const pcb = &process.procs[i];
+        const seen = slots.at(i);
+        const wt = @atomicLoad(u64, &pcb.wake_tick, .acquire);
+        const kind = pcb.wait_kind;
+        const target = pcb.wait_target;
+        if (pcb.state != .sleeping or @atomicLoad(u64, &pcb.hires_wake_tsc, .acquire) != 0 or
+            (wt != 0 and (kind == .none or deadlineParked(kind))))
+        {
+            seen.stuck_kind = null;
+            continue;
+        }
+        if (seen.stuck_kind == kind and seen.stuck_target == target) continue;
+        seen.stuck_kind = kind;
+        seen.stuck_target = target;
+        if (kind == .none) {
+            debug.klog("[wake-skip] pid={d} state=sleeping wait=none wake_tick=0 (orphan sleep)\n", .{i});
+        } else {
+            debug.klog("[wake-skip] pid={d} state=sleeping wait_kind={d} wait_target=0x{x} (explicit waker not firing)\n", .{
+                i, @intFromEnum(kind), target,
+            });
+            // Stuck-waiter detector: one-shot full state dump after the
+            // pid has been parked on the same resource for ≥STUCK_TICKS.
+            // Single permanent park is the bug pattern that `observe()`
+            // can't catch — there are no repeated yields to compare.
+            @import("../debug/yield_loop.zig").checkStuck(i, kind, target);
+        }
+        return;
     }
 }
 
@@ -3067,7 +2868,7 @@ pub fn kernelSleepMs(ms: u32) void {
     const ticks = (ms + 9) / 10; // 100 Hz timer, round up
     const deadline = process.nowTick() + ticks;
     @atomicStore(u64, &pcb.wake_tick, deadline, .release);
-    registerWakeDeadline(deadline);
+    registerWakeDeadline(cur, deadline);
     setState(cur, .sleeping);
     // wakeExpired drops a due deadline whose task is not .sleeping yet (a
     // tick between the registration and the flip, callers run IF=1).
@@ -3188,7 +2989,7 @@ pub fn blockOnDeadline(kind: WaitKind, target: u32, deadline: u64) void {
     // Stored even when 0, so a deadline left from an earlier wait can't end
     // this one.
     @atomicStore(u64, &pcb.wake_tick, deadline, .release);
-    if (deadline != 0) registerWakeDeadline(deadline);
+    if (deadline != 0) registerWakeDeadline(cur, deadline);
     setWait(pcb, kind, target);
     setState(cur, .sleeping);
     if (@atomicLoad(bool, &pcb.wake_pending, .acquire) or (deadline != 0 and process.tick_count >= deadline)) {
@@ -3198,6 +2999,30 @@ pub fn blockOnDeadline(kind: WaitKind, target: u32, deadline: u64) void {
     }
     @import("sched_asm.zig").softYield();
     clearWait(pcb);
+}
+
+/// Waits found by what they wait for: a futex word, a sleeping lock, a page
+/// on its way to swap. The waiter joins its list once the wait is in its PCB
+/// (setWait) and before it is .sleeping; the waker walks the list of what it
+/// has changed and claims or wakes those the PCB says are there for it.
+var parked: [256]task_lists.List(.parked) = @splat(.{});
+
+fn parkedOn(kind: WaitKind, target: u32) *task_lists.List(.parked) {
+    const h = (target ^ (@as(u32, @intFromEnum(kind)) << 24)) *% 0x9E3779B1;
+    return &parked[h >> 24];
+}
+
+/// Task `cur` waits on (kind, target), and can be found by it. The wait ends
+/// with unpark, in the task itself, whoever woke it.
+inline fn parkOn(cur: usize, kind: WaitKind, target: u32) void {
+    setWait(&process.procs[cur], kind, target);
+    parkedOn(kind, target).join(cur);
+    setState(cur, .sleeping);
+}
+
+inline fn unpark(cur: usize) void {
+    clearWait(&process.procs[cur]);
+    task_lists.leave(.parked, cur);
 }
 
 /// Per CPU: its idle task is halted in idleWait. Dekker pair with
@@ -3299,9 +3124,8 @@ pub fn blockOnFutexAt(obj: u64, addr: usize, word: *const volatile u32, val: u32
     // Stored even when 0, so a deadline left from an earlier wait can't end
     // this one.
     @atomicStore(u64, &pcb.wake_tick, deadline, .release);
-    if (deadline != 0) registerWakeDeadline(deadline);
-    setWait(pcb, .futex, @truncate(addr));
-    setState(cur, .sleeping);
+    if (deadline != 0) registerWakeDeadline(cur, deadline);
+    parkOn(cur, .futex, @truncate(addr));
 
     // Race A: the waker stored a new *uaddr before we enrolled. (Futex contract:
     // the waker changes *uaddr, THEN calls FUTEX_WAKE.) Seeing the new value
@@ -3316,6 +3140,7 @@ pub fn blockOnFutexAt(obj: u64, addr: usize, word: *const volatile u32, val: u32
 
     @import("sched_asm.zig").softYield(); // self-accounts the descheduled span
     // Whoever readied us ended the wait.
+    task_lists.leave(.parked, cur);
     disarmFutexDeadline(pcb, deadline);
     // A FUTEX_WAKE has counted this waiter. A signal that came as well does
     // not hide that: the wake would be lost to the others who wait.
@@ -3357,6 +3182,7 @@ inline fn claimWait(pcb: *PCB, kind: WaitKind) bool {
 fn futexBackOut(pcb: *PCB, cur: usize, deadline: u64, why: FutexResult) FutexResult {
     const mine = claimFutexWait(pcb);
     setState(cur, .running);
+    task_lists.leave(.parked, cur);
     disarmFutexDeadline(pcb, deadline);
     if (mine) return why;
     if (@atomicLoad(bool, &pcb.wake_pending, .acquire)) return .woke;
@@ -3371,20 +3197,23 @@ inline fn disarmFutexDeadline(pcb: *PCB, deadline: u64) void {
 /// Wake up to `max` tasks of group `tgid` parked in blockOnFutex on `addr`;
 /// returns how many. Futexes are keyed by user VA, which means something
 /// only inside one address space — so by (tgid, VA).
-pub fn wakeFutex(tgid: u8, addr: usize, max: u32) u32 {
+pub fn wakeFutex(tgid: tasks.Pid, addr: usize, max: u32) u32 {
     return wakeFutexAt(0, tgid, addr, max);
 }
 
 /// wakeFutex by what blockOnFutexAt waits on: with `obj` not 0, waiters of
 /// any process on offset `addr` of it.
-pub fn wakeFutexAt(obj: u64, tgid: u8, addr: usize, max: u32) u32 {
+pub fn wakeFutexAt(obj: u64, tgid: tasks.Pid, addr: usize, max: u32) u32 {
     // The caller's store to the futex word must be visible before the scan
     // reads wait_kind: the waiter enrolls, then re-reads the word (Dekker;
     // x86 lets a store pass a later load).
     asm volatile ("mfence" ::: .{ .memory = true });
+    const list = parkedOn(.futex, @truncate(addr));
+    if (list.isEmpty()) return 0;
     var woken: u32 = 0;
-    for (0..MAX_PROCS) |i| {
-        if (woken >= max) break;
+    var it = list.members();
+    while (woken < max) {
+        const i = it.next() orelse break;
         const t = &process.procs[i];
         if (!waitsOn(t, .futex, @truncate(addr))) continue;
         if (@atomicLoad(usize, &t.futex_addr, .acquire) != addr) continue;
@@ -3401,9 +3230,11 @@ pub fn wakeFutexAt(obj: u64, tgid: u8, addr: usize, max: u32) u32 {
         _ = @atomicRmw(bool, &t.wake_pending, .Xchg, true, .seq_cst);
         race_delay.point();
         if (!claimFutexWait(t)) continue; // timed out, backed out, or another waker's
-        wakelat.hintWakeDefault(@intCast(i), .explicit);
+        // The next waker need not pass it.
+        it.takeOut();
+        wakelat.hintWakeDefault(i, .explicit);
         if (@atomicLoad(u8, @as(*const u8, @ptrCast(&t.state)), .acquire) == @intFromEnum(State.sleeping))
-            _ = setStateFrom(@intCast(i), .sleeping, .ready);
+            _ = setStateFrom(i, .sleeping, .ready);
         // A waiter that left and began a wait on another word since the
         // checks above was just woken spuriously; it isn't one of ours.
         if (@atomicLoad(usize, &t.futex_addr, .acquire) == addr and @atomicLoad(u64, &t.futex_obj, .acquire) == obj) woken += 1;
@@ -3414,8 +3245,8 @@ pub fn wakeFutexAt(obj: u64, tgid: u8, addr: usize, max: u32) u32 {
 /// Called by pipe.write when waking a blocked reader, by pipe.read when waking
 /// a blocked writer, and by killProcess/destroyCurrent when waking a parent
 /// blocked in waitpid.
-pub fn wake(pid: u8) void {
-    if (pid >= MAX_PROCS) return;
+pub fn wake(pid: tasks.Pid) void {
+    if (pid >= tasks.count()) return;
     // Set wake_pending BEFORE setStating .ready so a racing blockOn (running
     // on the target's own CPU between its wait_kind store and its setState)
     // can detect us via the re-check after setState.
@@ -3461,23 +3292,17 @@ pub fn blockOnMutex(target_id: u32, owner_pid_ptr: *const u16) void {
     // retries the CAS, which will see the (now-released) mutex.
     if (@atomicRmw(bool, &pcb.wake_pending, .Xchg, false, .acq_rel)) return;
     @atomicStore(u64, &pcb.wake_tick, 0, .release); // an earlier wait's deadline is not this one's
-    setWait(pcb, .mutex, target_id);
-    setState(cur, .sleeping);
+    parkOn(cur, .mutex, target_id);
+    defer unpark(cur);
     // Race A: mutex got released between our caller's CAS-fail and our
     // enrollment. Don't sleep; caller will retry the CAS.
-    if (@atomicLoad(u16, owner_pid_ptr, .acquire) == 0xFFFF) {
-        clearWait(pcb);
-        setState(cur, .running);
-        return;
-    }
     // Race B: a wake() landed between our wake_pending=false and now.
-    if (@atomicLoad(bool, &pcb.wake_pending, .acquire)) {
+    if (@atomicLoad(u16, owner_pid_ptr, .acquire) == 0xFFFF or @atomicLoad(bool, &pcb.wake_pending, .acquire)) {
         clearWait(pcb);
         setState(cur, .running);
         return;
     }
     @import("sched_asm.zig").softYield();
-    clearWait(pcb);
 }
 
 /// Compare-and-sleep for RwMutex: sleep as a .mutex waiter on `target_id`
@@ -3492,9 +3317,9 @@ pub fn blockOnLockSeq(target_id: u32, seq: *const u32, seen: u32, deadline: u64)
     spinlock.mightSleep(@src());
     if (@atomicRmw(bool, &pcb.wake_pending, .Xchg, false, .acq_rel)) return;
     @atomicStore(u64, &pcb.wake_tick, deadline, .release);
-    if (deadline != 0) registerWakeDeadline(deadline);
-    setWait(pcb, .mutex, target_id);
-    setState(cur, .sleeping);
+    if (deadline != 0) registerWakeDeadline(cur, deadline);
+    parkOn(cur, .mutex, target_id);
+    defer unpark(cur);
     if (@atomicLoad(u32, seq, .acquire) != seen or @atomicLoad(bool, &pcb.wake_pending, .acquire) or
         (deadline != 0 and process.tick_count >= deadline))
     {
@@ -3503,7 +3328,6 @@ pub fn blockOnLockSeq(target_id: u32, seq: *const u32, seen: u32, deadline: u64)
         return;
     }
     @import("sched_asm.zig").softYield();
-    clearWait(pcb);
 }
 
 /// Wake every .sleeping PCB enrolled on exactly (kind, target). Shared
@@ -3513,11 +3337,18 @@ pub fn blockOnLockSeq(target_id: u32, seq: *const u32, seen: u32, deadline: u64)
 /// re-checks its condition on resume; losers re-park (see each entry
 /// point's contract).
 fn wakeAllWaitingOn(kind: WaitKind, target: u32) void {
-    for (0..MAX_PROCS) |i| {
+    // The caller's change of what they wait for before the look for who
+    // waits, against their joining before their last look at it (Dekker): not
+    // every caller makes it with a locked instruction.
+    asm volatile ("mfence" ::: .{ .memory = true });
+    const list = parkedOn(kind, target);
+    if (list.isEmpty()) return;
+    var it = list.members();
+    while (it.next()) |i| {
         const t = &process.procs[i];
         if (@atomicLoad(u8, @as(*const u8, @ptrCast(&t.state)), .acquire) != @intFromEnum(State.sleeping)) continue;
         if (!waitsOn(t, kind, target)) continue;
-        wake(@intCast(i));
+        wake(i);
     }
 }
 
@@ -3566,8 +3397,8 @@ pub fn blockOnSwapEvict(pte_ptr: *const u64) void {
         // check and now, treat as already-woken and loop to re-check the
         // PTE rather than stomping wake_pending and parking.
         if (@atomicRmw(bool, &pcb.wake_pending, .Xchg, false, .acq_rel)) continue;
-        setWait(pcb, .swap_evict, target);
-        setState(cur, .sleeping);
+        parkOn(cur, .swap_evict, target);
+        defer unpark(cur);
         // Race A: eviction committed/aborted between our pre-check and enroll.
         if (!swap.pteIsInflight(@atomicLoad(u64, pte_ptr, .acquire))) {
             clearWait(pcb);
@@ -3581,7 +3412,6 @@ pub fn blockOnSwapEvict(pte_ptr: *const u64) void {
             continue;
         }
         @import("sched_asm.zig").softYield();
-        clearWait(pcb);
         // Loop and re-check; the PTE may still be in-flight (spurious wake)
         // or settled (return on next iteration).
     }

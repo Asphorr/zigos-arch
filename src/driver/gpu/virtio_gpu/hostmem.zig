@@ -5,6 +5,7 @@
 const std = @import("std");
 const SpinLock = @import("../../../proc/spinlock.zig").SpinLock;
 const pmm = @import("../../../mm/pmm.zig");
+const tasks = @import("../../../proc/tasks.zig");
 
 /// Whose blob a range holds.
 pub const Owner = enum(u32) {
@@ -16,7 +17,7 @@ pub const Owner = enum(u32) {
     /// A process, by its thread group.
     _,
 
-    pub fn process(tgid: u8) Owner {
+    pub fn process(tgid: tasks.Pid) Owner {
         return @enumFromInt(@as(u32, tgid) + 1);
     }
 

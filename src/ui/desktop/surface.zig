@@ -20,6 +20,7 @@ const z_stack = &wm.z_stack;
 const lockWindows = wm.lockWindows;
 const unlockWindows = wm.unlockWindows;
 const wake = @import("wake.zig");
+const tasks = @import("../../proc/tasks.zig");
 const MAX_WINDOWS: u32 = @import("../../config.zig").MAX_WINDOWS;
 
 // Serializes growGuiFb's FB-mutation sequence against destroyGuiWindow's
@@ -202,7 +203,7 @@ pub fn growGuiFb(idx: u8, need_w: u32, need_h: u32) bool {
 
 /// Write mouse position relative to the window's content area into user buffer.
 /// Called by sysPresent — marks the GUI window for this PID as needing re-composite.
-pub fn markGuiPresent(pid: u8) void {
+pub fn markGuiPresent(pid: tasks.Pid) void {
     for (z_stack[0..wm.z_count]) |i| {
         if (windows[i].owner_pid == pid and windows[i].gui_fb != null) {
             windows[i].gui_present_pending = true;
@@ -233,7 +234,7 @@ pub fn markGuiPresent(pid: u8) void {
 /// next.
 var presenting_count: u32 = 0;
 
-pub fn snapshotGuiFb(pid: u8) void {
+pub fn snapshotGuiFb(pid: tasks.Pid) void {
     _ = @atomicRmw(u32, &presenting_count, .Add, 1, .acquire);
     defer _ = @atomicRmw(u32, &presenting_count, .Sub, 1, .release);
     for (z_stack[0..wm.z_count]) |i| {

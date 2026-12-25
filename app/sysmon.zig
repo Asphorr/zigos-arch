@@ -109,13 +109,13 @@ pub fn tick(win: *app.Window) void {
 fn sample() void {
     shown.uptime_s = libc.uptime() / 100;
 
-    var procs: [libc.MAX_PROCS]libc.ProcInfo = undefined;
-    const n = libc.processList(&procs);
-    shown.procs = n;
+    shown.procs = 0;
     shown.running = 0;
     shown.ready = 0;
     shown.sleeping = 0;
-    for (procs[0..n]) |p| {
+    var tasks: libc.TaskList = .{};
+    while (tasks.next()) |p| {
+        shown.procs += 1;
         switch (p.state) {
             libc.PROC_STATE_RUNNING => shown.running += 1,
             libc.PROC_STATE_READY => shown.ready += 1,

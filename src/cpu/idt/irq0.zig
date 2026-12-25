@@ -23,6 +23,8 @@ const hrtimer = @import("../../proc/hrtimer.zig");
 const spinlock = @import("../../proc/spinlock.zig");
 const stub = @import("stub.zig");
 const tick = @import("../../proc/frames.zig").entry.tick;
+const tasks = @import("../../proc/tasks.zig");
+const deadlines = @import("../../proc/deadlines.zig");
 
 // TSC watermark for the elapsed-time wallclock advance (#1006). BSP-only,
 // mutated solely inside handleIRQ0's `!was_soft_yield` block with IRQs off — no
@@ -199,7 +201,7 @@ export fn handleIRQ0(rsp: u64) callconv(.c) void {
     // catch corruption via the validate above) shows what was running on
     // each CPU at each tick.
     {
-        const pid_now: u8 = if (cpu.current_pid) |p| @intCast(p) else 0xFF;
+        const pid_now: tasks.Pid = if (cpu.current_pid) |p| @intCast(p) else tasks.NO_PID;
         @import("../../debug/kdbg.zig").irqEvent(0, pid_now, frame.rip, @truncate(frame.cs));
         // Breadcrumb: stamp BEFORE invariant scan so if the scan panics
         // the autopsy reflects we were in the IRQ0 path on this CPU.
@@ -374,7 +376,7 @@ export fn handleIRQ0(rsp: u64) callconv(.c) void {
                         const dpcb = process.getPCB(dp);
                         @atomicStore(u64, &dpcb.wake_tick, process.tick_count, .release);
                         @atomicStore(bool, &dpcb.wake_pending, true, .release);
-                        @import("../../proc/sched.zig").registerWakeDeadline(process.tick_count);
+                        @import("../../proc/sched.zig").registerWakeDeadline(dp, process.tick_count);
                     }
                 }
             }
@@ -724,8 +726,8 @@ const TicklessStats = struct {
     clamp_gated: u64 = 0, // on_cpu-gated pick skip → retry within a quantum
     clamp_iowait: u64 = 0, // idle task halted waiting for I/O (sched.idleWait)
     clamp_sound: u64 = 0, // BSP: tick-pumped sound effect live
-    clamp_wake: u64 = 0, // BSP: earliest_wake_tick inside the window
-    clamp_alarm: u64 = 0, // BSP: earliest_alarm_tick inside the window
+    clamp_wake: u64 = 0, // BSP: the earliest wake_tick inside the window
+    clamp_alarm: u64 = 0, // BSP: the earliest alarm_tick inside the window
     clamp_hires: u64 = 0, // BSP: armDelta cut the one-shot to a usleep deadline
     clamp_late: u64 = 0, // BSP: the post-publish re-check found a sooner deadline
     pull_hires: u64 = 0, // BSP: one-shot brought in to a usleep deadline after the arm
@@ -850,12 +852,12 @@ fn rearmTimerForCurrent(cpu: *smp.CpuLocal) void {
         } else {
             const tc = process.tick_count;
             var stretch: u64 = IDLE_STRETCH_QUANTA;
-            const until_wake = quantaUntil(sched_mod.earliest_wake_tick.load(.seq_cst), tc);
+            const until_wake = quantaUntil(deadlines.earliest(.wake), tc);
             if (until_wake < stretch) {
                 stretch = until_wake;
                 bump(&st.clamp_wake);
             }
-            const until_alarm = quantaUntil(sched_mod.earliest_alarm_tick.load(.seq_cst), tc);
+            const until_alarm = quantaUntil(deadlines.earliest(.alarm), tc);
             if (until_alarm < stretch) {
                 stretch = until_alarm;
                 bump(&st.clamp_alarm);
@@ -895,13 +897,13 @@ fn rearmTimerForCurrent(cpu: *smp.CpuLocal) void {
     apic.armOneShot(armed);
 
     if (cpu.cpu_id == 0 and stretched) {
-        // Dekker re-check: a registrar that lowered a cache after our loads
+        // Dekker re-check: a registrar whose deadline came after our loads
         // above but before the publish compared against the previous arm
         // and did not kick. One quantum; the fire recomputes.
         const fire_tick = @atomicLoad(u64, &bsp_armed_fire_tick, .seq_cst);
         const fire_tsc = @atomicLoad(u64, &bsp_armed_fire_tsc, .seq_cst);
-        const sooner_tick = sched_mod.earliest_wake_tick.load(.seq_cst) < fire_tick or
-            sched_mod.earliest_alarm_tick.load(.seq_cst) < fire_tick;
+        const sooner_tick = deadlines.earliest(.wake) < fire_tick or
+            deadlines.earliest(.alarm) < fire_tick;
         const hires = process.nextHiresTsc();
         const sooner_hires = hires != hrtimer.NONE and hrtimer.due(fire_tsc, hires);
         if (sooner_tick or sooner_hires) {
@@ -1038,8 +1040,8 @@ pub fn localRqHasWork() bool {
 }
 
 /// Registrar side of the BSP kick — sched.registerWakeDeadline /
-/// registerAlarmDeadline call this right after lowering a cache (their
-/// locked cmpxchg is the seq_cst store of the Dekker pair). Any CPU, any
+/// registerAlarmDeadline call this once the deadline is in its queue
+/// (sched.registrarFence orders the two for the Dekker pair). Any CPU, any
 /// context: two loads on the common path.
 pub fn noteTickDeadline(deadline: u64) void {
     if (!@atomicLoad(bool, &timer_long_armed[0], .seq_cst)) return;
@@ -1127,20 +1129,14 @@ fn dumpTickless() void {
             @atomicLoad(u64, &st.pull_hires, .monotonic),
         });
     }
-    // The sleeper owning the earliest tick deadline — any state, the way
-    // wakeExpired's walk sees it. Names the clamp when the BSP won't stretch.
-    const ew = @import("../../proc/sched.zig").earliest_wake_tick.load(.acquire);
-    if (ew == std.math.maxInt(u64)) return;
+    // The task with the earliest tick deadline. Names the clamp when the BSP
+    // won't stretch.
+    const due = deadlines.first(.wake) orelse return;
     const tc = process.tick_count;
-    const in_ticks: u64 = if (ew > tc) ew - tc else 0;
-    var i: usize = 0;
-    while (i < process.MAX_PROCS) : (i += 1) {
-        if (@atomicLoad(u64, &process.procs[i].wake_tick, .acquire) == ew) {
-            serial.print("[tickless] earliest wake +{d} t: pid {d} '{s}'\n", .{ in_ticks, i, nameSlice(&process.procs[i].name) });
-            return;
-        }
-    }
-    serial.print("[tickless] earliest wake +{d} t: no pid carries it (registered, not yet parked, or stale — next scan heals)\n", .{in_ticks});
+    serial.print("[tickless] earliest wake +{d} t of {d}: pid {d} '{s}', its deadline now {d}\n", .{
+        due.key -| tc, deadlines.pending(.wake), due.slot, nameSlice(&process.procs[due.slot].name),
+        @atomicLoad(u64, &process.procs[due.slot].wake_tick, .acquire) -| tc,
+    });
 }
 
 // The timer's entry stub: every register, a canary under them, and

@@ -45,6 +45,7 @@ const smp = @import("../cpu/smp.zig");
 const serial = @import("../debug/serial.zig");
 const debug = @import("../debug/debug.zig");
 const perf = @import("../debug/perf.zig");
+const tasks = @import("../proc/tasks.zig");
 
 const ITERATIONS: u32 = 1_000;
 const SLEEP_MS: u32 = 50; // Per-iter pause; lets host co-schedule
@@ -54,7 +55,7 @@ const TARGET_CPU: u8 = 1;
 // Shared state. Driver writes send_tsc + iter_index; worker reads
 // send_tsc, writes resume_tsc + iter_done + histogram. Pure atomic
 // access — no locks.
-var worker_pid: u8 = 0xFF;
+var worker_pid: tasks.Pid = tasks.NO_PID;
 var send_tsc: u64 = 0;
 var iter_index: u32 = 0; // Bumped by driver before each wake; worker
 // reads this to know which iteration's send_tsc
@@ -146,11 +147,11 @@ pub fn taskEntry() callconv(.c) noreturn {
         .interactive,
         WORKER_KSTACK,
     );
-    const w_pid: u8 = if (w_pid_opt) |p| @intCast(p) else {
+    const w_pid: tasks.Pid = if (w_pid_opt) |p| @intCast(p) else {
         serial.print("[wake-ipi] FATAL: createKernelTask failed\n", .{});
         while (true) asm volatile ("cli; hlt");
     };
-    @atomicStore(u8, &worker_pid, w_pid, .release);
+    @atomicStore(tasks.Pid, &worker_pid, w_pid, .release);
 
     // Let worker schedule, reach its first blockOn.
     process.kernelSleepMs(100);

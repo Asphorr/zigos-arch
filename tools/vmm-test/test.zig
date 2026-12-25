@@ -325,7 +325,7 @@ test "a new address space: empty below, the kernel's above" {
     kernelHalf();
     var s = try Space.create();
     const k = Phys.of(paging.getKernelPML4Phys()).toVirt().ptr(*[512]u64);
-    for (1..512) |i| try expectEqual(if (i == 256 or i == 258 or i == 511) k[i] else 0, s.pml4[i]);
+    for (1..512) |i| try expectEqual(if (i == 256 or i == 258 or i == 259 or i == 511) k[i] else 0, s.pml4[i]);
     try expectEqual(0, vmm.countUserPages(s.pml4));
     try expectEqual(2, pmm.tablesUsed());
     s.destroy();

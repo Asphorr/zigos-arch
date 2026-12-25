@@ -19,6 +19,7 @@ const debug = @import("../debug/debug.zig");
 const spinlock = @import("../proc/spinlock.zig");
 const desktop = @import("desktop.zig");
 const gpu_comp = @import("gpu_compositor.zig");
+const tasks = @import("../proc/tasks.zig");
 
 /// Where a window's framebuffer sits in its process's address space.
 pub const FB_BASE: usize = paging.GUI_FB_USER_BASE;
@@ -58,7 +59,7 @@ pub fn unmapFb(lead: *process.PCB, pages: usize) void {
 
 /// sysDestroyWindow: the windows task `pid` made, their framebuffer and
 /// then their GPU slots. How many there were.
-pub fn destroyByTask(pid: u8) u8 {
+pub fn destroyByTask(pid: tasks.Pid) u8 {
     setup_lock.acquire();
     defer setup_lock.release();
     const gone = desktop.destroyGuiWindow(.{ .task = pid });
@@ -73,7 +74,7 @@ pub fn destroyByTask(pid: u8) u8 {
 
 /// Task `pid` is ending and is not its group's last: its windows go, their
 /// framebuffer and GPU slots stay (see the top of the file).
-pub fn taskEnded(pid: u8) void {
+pub fn taskEnded(pid: tasks.Pid) void {
     setup_lock.acquire();
     defer setup_lock.release();
     const gone = desktop.destroyGuiWindow(.{ .task = pid });

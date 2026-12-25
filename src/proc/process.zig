@@ -6,9 +6,9 @@
 //!     constants — single source of truth that the per-domain files
 //!     (fault.zig, lifecycle.zig, sched.zig) import via `process.X`.
 //!
-//!   * The BSS arrays: `procs` (the PCB table), `kstack_pool`,
-//!     `io_scratch_pool`, `expected_kstack_tops`, the standalone
-//!     `tick_count`, plus the `kick_handler_runs` / `wake_handler_runs`
+//!   * `procs`, the PCB table, and `expected_kstack_tops`, whose memory is
+//!     tasks.zig's, `tick_count`, and the `kick_handler_runs` /
+//!     `wake_handler_runs`
 //!     IPI counters (the latter two stay here as `pub var` because
 //!     cli.zig + virtio_gpu.zig read them as `process.X[idx]` and Zig's
 //!     `pub const X = mod.X` re-export pattern would copy a var's value
@@ -19,8 +19,8 @@
 //!     recordSyscall / dumpSyscallRing, currentIoScratch, leader,
 //!     setName / getName, getCurrentPid, printProcesses).
 //!
-//!   * Kernel-stack guard infrastructure (initKstackGuards,
-//!     isValidKstackTopShape, isValidKstackTop, addrInKstackGuard).
+//!   * Kernel-stack checks (isValidKstackTopShape, isValidKstackTop,
+//!     addrInKstackGuard).
 //!
 //!   * Re-export blocks for the symbols that LIVE in
 //!     fault.zig / lifecycle.zig / sched.zig but external callers
@@ -38,11 +38,9 @@ const vma = @import("../mm/vma.zig");
 const config = @import("../config.zig");
 const signals = @import("signals.zig");
 const symbols = @import("../debug/symbols.zig");
+const tasks = @import("tasks.zig");
 
-pub const MAX_PROCS = config.MAX_PROCS;
 const KSTACK_SIZE = config.KSTACK_SIZE;
-const KSTACK_GUARD_SIZE = config.KSTACK_GUARD_SIZE;
-const KSTACK_SLOT_SIZE = config.KSTACK_SLOT_SIZE;
 const MAX_FDS = config.MAX_FDS;
 
 /// Default cwd byte array for new PCBs. Set to "/" — the ext2 root mount,
@@ -61,30 +59,6 @@ const INIT_CWD: [256]u8 = blk: {
     break :blk c;
 };
 
-// Per-process kernel stack pool. Each slot is `[guard 4KB | stack 32KB ↑]`,
-// 4KB-aligned so paging.installGuardPage can mark slot[0..4096] not-present.
-// PMM-BACKED (was static BSS): one contiguous block allocated at boot in
-// initKstackGuards and accessed through the physmap, so slot i sits at
-// `base + i*KSTACK_SLOT_SIZE` exactly as the old array did — every consumer's
-// `&kstack_pool[i]` math is byte-identical. Moved out of BSS so MAX_PROCS no
-// longer bloats the kernel image past its limit (68KB/proc was the
-// dominant term). Shared across address spaces via the physmap's PML4[256]
-// entry — which createAddressSpace copies — so the guards we punch before the
-// first user process are inherited. Pool slot i ↔ procs[i]. `undefined` until
-// initKstackGuards; nothing touches a kstack before then (first task creation
-// is well after, see main.zig init order).
-pub var kstack_pool: *align(4096) [MAX_PROCS][KSTACK_SLOT_SIZE]u8 = undefined;
-
-/// Total bytes the kstack pool spans. Use this instead of
-/// `@sizeOf(@TypeOf(kstack_pool))` — that now yields a pointer's 8 bytes.
-pub const KSTACK_POOL_BYTES: usize = MAX_PROCS * KSTACK_SLOT_SIZE;
-
-/// Physical base of the kstack pool block (set in initKstackGuards). The pool
-/// lives in the physmap now, NOT at KERNEL_VIRT_BASE — code that needs the
-/// pool's phys range (e.g. the iommu DMA tripwire) MUST use this, not the old
-/// `VA − KERNEL_VIRT_BASE` trick.
-pub var kstack_pool_phys_base: usize = 0;
-
 /// Per-task scratch slot for held-across-yield I/O buffers (one disk
 /// block = 4KB). Replaces `var X: [4096]u8 align(N) = undefined` patterns
 /// in fs/* and elsewhere that were:
@@ -98,10 +72,8 @@ pub var kstack_pool_phys_base: usize = 0;
 /// own slot. Limited to ONE outstanding borrow per task; deep nesting
 /// inside ext2/fat32 path-walks needs caller-passed buffers.
 ///
-/// Cost: 4KB × MAX_PROCS = 512KB BSS at MAX_PROCS=128.
-pub var io_scratch_pool: [MAX_PROCS][4096]u8 align(4096) =
-    [_][4096]u8{[_]u8{0} ** 4096} ** MAX_PROCS;
-
+/// It is a page of the task's stack window (tasks.scratchOf).
+///
 /// Boot-time fallback. Returned by currentIoScratch when no current_pid
 /// is set (e.g. fs init runs from kmain before SMP/pid bring-up). Boot
 /// is single-threaded at this point so no concurrency exposure.
@@ -109,9 +81,9 @@ var boot_io_scratch: [4096]u8 align(4096) = [_]u8{0} ** 4096;
 
 /// Return the current task's I/O scratch slot, or a boot-time fallback
 /// when no current_pid is set (early kmain fs init). Callers MUST NOT
-/// nest borrows on the same task — see io_scratch_pool docs.
+/// nest borrows on the same task: see above.
 pub fn currentIoScratch() *[4096]u8 {
-    if (smp.currentPid()) |pid| return &io_scratch_pool[pid];
+    if (smp.currentPid()) |pid| return tasks.scratchOf(pid);
     return &boot_io_scratch;
 }
 
@@ -122,11 +94,13 @@ pub fn currentIoScratch() *[4096]u8 {
 ///
 /// Held for one copy at a time and never across another file read. A fault
 /// on the way out reads files into kernel frames, which take no buffer.
-var copy_buf_pool: [MAX_PROCS][4096]u8 align(4096) = @splat(@splat(0));
+///
+/// A page of the task's stack window (tasks.copyBufOf); this one is for the
+/// time before there are tasks.
 var boot_copy_buf: [4096]u8 align(4096) = @splat(0);
 
 pub fn currentCopyBuf() *[4096]u8 {
-    if (smp.currentPid()) |pid| return &copy_buf_pool[pid];
+    if (smp.currentPid()) |pid| return tasks.copyBufOf(pid);
     return &boot_copy_buf;
 }
 
@@ -183,7 +157,7 @@ pub const WaitKind = enum(u8) {
     desktop, // wait_target = 0. The desktop task parks here when wake.isDue() + all input checks are idle; woken by the BSP idle loop (instant, input path), the IRQ0 due-check (≤10ms backstop), or wakeExpired at its self-wake deadline.
     compositor, // wait_target = 0. The GPU compositor task parks here between frames; woken by requestRender's process.wake (any CPU) or by wakeExpired at its liveness backstop (gpu_compositor.PARK_BACKSTOP_TICKS).
     acpid, // wait_target = 0. The acpid thread parks here between SCI events; the SCI handler stamps wake_tick = now (+ wake_pending, the virtio-gpu IRQ pattern) and wakeExpired readies it; ACPID_BACKSTOP_TICKS bounds a missed stamp.
-    poll, // wait_target = 0. A Linux poll/ppoll; fdpoll.wakePollers wakes it by pid, wakeExpired at its timeout (wake_tick, 0 for none).
+    poll, // wait_target = 0. A wait for files (poll, a socket, an epoll set); fdpoll.notify wakes it by pid, wakeExpired at its timeout (wake_tick, 0 for none).
     win_event, // wait_target = 0. sysWaitEvent; the desktop wakes it by pid once its focused window has events (event_wait.notify), wakeExpired at its timeout (wake_tick, 0 for none).
 };
 
@@ -203,7 +177,7 @@ pub const PCB = struct {
     // Access-tag legend (see docs/STYLE.md): (p:lock) protected by lock,
     // (a) atomic, (c) const-after-init. Fields without a tag are
     // owner-pid / owner-CPU only.
-    state: State = .unused, // (a) mutate via sched.setState — setstate_locks[pid] serializes
+    state: State = .unused, // (a) mutate via sched.setState — the slot's lock (sched.Slot) serializes
     kernel_esp: usize = 0, // (p:rq.lock) switchTo saves on switch-out
     kernel_stack_top: usize = 0, // (c) assigned at allocKstack
     // VMM fields
@@ -225,7 +199,7 @@ pub const PCB = struct {
     // isTextBusy to implement ETXTBSY: a write/truncate of a file whose inum
     // matches a live process's text_inum is refused, so a process can't pull
     // the rug from under its own (or another's) loader. (2026-06-04)
-    text_inum: u32 = 0, // (c) set once at load
+    text_inum: u32 = 0, // (c) set once at load (setText)
     // Absolute path of the executable, for /proc/self/exe; empty when the
     // launch path didn't name one.
     exe_path: [255]u8 = [_]u8{0} ** 255, // (c) set at exec
@@ -346,10 +320,6 @@ pub const PCB = struct {
     // Lowest break: the page after the image (the loader sets it). Linux brk
     // never moves the break below it.
     brk_base: usize = memmap.USER_BRK_INITIAL, // (c) set at exec
-    /// The lead pid whose as_lock this task holds or awaits from outside its
-    /// own group (the io_uring worker, copying for its owner), else
-    /// NO_FOREIGN_LOCK: tearDownTask releases that one too. Owner-pid only.
-    foreign_as_lock: u8 = NO_FOREIGN_LOCK,
     // Swap clock cursor (a user VA): reclaimViaSwap resumes its cold-page
     // eviction scan from here so it doesn't rescan already-evicted pages on
     // every fault (turns an O(n^2) linear-scan workload into O(n)).
@@ -387,7 +357,7 @@ pub const PCB = struct {
     // 0 means "no parent" (kernel-spawned, e.g. desktop). When this process
     // exits, killProcess/destroyCurrent looks for procs[parent_pid] with a
     // matching wait_kind == .waitpid and wakes it.
-    parent_pid: u8 = 0, // (c) set at create/fork
+    parent_pid: tasks.Pid = 0, // (c) set at create/fork
     // True once the parent ended first: nobody waits for this process, so
     // it is freed as it ends. parent_pid then names the slot getppid shows.
     orphan: bool = false, // (a) the dying parent sets it
@@ -400,6 +370,13 @@ pub const PCB = struct {
     // Scheduler skips PCBs with wait_kind != .none.
     wait_kind: WaitKind = .none, // (a) blockOn writes; wake() reads cross-CPU
     wait_target: u32 = 0, // (a) read by wake() to match waiters
+    // Counted among the sleepers of the virtio-gpu control queue (ctrlq.zig).
+    gpu_asleep: bool = false, // under ctrlq.zig's q_lock
+    // In sysWaitEvent: the desktop wakes it for an event of its window
+    // (ui/desktop/event_wait.zig).
+    awaits_event: bool = false, // (a)
+    // The child a wait4 is for, NO_PID for any of several.
+    awaits_child: tasks.Pid = tasks.NO_PID, // (a)
     // --- POSIX signals (src/signals.zig) ---
     // Signals sent to this task and not yet delivered: bit signals.bit(N)
     // for signal N.
@@ -455,8 +432,8 @@ pub const PCB = struct {
 
     // --- Job control (POSIX stop/cont) ----------------------------------
     // True while job-control-stopped (default action of SIGSTOP/SIGTSTP/
-    // SIGTTIN/SIGTTOU). pickNext skips a job_stopped pid so it burns zero CPU,
-    // but the task stays in a NORMAL runnable state (.running→.ready), never
+    // SIGTTIN/SIGTTOU). The pickers put a job_stopped pid aside
+    // (runqueue.Rq.stopped) so it burns zero CPU, but the task stays in a NORMAL runnable state (.running→.ready), never
     // .sleeping — flipping a still-running, mid-delivery task to .sleeping is
     // the "running-but-marked-sleeping" double-dispatch hazard the blockOn
     // idiom avoids by descheduling in the same breath, which we can't do from
@@ -484,8 +461,9 @@ pub const PCB = struct {
     // etc. — is owned by `procs[tgid]`. The page fault handler reads
     // `procs[pcb.tgid].regions` so all threads see the same address space.
     //
-    // 0xFF means "not assigned yet"; create() and clone() fill it in.
-    tgid: u8 = 0xFF, // (c) set at create/clone
+    // A slot's own number until create() and clone() fill it in: a stale
+    // reader indexes by it, so it is always some slot.
+    tgid: tasks.Pid = tasks.NO_PID, // (a) set at create/clone
     // Set on the lead when the whole group is being killed (exit_group,
     // killThreadGroup), before the pass over its threads: a clone that
     // sees it gives up, so no thread can slip in behind the pass.
@@ -674,6 +652,8 @@ pub const PCB = struct {
     acct_run_ticks: u64 = 0, // (p:rq.lock) the CPU it runs on
     /// On a lead: acct_run_ticks of the group's threads that ended.
     ended_run_ticks: u64 = 0, // under sched.zig's cpu_fold_lock
+    /// On a lead: goes up before and after a thread's ticks move to it.
+    fold_seq: u32 = 0, // (a) likewise
     /// Page faults serviced for this PCB (user-mode). Includes lazy
     /// region fault-ins, NOT supervisor-mode kernel faults.
     acct_pf_count: u32 = 0,
@@ -720,8 +700,8 @@ pub fn recordSyscall(pcb: *PCB, sys_num: u16) void {
 }
 
 /// Print this PCB's recent syscall ring, newest first.
-pub fn dumpSyscallRing(pid: u8) void {
-    if (pid >= MAX_PROCS) return;
+pub fn dumpSyscallRing(pid: tasks.Pid) void {
+    if (pid >= tasks.count()) return;
     const pcb = &procs[pid];
     debug.klog("[syscall-ring pid={d}] last {d} (newest first):", .{ pid, SYSCALL_RING_LEN });
     var i: u8 = 0;
@@ -795,12 +775,12 @@ pub fn noKillLeave() void {
 /// `pid` took / no longer holds a sleeping lock (PCB.sleep_locks). The drop
 /// may come from another task; a dying holder's count goes with its slot.
 pub fn sleepLockTaken(pid: usize) void {
-    if (pid >= MAX_PROCS) return;
+    if (pid >= tasks.count()) return;
     _ = @atomicRmw(u16, &procs[pid].sleep_locks, .Add, 1, .monotonic);
 }
 
 pub fn sleepLockDropped(pid: usize) void {
-    if (pid >= MAX_PROCS) return;
+    if (pid >= tasks.count()) return;
     const p = &procs[pid].sleep_locks;
     var seen = @atomicLoad(u16, p, .monotonic);
     while (seen != 0) {
@@ -828,9 +808,6 @@ pub const REGION_MERGEABLE: u8 = 1;
 /// was not open for writing. mprotect may not give it PROT_WRITE (EACCES,
 /// as on Linux): its stores would go into the file.
 pub const REGION_NO_WRITE: u8 = 2;
-
-/// PCB.foreign_as_lock: no lock outside the task's own group.
-pub const NO_FOREIGN_LOCK: u8 = 0xFF;
 
 // One region of a user address space — an element of `PCB.regions`, so the
 // access discipline is `(p:as_lock)` inherited from there.
@@ -951,7 +928,9 @@ const RegionAlloc = struct {
 
 pub const RegionSet = vma.Set(LazyRegion, RegionAlloc);
 
-pub var procs: [MAX_PROCS]PCB = [_]PCB{.{}} ** MAX_PROCS;
+/// The PCBs by slot. Those below tasks.count() are there; loops over tasks
+/// go by tasks.live().
+pub const procs = tasks.slotArray(.pcb, PCB);
 
 // Tick counter incremented by IRQ0 of the BSP, and behind by up to ten ticks
 // while the BSP idles: a deadline starts from nowTick().
@@ -980,57 +959,6 @@ pub var wake_handler_runs: [smp.MAX_CPUS]u64 = blk: {
     break :blk x;
 };
 
-/// Plant the unmapped guard page at the bottom of every kstack pool slot.
-/// Must run after pmm/paging are up and BEFORE the first user process is
-/// created (see comment on kstack_pool for the chicken-and-egg with
-/// vmm.createAddressSpace). Idempotent.
-///
-/// UEFI path is currently skipped: the firmware's 1GB huge pages need a
-/// 1GB→2MB→4KB triple-split, and PMM-allocated PT pages end up at addresses
-/// (0x1C40000+) that get corrupted by something between install and use,
-/// triple-faulting the kernel on a "not-present" instruction-fetch from a
-/// kernel .text page that the split *did* map. Multiboot only needs a
-/// 2MB→4KB split and works fine. Disabling on UEFI keeps stack overflow
-/// detection on Multiboot while UEFI is investigated separately.
-pub fn initKstackGuards() void {
-    const pmm = @import("../mm/pmm.zig");
-    const paging = @import("../mm/paging.zig");
-    // Allocate the kstack pool from PMM as ONE contiguous block (was static
-    // BSS). Contiguous so the physmap VA is linear → slot i at base + i*SLOT,
-    // identical to the old array math. At boot the free list is pristine, so a
-    // multi-MB contiguous block is readily available.
-    const frames: u32 = @intCast(KSTACK_POOL_BYTES / 4096);
-    const block_phys = pmm.allocContiguous(frames) orelse {
-        debug.klog("[proc] FATAL: kstack pool alloc failed ({d} frames / {d} KB)\n", .{ frames, KSTACK_POOL_BYTES / 1024 });
-        @panic("kstack pool allocation failed");
-    };
-    kstack_pool_phys_base = block_phys.raw();
-    const region_va = block_phys.toVirt().raw();
-    kstack_pool = @ptrFromInt(region_va);
-    // BSS was zero-initialized; preserve that — the kstack scanners and the
-    // base canary both read these bytes.
-    @memset(@as([*]u8, @ptrFromInt(region_va))[0..KSTACK_POOL_BYTES], 0);
-    debug.klog("[proc] kstack pool: {d} slots PMM-backed @ phys 0x{X} va 0x{X} ({d} KB)\n", .{ MAX_PROCS, block_phys.raw(), region_va, KSTACK_POOL_BYTES / 1024 });
-
-    // Punch the unmapped guard page at the bottom of every slot so a stack
-    // overflow #PFs (a kernel-mode not-present fault → fatal autopsy, since the
-    // demand-pager only services user-mode faults).
-    //
-    // PREMISE SHIFT (2026-06-04): the pool used to live in the PML4[511] image
-    // window (2 MB pages → a single 2MB→4KB split). It's now in the physmap
-    // (PML4[256]), which boot.asm maps with 1 GB pages on BOTH bootloaders, so
-    // Multiboot now exercises the SAME 1GB→2MB→4KB triple-split the UEFI
-    // carve-out blames. splitToPte handles it, but the first guard install is
-    // the thing to boot-verify on Multiboot (triple-fault here = the 1GB-split
-    // PT page, not firmware).
-    for (0..MAX_PROCS) |i| {
-        const slot_base = region_va + i * KSTACK_SLOT_SIZE;
-        if (!paging.installGuardPage(slot_base)) {
-            debug.klog("[proc] guard page install failed for slot {d} @ 0x{X}\n", .{ i, slot_base });
-        }
-    }
-}
-
 // =============================================================================
 // P4: base-of-kstack canary (2026-06-04 debug-infra pass)
 // =============================================================================
@@ -1054,40 +982,27 @@ pub inline fn stackCanaryValue(pid: usize) u64 {
     return 0xCA11AB1E_5AFE_0000 ^ @as(u64, pid);
 }
 
-/// Address of the canary word: the lowest qword of the body, just above the
-/// 4 KB guard page. Always-mapped BSS for pool-backed stacks.
+/// Address of the canary word: the lowest qword of the stack, just above
+/// what is not mapped.
 inline fn stackCanaryAddr(pid: usize) usize {
-    return @intFromPtr(&kstack_pool[pid]) + KSTACK_GUARD_SIZE;
-}
-
-/// True iff `pid` runs on its own pool slot (vs a heap-backed kstack of
-/// non-default size, whose true base isn't top-KSTACK_SIZE — we skip those).
-inline fn kstackPoolBacked(pid: usize) bool {
-    return procs[pid].kernel_stack_top ==
-        @intFromPtr(&kstack_pool[pid]) + KSTACK_SLOT_SIZE;
+    return tasks.stackTop(pid) - KSTACK_SIZE;
 }
 
 /// Plant (or refresh) `pid`'s base canary. Called at every create site so a
-/// reused slot starts each life clean. No-op for non-pool-backed stacks. MUST
-/// run after kernel_stack_top is assigned (the pool-backed gate reads it).
+/// reused slot starts each life clean.
 pub fn plantStackCanary(pid: usize) void {
     if (!STACK_CANARY_ENABLE) return;
-    if (pid >= MAX_PROCS) return;
-    if (!kstackPoolBacked(pid)) return;
+    if (pid >= tasks.count()) return;
     @as(*u64, @ptrFromInt(stackCanaryAddr(pid))).* = stackCanaryValue(pid);
 }
 
 /// Verify `pid`'s base canary. Returns true when intact OR not-applicable
-/// (disabled / never-created / heap-backed); false ONLY on a real mismatch.
-/// Gated on expected_kstack_tops != 0 AND pool-backed, so it can fire only for
-/// a properly-created pool task — never a false positive on a bootstrap or
-/// unused slot. The canary address is always-mapped BSS, so the read can't
-/// fault.
+/// (disabled / never-created); false ONLY on a real mismatch. For the task
+/// about to run: its stack is mapped while expected_kstack_tops has it.
 pub inline fn checkStackCanary(pid: usize) bool {
     if (!STACK_CANARY_ENABLE) return true;
-    if (pid >= MAX_PROCS) return true;
-    if (@atomicLoad(usize, &expected_kstack_tops[pid], .acquire) == 0) return true;
-    if (!kstackPoolBacked(pid)) return true;
+    if (pid >= tasks.count()) return true;
+    if (@atomicLoad(usize, expected_kstack_tops.at(pid), .acquire) == 0) return true;
     const ok = @as(*const u64, @ptrFromInt(stackCanaryAddr(pid))).* == stackCanaryValue(pid);
     if (!ok) _ = @atomicRmw(u64, &stack_canary_miss, .Add, 1, .monotonic);
     return ok;
@@ -1101,18 +1016,17 @@ pub fn stackCanaryMismatches() u64 {
 }
 
 /// True if `top` is a plausible kernel_stack_top value — the HIGH edge of
-/// one of kstack_pool's slots, the only place any task's kstack lives (see
-/// createKernelTask). Used by gdt.setTssRsp0 to catch a corrupted
+/// a slot's stack window, the only place any task's kstack lives. Used by
+/// gdt.setTssRsp0 to catch a corrupted
 /// PCB.kernel_stack_top BEFORE it leaks into TSS.RSP0 (which both the
 /// IDT-gate AND the syscall-entry path read).
 pub fn isValidKstackTopShape(top: usize) bool {
-    const base = @intFromPtr(&kstack_pool[0]);
-    const end = base + MAX_PROCS * KSTACK_SLOT_SIZE;
-    return top > base and top <= end and ((top - base) % KSTACK_SLOT_SIZE) == 0;
+    const last = tasks.stackAddr(top -% 1) orelse return false;
+    return last.off == tasks.STACK_STRIDE - 1;
 }
 
 /// Per-PID expected kernel_stack_top — set ONCE at create() and immutable
-/// for the life of the slot. Lives in a separate static array (not in PCB)
+/// for the life of the slot. Lives in a separate table (not in PCB)
 /// so a wild writer that scribbles inside procs[i] can't simultaneously
 /// corrupt the witness. setTssRsp0 cross-checks PCB.kernel_stack_top
 /// against expected_kstack_tops[pid] — mismatch = corruption, panic
@@ -1122,7 +1036,7 @@ pub fn isValidKstackTopShape(top: usize) bool {
 ///     procs[3] — the smoking gun for the wild-RIP bug we've been chasing)
 ///   - wild stores into procs[].kernel_stack_top from anywhere
 ///   - stale PCB residue after slot recycle
-pub var expected_kstack_tops: [MAX_PROCS]usize = [_]usize{0} ** MAX_PROCS;
+pub const expected_kstack_tops = tasks.Field(.expected_top);
 
 /// Verdict for a dispatch-time kernel_stack_top check. Separates the BENIGN
 /// "no witness recorded" case from a genuine cross-PCB leak:
@@ -1142,8 +1056,8 @@ pub var expected_kstack_tops: [MAX_PROCS]usize = [_]usize{0} ** MAX_PROCS;
 pub const KstackTopVerdict = enum { ok, no_witness, mismatch };
 
 pub fn kstackTopVerdict(pid: usize, top: usize) KstackTopVerdict {
-    if (pid >= MAX_PROCS) return .mismatch; // out-of-range pid: a real bug, not a race
-    const expected = @atomicLoad(usize, &expected_kstack_tops[pid], .acquire);
+    if (pid >= tasks.count()) return .mismatch; // out-of-range pid: a real bug, not a race
+    const expected = @atomicLoad(usize, expected_kstack_tops.at(pid), .acquire);
     if (expected == 0) return .no_witness; // witness not recorded (create-pre-stamp / teardown race)
     return if (top == expected) .ok else .mismatch;
 }
@@ -1159,17 +1073,12 @@ pub fn isValidKstackTop(pid: usize, top: usize) bool {
     return kstackTopVerdict(pid, top) == .ok;
 }
 
-/// True if `addr` falls inside any kstack pool guard region (bottom 4KB of a
-/// slot). Used by the page-fault handler to flag stack overflow definitively.
-pub fn addrInKstackGuard(addr: usize) ?u8 {
-    const base = @intFromPtr(&kstack_pool[0]);
-    const total = MAX_PROCS * KSTACK_SLOT_SIZE;
-    if (addr < base or addr >= base + total) return null;
-    const off = addr - base;
-    const slot = off / KSTACK_SLOT_SIZE;
-    const within = off % KSTACK_SLOT_SIZE;
-    if (within >= KSTACK_GUARD_SIZE) return null;
-    return @intCast(slot);
+/// The slot under whose kernel stack `addr` is, within its window. Used by
+/// the page-fault handler to flag stack overflow definitively.
+pub fn addrInKstackGuard(addr: usize) ?tasks.Pid {
+    const at = tasks.stackAddr(addr) orelse return null;
+    if (at.off >= config.KSTACK_GUARD_SIZE) return null;
+    return @intCast(at.slot);
 }
 
 
@@ -1191,18 +1100,32 @@ pub fn getPCB(pid: usize) *PCB {
     return &procs[pid];
 }
 
+/// (a) How many processes run an image whose inode falls into each bucket.
+var text_users: [1024]u32 = @splat(0);
+
+/// `pcb`'s process runs the image of ext2 inode `inum` from here on; 0: none.
+pub fn setText(pcb: *PCB, inum: u32) void {
+    if (inum != 0) _ = @atomicRmw(u32, &text_users[inum % text_users.len], .Add, 1, .monotonic);
+    const was = pcb.text_inum;
+    pcb.text_inum = inum;
+    if (was != 0) _ = @atomicRmw(u32, &text_users[was % text_users.len], .Sub, 1, .monotonic);
+}
+
 /// ETXTBSY oracle: is `inum` the executable image of any live process?
 /// Walks procs[] for a slot whose text_inum matches (skipping slots without a
 /// loaded-and-running image: .unused = free, .loading = text not mapped yet,
 /// .zombie = execution already ended). Used by vfs.write and ext2.truncate to
 /// refuse mutating a file that's currently being executed — POSIX ETXTBSY.
 /// Inode-keyed, so path aliases (/bin/redteam.elf vs //bin//redteam.elf)
-/// collapse to the same identity. O(MAX_PROCS) reads, no lock: text_inum is
+/// collapse to the same identity. A look at every task, which `text_users`
+/// spares nearly every write; no lock: text_inum is
 /// (c) set-once-at-load, and a single missed/extra write is benign here (the
 /// harness scratch-file fence is the belt to this suspenders). (2026-06-04)
 pub fn isTextBusy(inum: u32) bool {
-    if (inum == 0) return false;
-    for (&procs, 0..) |*p, i| {
+    if (inum == 0 or @atomicLoad(u32, &text_users[inum % text_users.len], .monotonic) == 0) return false;
+    var it = tasks.live();
+    while (it.next()) |i| {
+        const p = &procs[i];
         const st = p.state;
         if (st == .unused or st == .loading) continue;
         // A lead whose thread ended while other threads of it live (a main
@@ -1216,7 +1139,7 @@ pub fn isTextBusy(inum: u32) bool {
 /// Read the raw u8 state byte for a pid. Used by stack-alias detector and
 /// other off-process diagnostics that don't want to import the State enum.
 pub fn getStateRaw(pid: usize) u8 {
-    if (pid >= MAX_PROCS) return 0xFF;
+    if (pid >= tasks.count()) return 0xFF;
     return @atomicLoad(u8, @as(*const u8, @ptrCast(&procs[pid].state)), .acquire);
 }
 
@@ -1246,7 +1169,8 @@ pub fn setCurrent(pid: usize) void {
 pub fn printProcesses() void {
     vga.print("PID  STATE\n", .{});
     vga.print("---  -----\n", .{});
-    for (0..MAX_PROCS) |i| {
+    var it = tasks.live();
+    while (it.next()) |i| {
         const state_str: []const u8 = switch (procs[i].state) {
             .unused => continue,
             .ready => "ready",
@@ -1274,7 +1198,6 @@ pub fn getCurrentPid() u32 {
 // blockOnSwapEvict, wake, wakeMutexWaiters, wakeSwapEvictWaiters,
 // wakeExpired, deliverDueAlarms, kernelSleepMs.
 // Types: BlockResult, FutexResult.
-// Vars: setstate_in_flight (pub, internal use only — no external readers).
 // Note: `kick_handler_runs` / `wake_handler_runs` arrays stay above in
 // THIS file (see comment there) — sched.zig writes to them via
 // `process.X[idx]`.
@@ -1343,6 +1266,7 @@ pub const abortLoading = @import("lifecycle.zig").abortLoading;
 pub const killThreadGroup = @import("lifecycle.zig").killThreadGroup;
 pub const pinnedLead = @import("lifecycle.zig").pinnedLead;
 pub const reparentChildren = @import("lifecycle.zig").reparentChildren;
+pub const setParent = @import("lifecycle.zig").setParent;
 pub const maybeReapZombies = @import("lifecycle.zig").maybeReapZombies;
 pub const nudgeKilled = @import("lifecycle.zig").nudgeKilled;
 pub const reapStaleZombies = @import("lifecycle.zig").reapStaleZombies;
@@ -1354,7 +1278,7 @@ pub const reapZombieOf = @import("lifecycle.zig").reapZombieOf;
 pub const hasEnded = @import("lifecycle.zig").hasEnded;
 pub const findZombieChild = @import("lifecycle.zig").findZombieChild;
 // Internal-only helpers (allocSlot, resetPcbExceptState, kernelIdle,
-// waitForPidOffCpu, closePipeFds, parentIsWaiting, TerminateOp,
+// waitForPidOffCpu, closePipeFds, TerminateOp,
 // tearDownTask, freeElfBuf) live only in lifecycle.zig — no re-export.
 
 // --- Page fault + lazy regions + swap-in — moved to fault.zig (#810) ---
@@ -1369,7 +1293,7 @@ pub const handleKernelUserFault = @import("fault.zig").handleKernelUserFault;
 pub const prefaultUserRange = @import("fault.zig").prefaultUserRange;
 
 
-pub fn setName(pid: u8, name: []const u8) void {
+pub fn setName(pid: tasks.Pid, name: []const u8) void {
     const len = @min(name.len, 16);
     @memcpy(procs[pid].name[0..len], name[0..len]);
     procs[pid].name_len = @intCast(len);
@@ -1408,6 +1332,6 @@ pub fn populateArgv(
     }
 }
 
-pub fn getName(pid: u8) []const u8 {
+pub fn getName(pid: tasks.Pid) []const u8 {
     return procs[pid].name[0..procs[pid].name_len];
 }

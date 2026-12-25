@@ -28,6 +28,7 @@ const sched_asm = @import("../proc/sched_asm.zig");
 const apic = @import("../irq/apic.zig");
 
 const common = @import("common.zig");
+const tasks = @import("../proc/tasks.zig");
 const validateUserPtr = common.validateUserPtr;
 const validateUserPtrAligned = common.validateUserPtrAligned;
 const validateUserPtrWrite = common.validateUserPtrWrite;
@@ -59,7 +60,7 @@ pub fn sysExit() u32 {
 }
 
 pub fn sysGetpid() u32 {
-    return process.getCurrentPid();
+    return pid_nr.of(smp.currentPid() orelse return E_FAULT);
 }
 
 pub fn sysYield() u32 {
@@ -109,10 +110,9 @@ pub fn sysForkPlaceholder() u32 {
 /// `cpu.syscall.sysFork` and panics as a wild writer. Same gotcha as
 /// cloneCurrent's caller — see memory note `feedback_watch_whitelist_inlining`.
 pub fn sysFork(frame: *signals.SyscallFrame) u32 {
-    if (@call(.never_inline, process.forkCurrent, .{ frame, process.ForkSpec{} })) |child_pid| {
-        return @intCast(child_pid);
-    }
-    return E_AGAIN;
+    var nr: u32 = 0;
+    _ = @call(.never_inline, process.forkCurrent, .{ frame, process.ForkSpec{ .child_nr = &nr } }) catch return E_AGAIN;
+    return nr;
 }
 
 // --- Sessions / process groups (#93..#97) ----------------------------------
@@ -128,17 +128,22 @@ pub fn sysFork(frame: *signals.SyscallFrame) u32 {
 /// distinct from any pgid in the system.
 pub fn sysSetsid() u32 {
     const lead = process.leader(process.currentPCB() orelse return E_FAULT);
-    _ = session.startSession(lead) catch return E_PERM;
-    return lead.tgid;
+    return session.startSession(lead) catch E_PERM;
 }
 
 /// The process a native call names by `arg_pid` (0: the caller's), or null.
 fn processArg(arg_pid: u32) ?*process.PCB {
     if (arg_pid == 0) return process.leader(process.currentPCB() orelse return null);
-    if (arg_pid >= process.MAX_PROCS) return null;
-    const s = process.procs[arg_pid].state;
-    if (s == .unused or s == .loading) return null;
-    return process.leader(&process.procs[arg_pid]);
+    return process.leader(&process.procs[pid_nr.slotOf(arg_pid) orelse return null]);
+}
+
+/// The thread `arg_pid` names (0: the caller), which must be of the caller's
+/// process.
+fn ownThread(arg_pid: u32) error{ NoSuch, NotOurs }!tasks.Pid {
+    const me: tasks.Pid = @intCast(smp.currentPid() orelse return error.NoSuch);
+    if (arg_pid == 0) return me;
+    const target = pid_nr.slotOf(arg_pid) orelse return error.NoSuch;
+    return if (process.procs[target].tgid == process.procs[me].tgid) target else error.NotOurs;
 }
 
 /// setpgid(pid, pgid) — move process `pid` (or self if pid==0) into the
@@ -154,15 +159,11 @@ fn processArg(arg_pid: u32) ?*process.PCB {
 ///   * `pgid`, if nonzero, must already exist as some process's pgid in
 ///     the caller's session, OR equal `pid` (creating a fresh group led
 ///     by the target).
-///
-/// A group or session id is a number (pid_nr.zig); these calls give and
-/// take the slot of its leader while that process lives, so a native
-/// program goes on seeing `getpgrp() == getpid()` in a group it leads.
 pub fn sysSetpgid(arg_pid: u32, arg_pgid: u32) u32 {
-    if (arg_pid >= process.MAX_PROCS or arg_pgid >= pid_nr.LIMIT) return E_INVAL;
+    if (arg_pid >= pid_nr.LIMIT or arg_pgid >= pid_nr.LIMIT) return E_INVAL;
     const caller = process.leader(process.currentPCB() orelse return E_FAULT);
     const target = processArg(arg_pid) orelse return E_SRCH;
-    const pgid = if (arg_pgid == 0) target.pid_nr else pid_nr.fromNativeId(arg_pgid);
+    const pgid = if (arg_pgid == 0) target.pid_nr else arg_pgid;
     session.setGroup(caller, target, pgid) catch return E_PERM;
     return 0;
 }
@@ -172,21 +173,19 @@ pub fn sysSetpgid(arg_pid: u32, arg_pgid: u32) u32 {
 /// kernel idle PCB would give).
 pub fn sysGetpgrp() u32 {
     const pcb = process.currentPCB() orelse return 0;
-    return pid_nr.nativeId(process.leader(pcb).pgid);
+    return process.leader(pcb).pgid;
 }
 
 /// getpgid(pid) — return process `pid`'s pgid (or self if pid==0).
 pub fn sysGetpgid(arg_pid: u32) u32 {
-    if (arg_pid >= process.MAX_PROCS) return E_INVAL;
-    const target = processArg(arg_pid) orelse return E_SRCH;
-    return pid_nr.nativeId(target.pgid);
+    if (arg_pid >= pid_nr.LIMIT) return E_INVAL;
+    return (processArg(arg_pid) orelse return E_SRCH).pgid;
 }
 
 /// getsid(pid) — return process `pid`'s sid (or self if pid==0).
 pub fn sysGetsid(arg_pid: u32) u32 {
-    if (arg_pid >= process.MAX_PROCS) return E_INVAL;
-    const target = processArg(arg_pid) orelse return E_SRCH;
-    return pid_nr.nativeId(target.sid);
+    if (arg_pid >= pid_nr.LIMIT) return E_INVAL;
+    return (processArg(arg_pid) orelse return E_SRCH).sid;
 }
 
 /// Spawn a new thread that shares the calling process's address space.
@@ -200,13 +199,12 @@ pub fn sysClone(entry: u32, stack_top: u32, arg: u32) u32 {
     // watch.zig:isLegitKernelEspWriter whitelists the create-path by symbol
     // name, so inlining cloneCurrent into sysClone makes the watchpoint
     // false-positive on its kesp writes.
-    const tid = @call(.never_inline, process.cloneCurrent, .{
+    return @call(.never_inline, process.cloneCurrent, .{
         @as(usize, @intCast(entry)),
         @as(usize, @intCast(stack_top)),
         @as(usize, @intCast(arg)),
         @as(u64, 0),
-    }) orelse return E_INVAL;
-    return @intCast(tid);
+    }) orelse E_INVAL;
 }
 
 /// Set this thread's IA32_FS_BASE — the architectural %fs base used by
@@ -278,11 +276,11 @@ pub fn sysSleep(ms: u32) u32 {
     const ticks = (@as(u64, ms) + 9) / 10;
     const deadline = process.nowTick() +% ticks;
     @atomicStore(u64, &pcb.wake_tick, deadline, .release);
-    @import("../proc/sched.zig").registerWakeDeadline(deadline);
+    @import("../proc/sched.zig").registerWakeDeadline(cur_pid, deadline);
     process.setState(cur_pid, .sleeping);
     // A tick between the registration and the state flip (this body runs
     // IF=1, and the BSP ticks for any CPU) saw us .running with the
-    // deadline due and dropped it from the wake cache. setState's locked
+    // deadline due and dropped it. setState's locked
     // cmpxchg orders the flip before this re-read. Already due: stay
     // runnable, and the softYield below is a plain yield.
     if (process.tick_count >= deadline) process.setState(cur_pid, .running);
@@ -295,7 +293,8 @@ pub fn sysSleep(ms: u32) u32 {
 }
 
 pub fn sysExec(name_ptr: u32, name_len: u32) u32 {
-    return execCommon(name_ptr, name_len, false);
+    if (!validateUserPtr(name_ptr, @min(name_len, 100))) return E_FAULT;
+    return releaseChild(execCommon(name_ptr, name_len) orelse return 0xFFFFFFFF);
 }
 
 /// Shared body of sysExec/sysExecAs. The child is created HELD (.loading —
@@ -306,12 +305,11 @@ pub fn sysExec(name_ptr: u32, name_len: u32) u32 {
 /// with console fds (output invisible in graphics mode), the default cwd,
 /// and its own pgid (foreground Ctrl+C miss) for the first quantum.
 ///
-/// hold_for_caller=true returns with the child STILL held — sysExecAs needs
-/// to apply fd remaps first. That caller MUST release via
-/// process.assignInitialCpu + setState(.ready), in that order.
-fn execCommon(name_ptr: u32, name_len: u32, hold_for_caller: bool) u32 {
+/// Returns with the child STILL held — sysExecAs has fd remaps to apply
+/// first: the caller releases it (releaseChild).
+fn execCommon(name_ptr: u32, name_len: u32) ?tasks.Pid {
     const actual_len = @min(name_len, 100);
-    if (!validateUserPtr(name_ptr, actual_len)) return E_FAULT;
+    if (!validateUserPtr(name_ptr, actual_len)) return null;
     const name_bytes: [*]const u8 = @ptrFromInt(@as(usize, name_ptr));
 
     // Copy full string to kernel stack BEFORE switching page directories
@@ -355,7 +353,7 @@ fn execCommon(name_ptr: u32, name_len: u32, hold_for_caller: bool) u32 {
     const caller_space: @import("../cpu/mmu/pcid.zig").Space = if (process.currentPCB()) |pcb| pcb.space else .none;
     @import("../cpu/mmu/pcid.zig").loadKernel(paging.getKernelPageDirPhys());
 
-    var pid: u32 = 0xFFFFFFFF;
+    var pid: ?tasks.Pid = null;
     {
         // Hand the loader the parsed name + full exec string so it sets the
         // child's name and real argv before any Linux initial-stack build.
@@ -374,7 +372,7 @@ fn execCommon(name_ptr: u32, name_len: u32, hold_for_caller: bool) u32 {
             // Track parent for waitpid (Task #73). 0 means kernel-spawned;
             // we use the current process's pid here, which is non-zero for
             // any user-mode caller (idle is pid 0 and never calls exec).
-            process.getPCB(@intCast(p)).parent_pid = @intCast(process.getCurrentPid());
+            process.setParent(p, process.getCurrentPid());
             const child_pcb = process.getPCB(@intCast(p));
             // Inherit stdio (fd 0/1/2) from the caller. Without this, every
             // child boots with fd 0/1/2 = .console (see process.initFdTable),
@@ -407,8 +405,7 @@ fn execCommon(name_ptr: u32, name_len: u32, hold_for_caller: bool) u32 {
                     // Ctrl+C from the shell could only signal the shell
                     // itself, never the foreground child. setsid() in the
                     // child still escapes (e.g. a daemon double-fork).
-                    child_pcb.pgid = parent.pgid;
-                    child_pcb.sid = parent.sid;
+                    session.inherit(p, process.leader(parent));
                     // CFS: inherit nice + pinned_cpu so `taskset CPU prog`
                     // and `nice N prog` (which fork → set → exec) actually
                     // affect the new program's slot, not just the short-
@@ -429,14 +426,6 @@ fn execCommon(name_ptr: u32, name_len: u32, hold_for_caller: bool) u32 {
             }
             // (name + real argv were set inside loadAndStart, before the Linux
             // initial stack was built — see the LaunchInfo passed above.)
-
-            // Release the held child unless sysExecAs still has fd remaps to
-            // apply. assignInitialCpu BEFORE setState — rqEnter must land on
-            // the right per-CPU runqueue (same order as elf_loader's flip).
-            if (!hold_for_caller) {
-                process.assignInitialCpu(@intCast(p));
-                process.setState(@intCast(p), .ready);
-            }
         }
     }
 
@@ -506,16 +495,7 @@ pub fn sysSetPriority(priority: u32) u32 {
 ///                          deferred (preempt-IPI) if .running on another cpu.
 /// Returns 0 on success, E_INVAL/E_FAULT/E_PERM on error.
 pub fn sysSetAffinity(target_pid: u32, cpu_id: u32) u32 {
-    const me_pcb = process.currentPCB() orelse return E_FAULT;
-    const me_pid: u8 = @intCast(process.getCurrentPid());
-
-    const target: u8 = if (target_pid == 0) me_pid else blk: {
-        if (target_pid >= process.MAX_PROCS) return E_INVAL;
-        break :blk @intCast(target_pid);
-    };
-
-    // Same-tgid permission check — only own threads (pthread-style).
-    if (process.procs[target].tgid != me_pcb.tgid) return E_PERM;
+    const target = ownThread(target_pid) catch |e| return if (e == error.NoSuch) E_INVAL else E_PERM;
 
     const cpu_u8: u8 = if (cpu_id == 0xFFFFFFFF) 0xFF else blk: {
         if (cpu_id >= 0xFF) return E_INVAL;
@@ -537,15 +517,7 @@ pub fn sysSetAffinity(target_pid: u32, cpu_id: u32) u32 {
 ///   0xFFFFFFFF  → error (E_INVAL bad pid, E_PERM different tgid,
 ///                 E_FAULT no caller PCB)
 pub fn sysGetAffinity(target_pid: u32) u32 {
-    const me_pcb = process.currentPCB() orelse return 0xFFFFFFFF;
-    const me_pid: u8 = @intCast(process.getCurrentPid());
-
-    const target: u8 = if (target_pid == 0) me_pid else blk: {
-        if (target_pid >= process.MAX_PROCS) return 0xFFFFFFFF;
-        break :blk @intCast(target_pid);
-    };
-
-    if (process.procs[target].tgid != me_pcb.tgid) return 0xFFFFFFFF;
+    const target = ownThread(target_pid) catch return 0xFFFFFFFF;
 
     const pin = process.getAffinity(target);
     if (pin == 0xFF) return 0; // unpinned
@@ -561,15 +533,7 @@ pub fn sysGetAffinity(target_pid: u32) u32 {
 /// `new_nice` is encoded as i32 over the wire (cast to i8 internally).
 /// Returns 0 on success, E_INVAL/E_PERM/E_FAULT on error.
 pub fn sysSetNice(target_pid: u32, new_nice: u32) u32 {
-    const me_pcb = process.currentPCB() orelse return E_FAULT;
-    const me_pid: u8 = @intCast(process.getCurrentPid());
-
-    const target: u8 = if (target_pid == 0) me_pid else blk: {
-        if (target_pid >= process.MAX_PROCS) return E_INVAL;
-        break :blk @intCast(target_pid);
-    };
-
-    if (process.procs[target].tgid != me_pcb.tgid) return E_PERM;
+    const target = ownThread(target_pid) catch |e| return if (e == error.NoSuch) E_INVAL else E_PERM;
 
     // Decode i32-over-u32 → i8 with clamp. Userspace passes the signed
     // value bit-cast to u32; we sign-extend through i32 first.
@@ -588,15 +552,7 @@ pub fn sysSetNice(target_pid: u32, new_nice: u32) u32 {
 /// 21 to recover. (Linux returns 20-nice; we use a different offset to
 /// keep "0 = error" reserved if we ever reuse that.)
 pub fn sysGetNice(target_pid: u32) u32 {
-    const me_pcb = process.currentPCB() orelse return 0xFFFFFFFF;
-    const me_pid: u8 = @intCast(process.getCurrentPid());
-
-    const target: u8 = if (target_pid == 0) me_pid else blk: {
-        if (target_pid >= process.MAX_PROCS) return 0xFFFFFFFF;
-        break :blk @intCast(target_pid);
-    };
-
-    if (process.procs[target].tgid != me_pcb.tgid) return 0xFFFFFFFF;
+    const target = ownThread(target_pid) catch return 0xFFFFFFFF;
 
     const nice = process.procs[target].nice;
     return @intCast(@as(i32, nice) + 21);
@@ -619,44 +575,35 @@ pub fn sysGetNice(target_pid: u32) u32 {
 /// Returns 0xFFFFFFFF if there is no such child (or the target isn't ours).
 pub fn sysWaitpid(target_pid: u32, status_ptr: u32) u32 {
     if (status_ptr != 0 and !validateUserPtrWrite(status_ptr, 4)) return E_INVAL;
-    _ = process.currentPCB() orelse return E_FAULT; // guard: must have a current task
-    const me: u8 = @intCast(process.getCurrentPid());
+    const me = smp.currentPid() orelse return E_FAULT;
+    // Children are the process's, whichever thread made them.
+    const group = process.procs[me].tgid;
+    const any = target_pid == 0xFFFFFFFF;
+    const target: tasks.Pid = if (any) tasks.NO_PID else pid_nr.slotOf(target_pid) orelse return E_INVAL;
 
-    // Validate target — if a specific pid was named, it must be a child of us
-    // and either alive or already a zombie. Otherwise the wait would never
-    // succeed.
-    if (target_pid != 0xFFFFFFFF) {
-        if (target_pid >= process.MAX_PROCS) return E_INVAL;
-        const child = &process.procs[@intCast(target_pid)];
-        if (child.parent_pid != me) return E_INVAL;
-        if (child.state == .unused) return E_INVAL;
-    } else {
-        // "any child" — make sure at least one child exists. If no children
-        // exist at all, return immediately rather than blocking forever.
-        var any: bool = false;
-        for (0..process.MAX_PROCS) |i| {
-            if (process.procs[i].state != .unused and process.procs[i].parent_pid == me) {
-                any = true;
-                break;
-            }
-        }
-        if (!any) return E_INVAL;
-    }
-
+    const lifecycle = @import("../proc/lifecycle.zig");
+    // Listed before the first look, so a child dying after it wakes us.
+    lifecycle.childWaitEnter(me, target);
+    defer lifecycle.childWaitLeave(me);
     while (true) {
-        if (process.findZombieChild(me, target_pid)) |zpid| {
+        // Reaped by another thread meanwhile, and the slot another's.
+        if (!any and process.procs[target].pid_nr != target_pid) return E_INVAL;
+        if (process.findZombieChild(group, target)) |zpid| {
             // != 0 guards the cast against null; aligned variant also
             // catches misaligned u32 (Zig safety panics on @ptrFromInt
             // to *u32 with non-4-byte-aligned int) and unmapped pages.
             if (status_ptr != 0 and !validateUserPtrWriteAligned(status_ptr, 4, 4)) return E_FAULT;
             // The number first: the reap is of that occupant, so the
             // status read in between is its own.
-            const nr = process.procs[zpid].pid_nr;
+            const nr = if (any) process.procs[zpid].pid_nr else target_pid;
             const status = process.procs[zpid].exit_status;
             if (!process.reapZombieOf(zpid, nr)) continue;
             if (status_ptr != 0) @as(*u32, @ptrFromInt(@as(usize, status_ptr))).* = status;
-            return zpid;
+            return nr;
         }
+
+        // A child must be there: else the wait would never end.
+        if (!(if (any) lifecycle.hasChild(group) else lifecycle.isChild(target, group))) return E_INVAL;
 
         // Block until a child becomes a zombie (woken by killProcess/destroy
         // OR by a signal posted with signals.send). blockOnInterruptible
@@ -675,10 +622,11 @@ pub fn sysWaitpid(target_pid: u32, status_ptr: u32) u32 {
 /// path. pid == self IS allowed (raise()) — the signal is delivered on the
 /// way out of THIS syscall via deliverFromSyscallFrame.
 pub fn sysKill(target_pid: u32, sig: u32) u32 {
-    if (target_pid == 0 or target_pid >= process.MAX_PROCS) return E_INVAL;
+    if (target_pid == 0) return E_INVAL;
+    const target = pid_nr.slotOf(target_pid) orelse return E_INVAL;
     if (sig == 0 or sig >= signals.NATIVE_NSIG) return E_INVAL;
     const sender = if (process.currentPCB()) |me| process.leader(me).pid_nr else 0;
-    if (!signals.killProcess(@intCast(target_pid), sig, .{ .code = signals.SI_USER_CODE, .pid = sender })) return E_INVAL;
+    if (!signals.killProcess(target, sig, .{ .code = signals.SI_USER_CODE, .pid = sender })) return E_INVAL;
     return 0;
 }
 
@@ -815,67 +763,60 @@ pub fn sysPause() u32 {
 /// Layout of one entry as user-space sees it. Must match libc's ProcInfo
 /// extern struct exactly — kernel writes raw bytes via @memcpy.
 const ProcInfoUser = extern struct {
-    pid: u8,
+    pid: u32,
+    parent_pid: u32,
+    tgid: u32,
+    pgid: u32,
+    sid: u32,
     state: u8, // 0=unused, 1=ready, 2=running, 3=sleeping, 4=zombie
-    parent_pid: u8,
     priority: u8, // 0=background, 1=normal, 2=interactive
     last_cpu: u8,
     name_len: u8,
-    _pad: [2]u8 = .{ 0, 0 },
+    nice: i8,
+    assigned_cpu: u8, // current per-CPU rq this PCB is enqueued on
+    pinned_cpu: u8, // sched_setaffinity pin (0xFF = unpinned)
+    _pad: u8 = 0,
     ticks_used: u32,
     user_brk: u32,
-    name: [16]u8,
     // Accounting (kernel-side mirror of acct_* PCB fields).
-    cpu_ticks: u64 align(1) = 0,
-    pf_count: u32 align(1) = 0,
-    syscall_count: u64 align(1) = 0,
-    peak_rss_pages: u32 align(1) = 0,
-    current_rss_pages: u32 align(1) = 0,
-    start_tick: u64 align(1) = 0,
-    // Threads + sessions/groups. Appended after the accounting block so
-    // older readers that don't know about these fields still see the same
-    // header layout.
-    tgid: u8 = 0,
-    pgid: u8 = 0,
-    sid: u8 = 0,
-    // CFS scheduler fields (added 2026-05-10). Consume the prior _pad2
-    // slack — old readers saw zeros here, new readers get the actual
-    // nice/affinity/vruntime values for top-style displays.
-    nice: i8 = 0,
-    assigned_cpu: u8 = 0xFF, // current per-CPU rq this PCB is enqueued on
-    pinned_cpu: u8 = 0xFF,   // sched_setaffinity pin (0xFF = unpinned)
-    _pad2: [2]u8 = .{ 0, 0 },
-    vruntime: u64 align(1) = 0,
-    _pad3: [4]u8 = .{ 0, 0, 0, 0 }, // pad to 88 bytes (multiple of 8)
+    pf_count: u32,
+    peak_rss_pages: u32,
+    current_rss_pages: u32,
+    name: [16]u8,
+    cpu_ticks: u64,
+    syscall_count: u64,
+    start_tick: u64,
+    vruntime: u64,
 };
 
-/// A group or session id in ProcInfoUser's byte: its leader's slot, or 0xFF
-/// once that process is gone.
-fn leaderSlotByte(nr: u32) u8 {
-    return pid_nr.slotOf(nr) orelse 0xFF;
-}
-
-/// process_list(buf, max) — fill the user buffer with one ProcInfoUser per
-/// active (non-unused) process slot. Returns the count written. The caller
-/// passes max_entries = buf.len / sizeof(ProcInfoUser); we cap at MAX_PROCS
-/// internally so a too-small buffer just returns a partial list.
-pub fn sysProcessList(buf_ptr: u32, max_entries: u32) u32 {
+/// process_list(buf, max, from) — fill the user buffer with one ProcInfoUser
+/// per task whose pid is `from` or more, in the order of the pids. Returns the
+/// count written; fewer than `max` means that was the last. To go on, `from`
+/// is one past the last pid given.
+pub fn sysProcessList(buf_ptr: u32, max_entries: u32, from: u32) u32 {
     const ENTRY_SIZE = @sizeOf(ProcInfoUser);
-    if (max_entries == 0 or max_entries > process.MAX_PROCS) return 0;
+    if (max_entries == 0 or max_entries > tasks.MAX_PROCS) return 0;
     if (!validateUserPtrWrite(buf_ptr, max_entries * ENTRY_SIZE)) return 0;
 
     const dst: [*]u8 = @ptrFromInt(@as(usize, buf_ptr));
     var count: u32 = 0;
 
-    for (0..process.MAX_PROCS) |i| {
-        if (count >= max_entries) break;
-        const pcb = &process.procs[i];
-        if (pcb.state == .unused) continue;
+    var nr = from;
+    while (count < max_entries) {
+        const at = pid_nr.from(nr) orelse break;
+        const pcb = &process.procs[at.slot];
+        nr = at.nr + 1;
 
         var info: ProcInfoUser = .{
-            .pid = @intCast(i),
-            .state = @intFromEnum(pcb.state),
-            .parent_pid = pcb.parent_pid,
+            .pid = at.nr,
+            .state = switch (pcb.state) {
+                .unused, .loading => 0,
+                .ready => 1,
+                .running => 2,
+                .sleeping => 3,
+                .zombie => 4,
+            },
+            .parent_pid = pid_nr.ofParent(pcb),
             .priority = @intFromEnum(pcb.priority),
             .last_cpu = pcb.last_cpu,
             .name_len = pcb.name_len,
@@ -888,9 +829,9 @@ pub fn sysProcessList(buf_ptr: u32, max_entries: u32) u32 {
             .peak_rss_pages = pcb.acct_peak_rss,
             .current_rss_pages = pcb.acct_current_rss,
             .start_tick = pcb.acct_start_tick,
-            .tgid = pcb.tgid,
-            .pgid = leaderSlotByte(pcb.pgid),
-            .sid = leaderSlotByte(pcb.sid),
+            .tgid = pid_nr.of(pcb.tgid),
+            .pgid = process.leader(pcb).pgid,
+            .sid = process.leader(pcb).sid,
             .nice = pcb.nice,
             .assigned_cpu = pcb.assigned_cpu,
             .pinned_cpu = pcb.pinned_cpu,
@@ -910,7 +851,8 @@ pub fn sysProcessList(buf_ptr: u32, max_entries: u32) u32 {
 /// cancels any pending alarm without scheduling a new one. The 100 Hz timer
 /// IRQ delivers via process.deliverDueAlarms.
 pub fn sysAlarm(seconds: u32) u32 {
-    const pcb = process.currentPCB() orelse return 0;
+    const me = smp.currentPid() orelse return 0;
+    const pcb = &process.procs[me];
     const now = process.tick_count;
     const prev_remaining: u32 = if (pcb.alarm_tick == 0)
         0
@@ -918,14 +860,13 @@ pub fn sysAlarm(seconds: u32) u32 {
         @truncate((pcb.alarm_tick - now) / 100)
     else
         0;
-    // Atomic: deliverDueAlarms claims alarm_tick with a cmpxchg on the BSP
-    // and reads every slot's value on its scan (the registrar contract).
+    // Atomic: deliverDueAlarms claims alarm_tick with a cmpxchg on the BSP.
     if (seconds == 0) {
         @atomicStore(u64, &pcb.alarm_tick, 0, .release);
     } else {
         const deadline = now + @as(u64, seconds) * 100;
         @atomicStore(u64, &pcb.alarm_tick, deadline, .release);
-        @import("../proc/sched.zig").registerAlarmDeadline(deadline);
+        @import("../proc/sched.zig").registerAlarmDeadline(me, deadline);
     }
     return prev_remaining;
 }
@@ -960,7 +901,6 @@ pub fn sysExecAs(name_ptr: u32, name_len: u32, remap_ptr: u32) u32 {
     }
 
     const parent_pcb = process.currentPCB() orelse return E_FAULT;
-    const parent_pid: u8 = @intCast(process.getCurrentPid());
 
     // Validate every remap parent_fd points at a real, in-use fd in the parent.
     for (0..n_remap) |i| {
@@ -974,26 +914,32 @@ pub fn sysExecAs(name_ptr: u32, name_len: u32, remap_ptr: u32) u32 {
     // land before the child can be dispatched — otherwise an idle AP could
     // run it against the not-yet-remapped fd table (pipeline child writing
     // to the console instead of its pipe for the first quantum).
-    const child_pid = execCommon(name_ptr, name_len, true);
-    if (child_pid == 0xFFFFFFFF) return E_INVAL;
+    const child_pid = execCommon(name_ptr, name_len) orelse return E_INVAL;
 
     // Apply the remaps: the child's slot shares the parent's file, so a
     // parent-side close doesn't drop it while the child still uses it.
     // sysExec already inherited fd 0/1/2 from the parent above; what a remap
     // displaces there loses the child's reference.
-    const child = process.getPCB(@intCast(child_pid));
-    child.parent_pid = parent_pid;
+    const child = process.getPCB(child_pid);
     for (0..n_remap) |i| {
         // Another thread of the parent may have closed it since the check.
         const f = file.get(parent_pcb, remap[i].parent_fd) orelse continue;
         file.assign(child, remap[i].child_fd, f);
     }
 
-    // Child fully wired — release it. assignInitialCpu BEFORE setState
-    // (rqEnter must land on the right runqueue), same order as elf_loader.
-    process.assignInitialCpu(@intCast(child_pid));
-    process.setState(@intCast(child_pid), .ready);
-    return child_pid;
+    // Child fully wired.
+    return releaseChild(child_pid);
+}
+
+/// Let a child execCommon holds run; its pid. assignInitialCpu BEFORE
+/// setState (rqEnter must land on the right runqueue), same order as
+/// elf_loader.
+fn releaseChild(child: tasks.Pid) u32 {
+    // Read first: it may be over, and its slot another's, right after.
+    const nr = pid_nr.of(child);
+    process.assignInitialCpu(child);
+    process.setState(child, .ready);
+    return nr;
 }
 
 // --- Wall-clock time + microsecond sleep (Task #74) ---
@@ -1070,7 +1016,7 @@ pub fn sysUsleep(usec: u32) u32 {
         // Arm + deschedule. Mirrors sysSleep (incl. the perf-gap accounting so
         // the descheduled time isn't charged to this syscall's CPU counter).
         @atomicStore(u64, &pcb.hires_wake_tsc, deadline, .release);
-        sched.registerHiresWake(deadline);
+        sched.registerHiresWake(cur_pid, deadline);
         process.setState(cur_pid, .sleeping);
         // Same register-then-recheck as sysSleep: wakeHiresExpired drops a
         // due deadline whose task is not .sleeping yet. And a signal or a

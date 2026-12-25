@@ -11,6 +11,7 @@ const process = @import("../proc/process.zig");
 const symbols = @import("symbols.zig");
 const tlb = @import("../cpu/mmu/tlb.zig");
 const ext2_block = @import("../fs/ext2/block.zig");
+const tasks = @import("../proc/tasks.zig");
 
 const SLOTS: usize = 512;
 
@@ -43,21 +44,21 @@ const Ran = enum { linux, idle, other };
 var ran_cycles: [@typeInfo(Ran).@"enum".fields.len]u64 = @splat(0);
 var switch_tsc: [smp.MAX_CPUS]u64 = @splat(0);
 
-/// schedule(), IF=0, about to switch CPU `cpu` away from `from` (0xFE: a
+/// schedule(), IF=0, about to switch CPU `cpu` away from `from` (NO_PID: a
 /// task that is dying).
-pub fn noteSwitch(cpu: u8, from: u8) void {
+pub fn noteSwitch(cpu: u8, from: tasks.Pid) void {
     if (cpu >= smp.MAX_CPUS) return;
     const now_tsc = perf.rdtsc();
     const last = switch_tsc[cpu];
     switch_tsc[cpu] = now_tsc;
     if (last == 0) return;
-    const ran: Ran = if (from >= process.MAX_PROCS) .other else if (process.procs[from].is_idle) .idle else if (process.procs[from].personality == .linux) .linux else .other;
+    const ran: Ran = if (from >= tasks.count()) .other else if (process.procs[from].is_idle) .idle else if (process.procs[from].personality == .linux) .linux else .other;
     _ = @atomicRmw(u64, &ran_cycles[@intFromEnum(ran)], .Add, now_tsc -% last, .monotonic);
-    if (ran == .other and from < process.MAX_PROCS) _ = @atomicRmw(u64, &other_cycles[from], .Add, now_tsc -% last, .monotonic);
+    if (ran == .other and from < tasks.count()) _ = @atomicRmw(u64, other_cycles.at(from), .Add, now_tsc -% last, .monotonic);
 }
 
 /// The `.other` time per pid.
-var other_cycles: [process.MAX_PROCS]u64 = @splat(0);
+const other_cycles = tasks.Field(.prof_other);
 
 /// Time in each softirq handler, by vector.
 var softirq_cycles: [8]u64 = @splat(0);
@@ -81,7 +82,7 @@ var tick_fn_n: [TICK_FNS]u64 = @splat(0);
 /// IRQ0, IF=0: the tick interrupted `pid` at `rip` with code segment `cs`.
 pub fn tick(pid: ?usize, rip: u64, cs: u64) void {
     const p = pid orelse return;
-    if (p >= process.MAX_PROCS or process.procs[p].personality != .linux) return;
+    if (p >= tasks.count() or process.procs[p].personality != .linux) return;
     if (cs & 3 == 3) {
         _ = @atomicRmw(u64, &tick_user, .Add, 1, .monotonic);
         return;
@@ -205,8 +206,8 @@ pub noinline fn dumpAndReset(label: []const u8) void {
     var rc: [ran_cycles.len]u64 = undefined;
     for (&rc, &ran_cycles) |*d, *s| d.* = @atomicRmw(u64, s, .Xchg, 0, .monotonic);
     out("[lprof]   cpu time: linux {d} us, idle {d} us, other {d} us\n", .{ us(rc[0]), us(rc[1]), us(rc[2]) });
-    for (&other_cycles, 0..) |*c, pid| {
-        const v = @atomicRmw(u64, c, .Xchg, 0, .monotonic);
+    for (0..tasks.count()) |pid| {
+        const v = @atomicRmw(u64, other_cycles.at(pid), .Xchg, 0, .monotonic);
         if (us(v) < 10_000) continue;
         const p = &process.procs[pid];
         out("[lprof]     other: pid {d} {s}: {d} us\n", .{ pid, p.name[0..p.name_len], us(v) });

@@ -7,15 +7,17 @@
 // generic KASAN. The allocators mark what they free and the gaps they leave
 // around what they hand out; an access to either is reported.
 //
-// Tracked: RAM as the physmap shows it, and the vmalloc arena — where the
-// heap, the slabs, the kernel stacks and vmalloc's blocks are. The image is
-// not: nothing in it is poisoned (--asan-stack=false, --asan-globals=false).
+// Tracked: RAM as the physmap shows it, the vmalloc arena — where the heap,
+// the slabs and vmalloc's blocks are — and the tasks' kernel stacks. The image
+// and the other tables by task are not: nothing in them is poisoned
+// (--asan-stack=false, --asan-globals=false).
 //
 // Without the flag there is no shadow and every call here returns at once.
 
 const std = @import("std");
 const memmap = @import("../mm/memmap.zig");
 const vmalloc = @import("../mm/vmalloc.zig");
+const tasks = @import("../proc/tasks.zig");
 
 // ---- Configuration ----
 
@@ -28,6 +30,10 @@ const PHYS_COVER_MIN: usize = 64 << 20;
 /// The shadow of this much, and of its halves down to the minimum, is a
 /// whole number of pages.
 const COVER_ALIGN: usize = 0x200000;
+/// Bytes of shadow for one task's stack window: a table of its own
+/// (tasks.zig), which grows with the others.
+pub const STACK_SHADOW: usize = if (@import("build_options").kasan_enabled) tasks.STACK_STRIDE >> SHADOW_SCALE_SHIFT else 0;
+const stack_shadow = tasks.slotArray(.stack_shadow, [tasks.STACK_STRIDE >> SHADOW_SCALE_SHIFT]u8);
 
 // ---- Shadow byte taxonomy ----
 //
@@ -158,6 +164,10 @@ inline fn locate(addr: usize) ?Tracked {
         .shadow = @ptrFromInt(vmalloc_shadow + (in_arena >> SHADOW_SCALE_SHIFT)),
         .room = vmalloc.VMALLOC_SIZE - in_arena,
     };
+    if (tasks.stackAddr(addr)) |at| if (at.slot < tasks.count()) return .{
+        .shadow = @ptrCast(&stack_shadow[at.slot][at.off >> SHADOW_SCALE_SHIFT]),
+        .room = tasks.STACK_STRIDE - at.off,
+    };
     return null;
 }
 
@@ -270,26 +280,17 @@ fn report(addr: usize, size: usize, is_write: bool, tag: u8) void {
     });
     serial.print("  Shadow tag: 0x{X:0>2} ({s})\n", .{ tag, tagName(tag) });
 
-    // Owner attribution (task #244). If the bad address falls inside the
-    // kstack_pool, name which PCB slot owned this kstack — usually enough
-    // to locate the kill/destroy event in the proc ring below and find
-    // when (and by whom) the kstack was freed.
-    {
-        const process = @import("../proc/process.zig");
-        const pool_base = @intFromPtr(&process.kstack_pool[0]);
-        const pool_end = pool_base + process.KSTACK_POOL_BYTES;
-        if (addr >= pool_base and addr < pool_end) {
-            const slot_size = @sizeOf(@TypeOf(process.kstack_pool[0]));
-            const slot_idx = (addr - pool_base) / slot_size;
-            const off_in_slot = (addr - pool_base) % slot_size;
-            const cur_state = process.getStateRaw(slot_idx);
-            serial.print("  Owner: kstack_pool[{d}] (offset 0x{X} into slot, current state byte = 0x{X:0>2})\n", .{
-                slot_idx, off_in_slot, cur_state,
-            });
-            serial.print("  --> grep proc ring below for 'kill pid={d}' or 'destroy pid={d}' to find the freer\n", .{
-                slot_idx, slot_idx,
-            });
-        }
+    // Owner attribution (task #244). If the bad address is in a kernel
+    // stack's window, name the slot it is of — usually enough to locate the
+    // kill/destroy event in the proc ring below and find when (and by whom)
+    // the stack was freed.
+    if (tasks.stackAddr(addr)) |at| {
+        serial.print("  Owner: kernel stack of slot {d} (offset 0x{X} into its window, current state byte = 0x{X:0>2})\n", .{
+            at.slot, at.off, @import("../proc/process.zig").getStateRaw(at.slot),
+        });
+        serial.print("  --> grep proc ring below for 'kill pid={d}' or 'destroy pid={d}' to find the freer\n", .{
+            at.slot, at.slot,
+        });
     }
 
     // Hex dump: 32 bytes around the faulting addr, 16-aligned for readability.
@@ -441,17 +442,6 @@ pub inline fn checkFrameCanary(rsp: u64, where: []const u8) void {
 //
 // Helpers for installing redzones at known boundaries. Call from kmain after
 // kasan.init() but before user-mode is reached.
-
-/// Poison the unmapped guard portion at the bottom of every kstack-pool slot.
-/// Catches overflows that would otherwise have to survive a hardware page-
-/// fault to reach our diagnostic.
-pub fn installKstackRedZones(pool_base: usize, slot_count: usize, slot_size: usize, body_size: usize) void {
-    if (!initialized) return;
-    const guard_size = slot_size - body_size;
-    for (0..slot_count) |i| {
-        poison(pool_base + i * slot_size, guard_size, SHADOW_STACK_LEFT);
-    }
-}
 
 /// Mark a freshly-spawned process's kstack body as valid. Counterpart to
 /// markPcbDead(); call when a slot transitions from .unused to .ready.

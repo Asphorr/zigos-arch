@@ -30,6 +30,7 @@ const cfg = @import("../../config.zig");
 const spinlock = @import("../../proc/spinlock.zig");
 
 const TerminalData = @import("term/emulator.zig").TerminalData;
+const tasks = @import("../../proc/tasks.zig");
 
 pub const MAX_WINDOWS: u32 = cfg.MAX_WINDOWS;
 pub const SCROLL_LINES: u32 = cfg.SCROLL_LINES;
@@ -70,7 +71,7 @@ pub const Window = struct {
     tty: u8 = 0xFF,
     /// PID of the shell process owning this terminal. Used so closing the
     /// window can SIGKILL the shell. 0xFF = no shell attached yet.
-    shell_pid: u8 = 0xFF,
+    shell_pid: tasks.Pid = tasks.NO_PID,
     gui_fb: ?[*]volatile u32 = null,
     /// True race-free triple buffer. The app writes to `gui_fb` (mapped
     /// into user-space). On `sysPresent`, the kernel snapshots `gui_fb`
@@ -138,10 +139,10 @@ pub const Window = struct {
     /// every mouse movement.
     cursor_hidden_by_app: bool = false,
     /// The task that made the window; it goes when that task ends.
-    owner_pid: u8 = 0xFF,
+    owner_pid: tasks.Pid = tasks.NO_PID,
     /// The thread group of `owner_pid`: the group's end takes the window
     /// even if its task, ending alongside, has yet to.
-    owner_group: u8 = 0xFF,
+    owner_group: tasks.Pid = tasks.NO_PID,
     last_mouse_x: i32 = 0,
     last_mouse_y: i32 = 0,
     anim_type: AnimationType = .none,
@@ -271,6 +272,12 @@ pub fn topSlot() ?u8 {
     return z_stack[z_count - 1];
 }
 
+/// The pid, as programs know it, of the task window `idx` is of; ~0 for none.
+fn ownerNr(idx: u8) u32 {
+    if (!slot_used[idx] or windows[idx].owner_pid == tasks.NO_PID) return 0xFFFF_FFFF;
+    return @import("../../proc/pid_nr.zig").of(windows[idx].owner_pid);
+}
+
 /// Set focused window and restore cursor visibility (apps that need hidden
 /// cursor will re-hide on next tick). Publishes focus_out / focus_in events
 /// to the previously-focused and newly-focused windows respectively.
@@ -281,8 +288,8 @@ pub fn setFocused(idx: u8) void {
             virtio_gpu.moveCursor(mouse.x, mouse.y);
         }
         const old_idx = focused;
-        const new_pid: u32 = if (slot_used[idx]) windows[idx].owner_pid else 0xFF;
-        const old_pid: u32 = if (slot_used[old_idx]) windows[old_idx].owner_pid else 0xFF;
+        const new_pid = ownerNr(idx);
+        const old_pid = ownerNr(old_idx);
         if (slot_used[old_idx]) {
             windows[old_idx].events.push(.{
                 .kind = @intFromEnum(events_mod.EventKind.focus_out),

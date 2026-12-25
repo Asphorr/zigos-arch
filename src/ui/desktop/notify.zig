@@ -7,6 +7,7 @@ const toast = @import("toast.zig");
 const pinned = @import("pinned.zig");
 const wake = @import("wake.zig");
 const win_title = @import("title.zig");
+const tasks = @import("../../proc/tasks.zig");
 
 pub fn showNotification(text: []const u8) void {
     toast.show(text);
@@ -17,7 +18,7 @@ pub fn showNotification(text: []const u8) void {
 
 /// A program's notification. The pill names the sender, so none passes for
 /// the kernel's own, which alone come unnamed (showNotification).
-pub fn showNotificationFrom(pid: u8, text: []const u8) void {
+pub fn showNotificationFrom(pid: tasks.Pid, text: []const u8) void {
     var name: [32]u8 = undefined;
     const pname = process.getName(pid);
     const n: usize = if (pinned.nameForProcess(pname)) |known| blk: {

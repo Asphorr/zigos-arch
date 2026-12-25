@@ -37,6 +37,8 @@ const ahci = @import("../driver.zig").ahci;
 // `i225` collides with Zig's `iN` arbitrary-width int type (would parse as
 // the type for 225-bit signed integers). Alias under a non-clashing name.
 const i225_drv = @import("../driver.zig").i225;
+const tasks = @import("../proc/tasks.zig");
+const heap = @import("../mm/heap.zig");
 
 pub const Kind = enum(u8) {
     meminfo,
@@ -86,19 +88,25 @@ const PER_PID_FILES = [_]StaticFile{
     .{ .name = "status", .kind = .pid_status },
 };
 
-fn makeInode(kind: Kind, pid: u8) u32 {
-    return (@as(u32, @intFromEnum(kind)) << 8) | @as(u32, pid);
+/// The file's kind over the number of the task it is about, 0 for none.
+const NR_BITS = 22;
+comptime {
+    if (pid_nr.LIMIT > 1 << NR_BITS or @typeInfo(Kind).@"enum".fields.len > 1 << (32 - NR_BITS)) @compileError("procfs: an inode number does not hold a kind and a pid");
 }
 
-fn parsePid(s: []const u8) ?u8 {
-    if (s.len == 0 or s.len > 3) return null;
+fn makeInode(kind: Kind, nr: u32) u32 {
+    return (@as(u32, @intFromEnum(kind)) << NR_BITS) | nr;
+}
+
+/// The task a directory name in /proc stands for.
+fn parsePid(s: []const u8) ?tasks.Pid {
+    if (s.len == 0 or s.len > 7) return null;
     var v: u32 = 0;
     for (s) |c| {
         if (c < '0' or c > '9') return null;
         v = v * 10 + (c - '0');
     }
-    if (v >= process.MAX_PROCS) return null;
-    return @intCast(v);
+    return pid_nr.slotOf(v);
 }
 
 /// Resolve a path *relative to the /proc/ mount* to an inode.
@@ -118,28 +126,30 @@ pub fn openFile(rel: []const u8) ?u32 {
     // Otherwise must be "<pid>/<file>".
     const slash = std.mem.indexOfScalar(u8, rel, '/') orelse return null;
     const pid = parsePid(rel[0..slash]) orelse return null;
-    if (process.procs[pid].state == .unused) return null;
     const sub = rel[slash + 1 ..];
     for (PER_PID_FILES) |f| {
-        if (std.mem.eql(u8, sub, f.name)) return makeInode(f.kind, pid);
+        if (std.mem.eql(u8, sub, f.name)) return makeInode(f.kind, pid_nr.of(pid));
     }
     return null;
 }
 
 pub fn closeFile(_: u32) void {}
 
-/// Stack-cost budget for procfs rendering: on the BSS, never on the kstack
-/// (the kstack-lean rule — see feedback_kstack_lean_syscall_paths).
-/// /proc/sessions is the largest renderer, about 48 bytes a task when the
-/// table is full (overflow truncates, see fmt).
-var render_buf: [2048 + 48 * @as(usize, process.MAX_PROCS)]u8 = undefined;
+/// Room to render a file in; what does not fit is cut (fmt). /proc/sessions
+/// has a line a process.
+fn roomFor(kind: Kind) usize {
+    return if (kind == .sessions or kind == .bpf) 8192 + 64 * @as(usize, tasks.inUse()) else 8192;
+}
 
 /// Render the file's content fresh, then return up to `count` bytes
 /// starting at `offset`. Returns 0 at EOF.
 pub fn read(inode: u32, offset: u32, buf: [*]u8, count: u32) u32 {
-    const rendered: []u8 = render_buf[0..];
-    const kind: Kind = @enumFromInt(@as(u8, @intCast((inode >> 8) & 0xFF)));
-    const pid: u8 = @intCast(inode & 0xFF);
+    const kind: Kind = @enumFromInt(inode >> NR_BITS);
+    const pid = pid_nr.slotOf(inode & (1 << NR_BITS) - 1);
+    // Never on the kernel stack: it is short.
+    const room = roomFor(kind);
+    const rendered = (heap.kmalloc(room) orelse return 0)[0..room];
+    defer heap.kfree(rendered.ptr);
     const net = @import("../net/net.zig");
     const len = switch (kind) {
         .meminfo => renderMeminfo(rendered),
@@ -157,8 +167,8 @@ pub fn read(inode: u32, offset: u32, buf: [*]u8, count: u32) u32 {
         .bpf => @import("../bpf/kernel.zig").renderProc(rendered),
         .acpi => @import("../acpi/aml.zig").renderProc(rendered),
         .thermal => @import("../cpu/arch/thermal.zig").renderProc(rendered),
-        .pid_cmdline => renderPidCmdline(pid, rendered),
-        .pid_status => renderPidStatus(pid, rendered),
+        .pid_cmdline => renderPidCmdline(pid orelse return 0, rendered),
+        .pid_status => renderPidStatus(pid orelse return 0, rendered),
     };
     if (offset >= len) return 0;
     const remain: u32 = @intCast(len - offset);
@@ -244,7 +254,7 @@ fn renderPcidStats(buf: []u8) usize {
     const total = kept + stale + evicted;
     const kept_pct = if (total == 0) 0 else (kept * 100) / total;
     var n: usize = 0;
-    n += fmt(buf[n..], "MAX_SPACES:      {d}\n", .{pcid.MAX_SPACES});
+    n += fmt(buf[n..], "room_for:        {d}\n", .{pcid.maxSpaces()});
     n += fmt(buf[n..], "slots_per_cpu:   {d}\n", .{pcid.SLOTS});
     n += fmt(buf[n..], "alloc_count:     {d}\n", .{allocs});
     n += fmt(buf[n..], "free_count:      {d}\n", .{frees});
@@ -279,8 +289,7 @@ fn fsTypeName(t: vfs.FsType) []const u8 {
     };
 }
 
-fn renderPidCmdline(pid: u8, buf: []u8) usize {
-    if (pid >= process.MAX_PROCS) return 0;
+fn renderPidCmdline(pid: tasks.Pid, buf: []u8) usize {
     const pcb = &process.procs[pid];
     if (pcb.state == .unused) return 0;
     var n: usize = 0;
@@ -303,8 +312,7 @@ fn renderPidCmdline(pid: u8, buf: []u8) usize {
     return n;
 }
 
-fn renderPidStatus(pid: u8, buf: []u8) usize {
-    if (pid >= process.MAX_PROCS) return 0;
+fn renderPidStatus(pid: tasks.Pid, buf: []u8) usize {
     const pcb = &process.procs[pid];
     if (pcb.state == .unused) return 0;
     const name = pcb.name[0..pcb.name_len];
@@ -314,9 +322,9 @@ fn renderPidStatus(pid: u8, buf: []u8) usize {
         "name:       {s}\npid:        {d}\nparent_pid: {d}\ntgid:       {d}\npgid:       {d}\nsid:        {d}\nstate:      {s}\npriority:   {s}\nlast_cpu:   {d}\nticks_used: {d}\nuser_brk:   0x{x}\n",
         .{
             name,
-            pid,
-            pcb.parent_pid,
-            pcb.tgid,
+            pcb.pid_nr,
+            pid_nr.ofParent(pcb),
+            pid_nr.of(pcb.tgid),
             process.leader(pcb).pgid,
             process.leader(pcb).sid,
             state_str,
@@ -339,41 +347,32 @@ fn renderPidStatus(pid: u8, buf: []u8) usize {
 ///     group 8 (leader: httpd)
 ///       8 httpd
 ///
-/// Session and group ids are numbers (pid_nr.zig); the members are listed
-/// by slot, as everywhere in /proc.
 fn renderSessions(buf: []u8) usize {
     var n: usize = 0;
-    for (0..process.MAX_PROCS) |i| {
+    var all = tasks.live();
+    while (all.next()) |i| {
         if (!session.isProcess(i)) continue;
+        // A session is shown where its first member comes up, a group within
+        // it likewise.
         const sid = process.procs[i].sid;
-        if (listedBefore(i, sid, null)) continue;
+        var in_session = session.members(sid);
+        if ((session.first(.session, sid) orelse continue) != i) continue;
         n += fmt(buf[n..], "session {d} (leader: {s})\n", .{ sid, leaderName(sid) });
 
-        for (i..process.MAX_PROCS) |j| {
-            if (!session.isProcess(j) or process.procs[j].sid != sid) continue;
+        while (in_session.next()) |j| {
             const pgid = process.procs[j].pgid;
-            if (listedBefore(j, sid, pgid)) continue;
+            if ((session.first(.pgrp, pgid) orelse continue) != j) continue;
             n += fmt(buf[n..], "  group {d} (leader: {s})\n", .{ pgid, leaderName(pgid) });
 
-            for (j..process.MAX_PROCS) |k| {
+            var in_group = session.groupMembers(pgid);
+            while (in_group.next()) |k| {
                 const m = &process.procs[k];
-                if (!session.isProcess(k) or m.sid != sid or m.pgid != pgid) continue;
-                n += fmt(buf[n..], "    {d} {s}\n", .{ k, m.name[0..m.name_len] });
+                n += fmt(buf[n..], "    {d} {s}\n", .{ m.pid_nr, m.name[0..m.name_len] });
                 if (n >= buf.len) return n;
             }
         }
     }
     return n;
-}
-
-/// True if a process in a slot below `slot` is in session `sid` (and group
-/// `pgid`, when given): that one's pass printed the block.
-fn listedBefore(slot: usize, sid: u32, pgid: ?u32) bool {
-    for (0..slot) |j| {
-        if (!session.isProcess(j) or process.procs[j].sid != sid) continue;
-        if (pgid == null or process.procs[j].pgid == pgid.?) return true;
-    }
-    return false;
 }
 
 /// The name of the process a group or session goes by, while it lives.
@@ -442,18 +441,18 @@ fn renderSched(buf: []u8) usize {
     // Global PCB-by-state summary.
     var by_state = [_]u32{0} ** 6;
     var total_alive: u32 = 0;
-    var i: u8 = 0;
-    while (i < process.MAX_PROCS) : (i += 1) {
+    var it = tasks.live();
+    while (it.next()) |i| {
         const s = process.procs[i].state;
-        const idx: usize = @intFromEnum(s);
-        by_state[idx] += 1;
-        if (s != .unused) total_alive += 1;
+        if (s == .unused) continue;
+        by_state[@intFromEnum(s)] += 1;
+        total_alive += 1;
     }
     n += fmt(buf[n..],
-        "global:\n  alive: {d}  unused: {d}  loading: {d}  ready: {d}  running: {d}  sleeping: {d}  zombie: {d}\n",
+        "global:\n  alive: {d} of {d}  loading: {d}  ready: {d}  running: {d}  sleeping: {d}  zombie: {d}\n",
         .{
             total_alive,
-            by_state[@intFromEnum(process.State.unused)],
+            tasks.maxTasks(),
             by_state[@intFromEnum(process.State.loading)],
             by_state[@intFromEnum(process.State.ready)],
             by_state[@intFromEnum(process.State.running)],
@@ -504,8 +503,7 @@ pub fn listToBuffer(rel: []const u8, entries: [*]FileEntry, max: u32) u32 {
     // slash) but a manual call site may omit it.
     var name = rel;
     if (name[name.len - 1] == '/') name = name[0 .. name.len - 1];
-    const pid = parsePid(name) orelse return 0;
-    if (process.procs[pid].state == .unused) return 0;
+    if (parsePid(name) == null) return 0;
 
     var count: u32 = 0;
     for (PER_PID_FILES) |f| {
@@ -523,21 +521,15 @@ fn listRoot(entries: [*]FileEntry, max: u32) u32 {
         writeEntry(&entries[count], f.name, 0);
         count += 1;
     }
-    // One directory per active process.
-    var name_buf: [4]u8 = undefined;
-    for (0..process.MAX_PROCS) |i| {
-        if (count >= max) break;
-        if (process.procs[i].state == .unused) continue;
-        const n = formatPid(@intCast(i), &name_buf);
-        writeEntry(&entries[count], name_buf[0..n], 0);
+    // One directory per task, in the order of their numbers.
+    var name_buf: [10]u8 = undefined;
+    var nr: u32 = 0;
+    while (count < max) {
+        nr = (pid_nr.from(nr) orelse break).nr + 1;
+        writeEntry(&entries[count], logfmt.bufPrint(&name_buf, "{d}", .{nr - 1}) catch break, 0);
         count += 1;
     }
     return count;
-}
-
-fn formatPid(pid: u8, buf: *[4]u8) usize {
-    const out = logfmt.bufPrint(buf, "{d}", .{pid}) catch return 0;
-    return out.len;
 }
 
 fn writeEntry(e: *FileEntry, name: []const u8, size: u32) void {
@@ -556,7 +548,7 @@ pub fn isDirectory(rel: []const u8) bool {
     if (rel.len == 0) return true;
     var name = rel;
     if (name[name.len - 1] == '/') name = name[0 .. name.len - 1];
-    if (parsePid(name)) |pid| return process.procs[pid].state != .unused;
+    if (parsePid(name) != null) return true;
     return false;
 }
 

@@ -39,7 +39,12 @@ pub const Ops = struct {
     /// A count that moves whenever the file may have become ready for
     /// more: what an edge-triggered watcher compares.
     events: *const fn (f: *File) u32 = eventsByKind,
+    /// The keys its events come under (fdpoll.notify), for who waits on it.
+    /// Never sleeps; asked under epoll's lock too.
+    interest: *const fn (f: *File, in: *Interest) void = interestByKind,
 };
+
+const Interest = @import("../ipc/fdpoll.zig").Interest;
 
 fn pollByKind(f: *File, pcb: *process.PCB) u16 {
     return @import("../ipc/fdpoll.zig").maskOfFile(f, pcb);
@@ -47,6 +52,10 @@ fn pollByKind(f: *File, pcb: *process.PCB) u16 {
 
 fn eventsByKind(f: *File) u32 {
     return @import("../ipc/fdpoll.zig").eventsOfFile(f);
+}
+
+fn interestByKind(f: *File, in: *Interest) void {
+    @import("../ipc/fdpoll.zig").interestOfFile(f, in);
 }
 
 fn denyRead(_: *File, _: *process.PCB, _: [*]u8, _: u32) u32 {

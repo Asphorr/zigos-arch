@@ -25,6 +25,7 @@ const logfmt = @import("../util/logfmt.zig");
 const serial = @import("serial.zig");
 const symbols = @import("symbols.zig");
 const addrinfo = @import("addrinfo.zig");
+const tasks = @import("../proc/tasks.zig");
 
 const RING_SIZE: usize = 64; // per-category history depth — pow-of-2 for cheap modulo
 const SCHED_RING_SIZE: usize = 1024; // bigger — every dispatch + state change + tss/switch breadcrumbs
@@ -73,14 +74,14 @@ pub const ProcEvent = struct {
     pub const Kind = enum(u8) { create, destroy, kill, exec };
     tsc: u64 = 0,
     kind: Kind = .create,
-    pid: u8 = 0,
-    parent_pid: u8 = 0,
+    pid: tasks.Pid = 0,
+    parent_pid: tasks.Pid = 0,
     status: u32 = 0,
 };
 
 pub const PFEvent = struct {
     tsc: u64 = 0,
-    pid: u8 = 0,
+    pid: tasks.Pid = 0,
     cr2: u64 = 0,
     err: u32 = 0,
     rip: u64 = 0,
@@ -89,7 +90,7 @@ pub const PFEvent = struct {
 
 pub const MmapEvent = struct {
     tsc: u64 = 0,
-    pid: u8 = 0,
+    pid: tasks.Pid = 0,
     virt: u64 = 0,
     phys: u64 = 0,
     flags: u64 = 0,
@@ -115,7 +116,7 @@ pub const SchedEvent = struct {
     };
     tsc: u64 = 0,
     cpu_id: u8 = 0,
-    pid: u8 = 0,
+    pid: tasks.Pid = 0,
     op: Op = .dispatch,
     old_state: u8 = 0,
     new_state: u8 = 0,
@@ -129,7 +130,7 @@ pub const IrqEvent = struct {
     tsc: u64 = 0,
     cpu_id: u8 = 0,
     vec: u8 = 0,
-    pid: u8 = 0,
+    pid: tasks.Pid = 0,
     rip: u64 = 0,
     cs: u16 = 0,
 };
@@ -215,19 +216,19 @@ pub fn pmmFindLastAlloc(phys: u64) ?PmmAllocEvent {
     return null;
 }
 
-pub fn procEvent(kind: ProcEvent.Kind, pid: u8, parent_pid: u8, status: u32) void {
+pub fn procEvent(kind: ProcEvent.Kind, pid: tasks.Pid, parent_pid: tasks.Pid, status: u32) void {
     proc_ring.record(.{ .tsc = rdtsc(), .kind = kind, .pid = pid, .parent_pid = parent_pid, .status = status });
 }
 
-pub fn pfEvent(pid: u8, cr2: u64, err: u32, rip: u64, handled: bool) void {
+pub fn pfEvent(pid: tasks.Pid, cr2: u64, err: u32, rip: u64, handled: bool) void {
     pf_ring.record(.{ .tsc = rdtsc(), .pid = pid, .cr2 = cr2, .err = err, .rip = rip, .handled = handled });
 }
 
-pub fn mmapEvent(pid: u8, virt: u64, phys: u64, flags: u64) void {
+pub fn mmapEvent(pid: tasks.Pid, virt: u64, phys: u64, flags: u64) void {
     mmap_ring.record(.{ .tsc = rdtsc(), .pid = pid, .virt = virt, .phys = phys, .flags = flags });
 }
 
-pub fn schedEvent(op: SchedEvent.Op, pid: u8, old_state: u8, new_state: u8, extra: u32) void {
+pub fn schedEvent(op: SchedEvent.Op, pid: tasks.Pid, old_state: u8, new_state: u8, extra: u32) void {
     sched_ring.record(.{
         .tsc = rdtsc(),
         .cpu_id = currentCpuId(),
@@ -239,7 +240,7 @@ pub fn schedEvent(op: SchedEvent.Op, pid: u8, old_state: u8, new_state: u8, extr
     });
 }
 
-pub fn irqEvent(vec: u8, pid: u8, rip: u64, cs: u16) void {
+pub fn irqEvent(vec: u8, pid: tasks.Pid, rip: u64, cs: u16) void {
     irq_ring.record(.{
         .tsc = rdtsc(),
         .cpu_id = currentCpuId(),
@@ -726,9 +727,17 @@ fn dumpProcSnapshot() void {
     serial.print("  {s:>3} {s:<8} {s:<8} {s:>4} {s:<8} {s:>10} {s}\n", .{
         "pid", "state", "wait", "lcpu", "wtarget", "kesp", "name",
     });
-    for (0..process.MAX_PROCS) |i| {
+    var it = tasks.live();
+    var shown: u32 = 0;
+    while (it.next()) |i| {
         const p = &process.procs[i];
         if (p.state == .unused) continue;
+        // The port is slow, and the rest of the report waits.
+        if (shown == 200) {
+            serial.print("  ... {d} tasks in all\n", .{tasks.inUse()});
+            break;
+        }
+        shown += 1;
         const name = if (p.name_len == 0) "(unnamed)" else p.name[0..@min(p.name_len, p.name.len)];
         serial.print("  {d:>3} {s:<8} {s:<8} {d:>4} 0x{X:0>6} 0x{X:0>8} {s}\n", .{
             i,
@@ -1020,13 +1029,13 @@ pub fn nmiSnapshot(rsp: u64, saved_rip: u64, saved_cs: u64) void {
     if (symbols.resolveKernel(saved_rip)) |r| {
         serial.emergencyPrint(" fn={s}+0x{X}", .{ r.name, r.offset });
     }
-    // Decode CPU+PCB state on a second line. (process.procs is a fixed
-    // value array and p<MAX_PROCS, so this deref can't fault even on a
-    // corrupt PCB, and name_len is @min-bounded against the buffer.) Tells
+    // Decode CPU+PCB state on a second line. (Slots below tasks.count()
+    // have memory, so this deref can't fault even on a corrupt PCB, and
+    // name_len is @min-bounded against the buffer.) Tells
     // us whether the wedged CPU was running a normal task, parked in
     // .sleeping (and on what wait_kind/target), or idle.
     if (cur_pid_opt) |p| {
-        if (p < process.MAX_PROCS) {
+        if (p < tasks.count()) {
             const pcb = &process.procs[p];
             const name_slice = pcb.name[0..@min(pcb.name_len, pcb.name.len)];
             serial.emergencyPrint("\n[nmi-snap cpu{d}] name='{s}' state={d} wait_kind={d} wait_target=0x{X} is_idle={any}\n", .{

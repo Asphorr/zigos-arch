@@ -35,6 +35,7 @@ const dynirq = @import("../cpu/idt/dynirq.zig");
 const io = @import("../io.zig");
 const debug = @import("../debug/debug.zig");
 const serial = @import("../debug/serial.zig");
+const tasks = @import("../proc/tasks.zig");
 
 // --- PM1 register bit fields (ACPI 6.4 Tables 4.17 / 4.19) ------------------
 
@@ -79,12 +80,12 @@ pub fn takePowerOffRequest() bool {
     return @atomicRmw(u8, &power_off_requested, .Xchg, 0, .acq_rel) != 0;
 }
 
-/// PCB index of the acpid thread (main.acpidEntry), 0xFF until it exists.
+/// Slot of the acpid thread (main.acpidEntry), NO_PID until it exists.
 /// Set once from main after createKernelTask; read by the SCI handler.
-var acpid_pid: u8 = 0xFF;
+var acpid_pid: tasks.Pid = tasks.NO_PID;
 
-pub fn setAcpidPid(pid: u8) void {
-    @atomicStore(u8, &acpid_pid, pid, .release);
+pub fn setAcpidPid(pid: tasks.Pid) void {
+    @atomicStore(tasks.Pid, &acpid_pid, pid, .release);
 }
 
 /// IRQ-side wake of the acpid thread, the virtio-gpu IRQ pattern: no
@@ -98,12 +99,12 @@ pub fn setAcpidPid(pid: u8) void {
 /// that costs one extra loop pass and keeps a boot-time Notify from waiting
 /// out the backstop.
 pub fn wakeAcpid() void {
-    const pid = @atomicLoad(u8, &acpid_pid, .acquire);
-    if (pid == 0xFF) return;
+    const pid = @atomicLoad(tasks.Pid, &acpid_pid, .acquire);
+    if (pid == tasks.NO_PID) return;
     const process = @import("../proc/process.zig");
     const pcb = &process.procs[pid];
     @atomicStore(u64, &pcb.wake_tick, process.tick_count, .release);
-    @import("../proc/sched.zig").registerWakeDeadline(process.tick_count);
+    @import("../proc/sched.zig").registerWakeDeadline(pid, process.tick_count);
     @atomicStore(bool, &pcb.wake_pending, true, .release);
 }
 

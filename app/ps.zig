@@ -1,8 +1,8 @@
 // ps — print the live process table.
 //
 // Columns:
-//   PID    process slot id (matches what waitpid / kill take)
-//   PPID   parent process slot id (0 = kernel-spawned)
+//   PID    the number waitpid / kill take
+//   PPID   the parent's pid (0 = kernel-spawned)
 //   STATE  unused / ready / running / sleep / zombie
 //   PRIO   background / normal / interactive (CFS priority band)
 //   NI     nice value (-20..+19; lower = more CPU share within band)
@@ -149,13 +149,6 @@ fn padHex(n: u32, width: usize) void {
 }
 
 export fn _start() linksection(".text.entry") callconv(.c) void {
-    var procs: [libc.MAX_PROCS]libc.ProcInfo = undefined;
-    const n = libc.processList(&procs);
-    if (n == 0) {
-        libc.print("ps: no processes (or syscall failed)\n");
-        libc.exit();
-    }
-
     // Snapshot uptime in ticks for CPU% denominator. uptime() returns ms,
     // ticks are ~10 ms apart, so / 10 gives ticks. Matches the kernel's
     // 100 Hz LAPIC tick rate; off by a small constant if the rate ever
@@ -163,8 +156,8 @@ export fn _start() linksection(".text.entry") callconv(.c) void {
     const uptime_ticks: u64 = @max(1, libc.uptime() / 10);
 
     libc.print("\x1b[1m");
-    padField("PID", 4);
-    padField("PPID", 5);
+    padField("PID", 6);
+    padField("PPID", 6);
     padField("STATE", 8);
     padField("PRIO", 5);
     padField("NI", 4);
@@ -176,11 +169,11 @@ export fn _start() linksection(".text.entry") callconv(.c) void {
     padField("RSS", 12);
     libc.print("NAME\x1b[0m\n");
 
-    for (0..n) |i| {
-        const p = procs[i];
-        padNum(p.pid, 3);
+    var tasks: libc.TaskList = .{};
+    while (tasks.next()) |p| {
+        padNum(p.pid, 5);
         libc.printChar(' ');
-        padNum(p.parent_pid, 4);
+        padNum(p.parent_pid, 5);
         libc.printChar(' ');
 
         // State, with color hint by category.

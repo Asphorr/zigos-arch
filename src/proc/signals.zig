@@ -35,6 +35,8 @@ const config = @import("../config.zig");
 const protect = @import("../cpu/arch/protect.zig");
 const SpinLock = @import("spinlock.zig").SpinLock;
 const linux_signal = @import("../syscall/linux_signal.zig");
+const tasks = @import("tasks.zig");
+const task_lists = @import("task_lists.zig");
 
 pub const NSIG: u32 = config.NSIG;
 
@@ -330,7 +332,7 @@ pub const SyscallFrame = extern struct {
     // value and lands on the wrong stack. Symptom: threadtest's main thread
     // crashed with RSP pointing into a worker's mmap'd thread stack.
     // Putting user_rsp on the kernel stack ties its lifetime to the kernel
-    // stack itself, which IS per-thread (kstack_pool[pid]).
+    // stack itself, which IS per-thread.
     user_rsp: u64,
 
     // Under the frame the entry keeps three words — r11 and rcx for a full
@@ -508,13 +510,13 @@ pub fn discardsChildren(pcb: *process.PCB) bool {
 /// signo == 0 is the POSIX "existence/permission probe": returns true if the
 /// target is a live, signalable PCB and false otherwise. No bit is set, no
 /// wake is sent.
-pub fn send(target: u8, signo: u32) bool {
+pub fn send(target: tasks.Pid, signo: u32) bool {
     return sendInfo(target, signo, .{});
 }
 
 /// send, with what the signal carries.
-pub fn sendInfo(target: u8, signo: u32, info: Info) bool {
-    if (target >= process.MAX_PROCS) return false;
+pub fn sendInfo(target: tasks.Pid, signo: u32, info: Info) bool {
+    if (target >= tasks.count()) return false;
     if (signo >= NSIG) return false;
     const pcb = &process.procs[target];
     if (pcb.state == .unused or pcb.state == .zombie) return false;
@@ -535,11 +537,11 @@ pub fn sendInfo(target: u8, signo: u32, info: Info) bool {
 /// A signal for a process as a whole: kill, SIGCHLD, the terminal's. `slot`
 /// is any task of it. A Linux process keeps it on the lead for whichever
 /// thread doesn't block it; a native one's task `slot` gets it, as with
-/// send.
-pub fn sendProcess(slot: u8, signo: u32, info: Info) bool {
-    if (slot >= process.MAX_PROCS) return false;
+/// send. One still being made (session.groupToSignal) finds it as it starts.
+pub fn sendProcess(slot: tasks.Pid, signo: u32, info: Info) bool {
+    if (slot >= tasks.count()) return false;
     const task = &process.procs[slot];
-    if (task.state == .unused or task.state == .loading) return false;
+    if (task.state == .unused) return false;
     if (task.personality != .linux) return sendInfo(slot, signo, info);
     if (signo >= NSIG) return false;
     const lead = process.leader(task);
@@ -550,18 +552,37 @@ pub fn sendProcess(slot: u8, signo: u32, info: Info) bool {
     post(&lead.shared_pending, &lead.shared_info, signo, info);
     // The thread to take it: the lead if it doesn't block the signal, else
     // any thread that doesn't. With none, it waits for an unblock.
-    var taker: u8 = lead.tgid;
+    var taker: tasks.Pid = lead.tgid;
     if (lead.signal_mask & bit(signo) != 0 or lead.state == .zombie) {
-        for (&process.procs, 0..) |*p, i| {
-            if (p.state == .unused or p.state == .zombie or p.state == .loading) continue;
-            if (p.tgid != lead.tgid or p.signal_mask & bit(signo) != 0) continue;
-            taker = @intCast(i);
+        var it = threadsOf(lead);
+        while (it.next()) |i| {
+            const p = &process.procs[i];
+            if (p.state == .zombie or p.signal_mask & bit(signo) != 0) continue;
+            taker = i;
             break;
         }
     }
     afterPost(&process.procs[taker], taker, signo);
     return true;
 }
+
+/// The threads of process `lead`, those being set up not among them.
+fn threadsOf(lead: *const process.PCB) Threads {
+    return .{ .tgid = lead.tgid, .walk = task_lists.groups.at(lead.tgid).members() };
+}
+
+const Threads = struct {
+    tgid: tasks.Pid,
+    walk: task_lists.List(.group).Walk,
+
+    fn next(self: *Threads) ?tasks.Pid {
+        while (self.walk.next()) |i| {
+            const t = &process.procs[i];
+            if (t.state != .unused and t.state != .loading and t.tgid == self.tgid) return i;
+        }
+        return null;
+    }
+};
 
 /// True if `signo` is to end Linux process `lead` and can be taken now: no
 /// handler, a default that ends the process, and `only` (or, without one,
@@ -574,8 +595,10 @@ fn endsNow(lead: *process.PCB, signo: u32, only: ?*const process.PCB) bool {
     if (only) |t| return t.signal_mask & bit(signo) == 0 and !awaits(t, signo);
     // A thread in sigwait for it takes it, whoever else leaves it unblocked.
     var open = false;
-    for (&process.procs) |*t| {
-        if (t.state == .unused or t.state == .loading or t.state == .zombie or t.tgid != lead.tgid) continue;
+    var it = threadsOf(lead);
+    while (it.next()) |i| {
+        const t = &process.procs[i];
+        if (t.state == .zombie) continue;
         // The mask before the wait, as in the `only` case: sigtimedwait
         // raises sigwait_set before it unblocks the signal.
         const unblocked = @atomicLoad(u64, &t.signal_mask, .acquire) & bit(signo) == 0;
@@ -594,25 +617,32 @@ fn awaits(t: *const process.PCB, signo: u32) bool {
 /// the signal is to end is ended here, not at its next return to user
 /// code: it may be asleep in a wait that no signal breaks. Task context
 /// only — when the process is the caller's own, there is no return.
-pub fn killProcess(slot: u8, signo: u32, info: Info) bool {
-    if (slot >= process.MAX_PROCS or signo >= NSIG) return false;
+pub fn killProcess(slot: tasks.Pid, signo: u32, info: Info) bool {
+    if (slot >= tasks.count() or signo >= NSIG) return false;
     const task = &process.procs[slot];
     if (task.state == .unused or task.state == .loading) return false;
     // A lead that ended before its threads is the process still.
     if (task.state == .zombie and !process.pinnedLead(slot)) return false;
-    if (signo != 0 and task.personality == .linux) {
-        const lead = process.leader(task);
-        if (endsNow(lead, signo, null)) {
-            process.killThreadGroup(lead.tgid, fatalStatus(lead, signo));
-            return true;
-        }
+    if (task.personality == .linux and endsProcess(process.leader(task), signo)) {
+        end(process.leader(task), signo);
+        return true;
     }
     return sendProcess(slot, signo, info);
 }
 
+/// True if killProcess would end Linux process `lead` with `signo`.
+pub fn endsProcess(lead: *process.PCB, signo: u32) bool {
+    return signo != 0 and endsNow(lead, signo, null);
+}
+
+/// End Linux process `lead` as `signo` does. No return if it is the caller's.
+pub fn end(lead: *process.PCB, signo: u32) void {
+    process.killThreadGroup(lead.tgid, fatalStatus(lead, signo));
+}
+
 /// tkill(): killProcess for a signal meant for the one task `slot`.
-pub fn killTask(slot: u8, signo: u32, info: Info) bool {
-    if (slot >= process.MAX_PROCS or signo >= NSIG) return false;
+pub fn killTask(slot: tasks.Pid, signo: u32, info: Info) bool {
+    if (slot >= tasks.count() or signo >= NSIG) return false;
     const task = &process.procs[slot];
     if (task.state == .unused or task.state == .loading or task.state == .zombie) return false;
     if (signo != 0 and task.personality == .linux) {
@@ -627,7 +657,7 @@ pub fn killTask(slot: u8, signo: u32, info: Info) bool {
 
 /// A bit for `signo` was just set where task `target` will find it: what a
 /// stopped or sleeping target needs to see it.
-fn afterPost(pcb: *process.PCB, target: u8, signo: u32) void {
+fn afterPost(pcb: *process.PCB, target: tasks.Pid, signo: u32) void {
     // Make sure parked — or PARKING — processes notice. The old conditional
     // (`if .sleeping or wait_kind != .none`) raced with a target between its
     // caller-side condition check and blockOn's setWait/setState: we observed
@@ -675,10 +705,11 @@ fn afterPost(pcb: *process.PCB, target: u8, signo: u32) void {
         if (pcb.personality == .linux) {
             const lead = process.leader(pcb);
             if (continues) _ = @atomicRmw(u64, &lead.shared_pending, .And, ~STOP_SIGMASK, .seq_cst);
-            for (&process.procs, 0..) |*t, i| {
-                if (t.state == .unused or t.state == .loading or t.tgid != lead.tgid) continue;
+            var it = threadsOf(lead);
+            while (it.next()) |i| {
+                const t = &process.procs[i];
                 if (continues) _ = @atomicRmw(u64, &t.pending_signals, .And, ~STOP_SIGMASK, .seq_cst);
-                if (resumeFromStop(t)) process.kickReschedule(@intCast(i));
+                if (resumeFromStop(t)) process.kickReschedule(i);
             }
         } else {
             if (continues) _ = @atomicRmw(u64, &pcb.pending_signals, .And, ~STOP_SIGMASK, .seq_cst);
@@ -751,9 +782,9 @@ pub fn repend(pcb: *process.PCB, t: Taken) void {
 pub fn discardPending(pcb: *process.PCB, signo: u32) void {
     const lead = process.leader(pcb);
     _ = @atomicRmw(u64, &lead.shared_pending, .And, ~bit(signo), .seq_cst);
-    for (&process.procs) |*t| {
-        if (t.state == .unused or t.tgid != lead.tgid) continue;
-        _ = @atomicRmw(u64, &t.pending_signals, .And, ~bit(signo), .seq_cst);
+    var it = threadsOf(lead);
+    while (it.next()) |i| {
+        _ = @atomicRmw(u64, &process.procs[i].pending_signals, .And, ~bit(signo), .seq_cst);
     }
 }
 
@@ -775,6 +806,10 @@ const STOP_SIGMASK: u64 = blk: {
 };
 const CONT_BIT: u64 = bit(SIGCONT);
 const KILL_BIT: u64 = bit(SIGKILL);
+
+fn unstop(pcb: *process.PCB) void {
+    @import("sched.zig").unstop((@intFromPtr(pcb) - @intFromPtr(process.procs)) / @sizeOf(process.PCB));
+}
 
 /// The pending signals that undo a stop, wherever `pcb` would find them.
 fn pendingResume(pcb: *const process.PCB) bool {
@@ -811,7 +846,7 @@ fn stopForJobControl(pcb: *process.PCB, signo: u32) void {
         // A resume raced us: undo the stop and let delivery proceed / the task
         // die. The racing SIGKILL/SIGCONT owns the outcome — annihilate nothing.
         pcb.stop_signo = 0;
-        @atomicStore(bool, &pcb.job_stopped, false, .seq_cst);
+        unstop(pcb);
         return;
     }
     // No CONT was pending at the recheck, so any CONT bit now is a racing
@@ -835,7 +870,7 @@ fn resumeFromStop(pcb: *process.PCB) bool {
     // stopForJobControl. Must pair with the seq_cst pending write that precedes
     // every send()-side call and the seq_cst job_stopped store on the stop side.
     if (!@atomicLoad(bool, &pcb.job_stopped, .seq_cst)) return false;
-    @atomicStore(bool, &pcb.job_stopped, false, .release);
+    unstop(pcb);
     pcb.stop_signo = 0;
     // One notice for a process: its lead's (every thread of it resumes).
     if (pcb.personality != .linux or pcb == process.leader(pcb)) notifyParentStateChange(pcb, CLD_CONTINUED, SIGCONT);
@@ -847,23 +882,26 @@ fn resumeFromStop(pcb: *process.PCB) bool {
 /// deschedule and are not picked again.
 fn stopProcess(pcb: *process.PCB, signo: u32) void {
     const lead = process.leader(pcb);
-    for (&process.procs) |*t| {
-        if (t.state == .unused or t.state == .loading or t.state == .zombie or t.tgid != lead.tgid) continue;
+    var it = threadsOf(lead);
+    while (it.next()) |i| {
+        const t = &process.procs[i];
+        if (t.state == .zombie) continue;
         t.stop_signo = @intCast(signo);
         @atomicStore(bool, &t.job_stopped, true, .seq_cst);
     }
     // The same store-then-look as stopForJobControl: a SIGKILL or SIGCONT
     // that passed the marking undoes it.
     var raced = false;
-    for (&process.procs) |*t| {
-        if (t.state == .unused or t.tgid != lead.tgid) continue;
-        if (pendingResume(t)) raced = true;
+    it = threadsOf(lead);
+    while (it.next()) |i| {
+        if (pendingResume(&process.procs[i])) raced = true;
     }
     if (raced) {
-        for (&process.procs) |*t| {
-            if (t.state == .unused or t.tgid != lead.tgid) continue;
+        it = threadsOf(lead);
+        while (it.next()) |i| {
+            const t = &process.procs[i];
             t.stop_signo = 0;
-            @atomicStore(bool, &t.job_stopped, false, .seq_cst);
+            unstop(t);
         }
         return;
     }
@@ -882,7 +920,7 @@ fn stopProcess(pcb: *process.PCB, signo: u32) void {
 fn notifyParentStateChange(pcb: *process.PCB, code: i32, signo: u32) void {
     const lead = process.leader(pcb);
     const parent = pcb.parent_pid;
-    const has_parent = parent != 0 and parent < process.MAX_PROCS and
+    const has_parent = parent != 0 and parent < tasks.count() and
         process.procs[parent].state != .unused and process.procs[parent].state != .zombie;
     // SIGCHLD first: a wait4 that finds the report below returns with it
     // pending, so the parent's handler has run when the call is back.
@@ -894,7 +932,7 @@ fn notifyParentStateChange(pcb: *process.PCB, code: i32, signo: u32) void {
         @atomicStore(u8, &lead.wait_stop, 0, .release);
         @atomicStore(bool, &lead.wait_cont, true, .release);
     }
-    if (has_parent) @import("lifecycle.zig").wakeChildWaiters(parent);
+    if (has_parent) @import("lifecycle.zig").wakeChildWaiters(parent, lead.tgid);
 }
 
 /// What `signo` does to `pcb` with no handler and not ignored. Does not

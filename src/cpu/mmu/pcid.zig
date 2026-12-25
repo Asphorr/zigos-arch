@@ -25,7 +25,7 @@ const cr = @import("../arch/cr.zig");
 const smp = @import("../smp.zig");
 const debug = @import("../../debug/debug.zig");
 const spinlock = @import("../../proc/spinlock.zig");
-const config = @import("../../config.zig");
+const tasks = @import("../../proc/tasks.zig");
 const cpuset = @import("../cpuset.zig");
 
 /// Address spaces each CPU keeps tagged. The TLB holds a few spaces' worth
@@ -33,8 +33,11 @@ const cpuset = @import("../cpuset.zig");
 pub const SLOTS: u8 = 8;
 /// Outside the slots, for the boot self-test (tlb.selfTest).
 pub const TEST_PCID: u16 = 0xFFF;
-/// exec holds two address spaces for one process slot while it swaps images.
-pub const MAX_SPACES: u16 = 2 * config.MAX_PROCS;
+/// Address spaces there is room for now: two for each task slot that has
+/// memory (exec holds two while it swaps images).
+pub fn maxSpaces() u16 {
+    return @intCast(@min(2 * tasks.count(), std.math.maxInt(u16)));
+}
 
 comptime {
     if (SLOTS == 0 or @as(u16, SLOTS) + 1 > TEST_PCID) @compileError("pcid: slots must fit below TEST_PCID");
@@ -48,7 +51,7 @@ pub const Space = enum(u16) {
     _,
 };
 
-const Entry = struct {
+pub const Entry = struct {
     /// Never reused; 0 while the entry is free. (p:alloc_lock) to change.
     id: std.atomic.Value(u64) align(64) = std.atomic.Value(u64).init(0),
     /// Flushes asked for this space. Never goes back, also when the entry
@@ -60,8 +63,8 @@ const Entry = struct {
     /// Its PML4, for Hyper-V's flush hypercalls. Set by every load.
     root: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 };
-/// [0] stands for .none and is never handed out.
-var entries: [@as(usize, MAX_SPACES) + 1]Entry = [_]Entry{.{}} ** (@as(usize, MAX_SPACES) + 1);
+/// Space s is entry s - 1: 0 stands for .none.
+const entries = tasks.slotArray(.spaces, [2]Entry);
 var alloc_lock: spinlock.SpinLock = .{};
 var next_id: u64 = 1; // (p:alloc_lock)
 var next_hint: u16 = 1; // (p:alloc_lock)
@@ -103,9 +106,9 @@ pub var evictions: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
 pub var untracked: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
 
 fn entryOf(s: Space) *Entry {
-    const i = @intFromEnum(s);
-    std.debug.assert(i != 0 and i <= MAX_SPACES);
-    return &entries[i];
+    const i: usize = @intFromEnum(s);
+    std.debug.assert(i != 0 and i <= maxSpaces());
+    return &entries[(i - 1) / 2][(i - 1) % 2];
 }
 
 /// A new address space, or .none when the table is full -- which works,
@@ -115,22 +118,23 @@ pub fn alloc() Space {
     defer alloc_lock.release();
     var i = next_hint;
     var tries: u16 = 0;
-    while (tries < MAX_SPACES) : (tries += 1) {
-        if (i == 0 or i > MAX_SPACES) i = 1;
-        const e = &entries[i];
+    const max = maxSpaces();
+    while (tries < max) : (tries += 1) {
+        if (i == 0 or i > max) i = 1;
+        const e = entryOf(@enumFromInt(i));
         if (e.id.load(.monotonic) == 0) {
             e.active.store(.{}, .monotonic);
             e.root.store(0, .monotonic);
             e.id.store(next_id, .release);
             next_id += 1;
-            next_hint = i + 1;
+            next_hint = i +% 1;
             _ = alloc_count.fetchAdd(1, .monotonic);
             return @enumFromInt(i);
         }
-        i += 1;
+        i +%= 1;
     }
     if (untracked.fetchAdd(1, .monotonic) == 0)
-        debug.kwarn(@src(), "pcid: all {d} address spaces in use; this one goes untracked", .{MAX_SPACES});
+        debug.kwarn(@src(), "pcid: all {d} address spaces in use; this one goes untracked", .{max});
     return .none;
 }
 

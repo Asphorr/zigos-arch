@@ -26,6 +26,7 @@ const sched_asm = @import("../proc/sched_asm.zig");
 const apic = @import("../irq/apic.zig");
 
 const common = @import("common.zig");
+const tasks = @import("../proc/tasks.zig");
 const validateUserPtr = common.validateUserPtr;
 const validateUserPtrAligned = common.validateUserPtrAligned;
 const validateUserPtrWrite = common.validateUserPtrWrite;
@@ -71,7 +72,7 @@ pub fn sysRead() u32 {
             // (see ui/events.zig). The queue is filled only when this
             // window is focused, so background apps' polling loops
             // naturally see nothing rather than stealing input.
-            const cur: u8 = @intCast(process.getCurrentPid());
+            const cur: tasks.Pid = @intCast(process.getCurrentPid());
             if (desktop.popCharEvent(cur)) |ch| return @as(u32, ch);
             return 0;
         },
@@ -137,7 +138,7 @@ pub fn sysPollEvent(buf_ptr: u32) u32 {
     if (buf_ptr == 0) return 0;
     if (!validateUserPtrWriteAligned(buf_ptr, @sizeOf(desktop.Event), @alignOf(desktop.Event))) return 0;
     var ev: desktop.Event = .{ .kind = 0 };
-    const cur: u8 = @intCast(process.getCurrentPid());
+    const cur: tasks.Pid = @intCast(process.getCurrentPid());
     if (!desktop.popEvent(cur, &ev)) return 0;
     const dst: *desktop.Event = @ptrFromInt(@as(usize, buf_ptr));
     dst.* = ev;
@@ -161,7 +162,7 @@ pub fn sysWaitEvent(buf_ptr: u32, timeout_ms: u32) u32 {
 /// The wait of sysWaitEvent: null on timeout or when a signal is pending.
 fn waitForEvent(timeout_ms: u32) ?desktop.Event {
     const event_wait = @import("../ui/desktop/event_wait.zig");
-    const cur: u8 = @intCast(process.getCurrentPid());
+    const cur: tasks.Pid = @intCast(process.getCurrentPid());
     const pcb = &process.procs[cur];
     const untimed = timeout_ms == 0xFFFFFFFF;
     // Rounded up and one tick more: never shorter than asked.
@@ -186,13 +187,13 @@ fn waitForEvent(timeout_ms: u32) ?desktop.Event {
 }
 
 pub fn sysSetCursorVisible(arg1: u32) u32 {
-    const pid: u8 = @intCast(process.getCurrentPid());
+    const pid: tasks.Pid = @intCast(process.getCurrentPid());
     desktop.setCursorHidden(pid, arg1 == 0);
     return 0;
 }
 
 pub fn sysCenterMouse() u32 {
-    const pid: u8 = @intCast(process.getCurrentPid());
+    const pid: tasks.Pid = @intCast(process.getCurrentPid());
     return if (desktop.centerMouse(pid)) 0 else E_PERM;
 }
 
@@ -308,7 +309,7 @@ pub fn sysCreateWindow(alloc_width_in: u32, alloc_height: u32, display_wh: u32) 
         return E_INVAL;
     };
 
-    const pid: u8 = @intCast(process.getCurrentPid());
+    const pid: tasks.Pid = @intCast(process.getCurrentPid());
     if (fb_size > GUI_FB_PER_PID) {
         debug.klog("[sysCW] reject fb_size={d} > GUI_FB_PER_PID={d}\n", .{ fb_size, GUI_FB_PER_PID });
         return E_INVAL;
@@ -477,7 +478,7 @@ pub fn sysPresent() u32 {
 
 pub fn sysGetMouse(buf_ptr: u32) u32 {
     if (!validateUserPtrWriteAligned(buf_ptr, 20, 4)) return E_FAULT; // 5 u32s = 20 bytes
-    const pid: u8 = @intCast(process.getCurrentPid());
+    const pid: tasks.Pid = @intCast(process.getCurrentPid());
     const buf: [*]u32 = @ptrFromInt(@as(usize, buf_ptr));
     desktop.getMouseRelative(pid, buf);
     // DEBUG: log every edge-press button event (rising edge of left button) per PID
@@ -501,7 +502,7 @@ pub fn sysGetMouse(buf_ptr: u32) u32 {
 }
 
 pub fn sysDestroyWindow() u32 {
-    const pid: u8 = @intCast(process.getCurrentPid());
+    const pid: tasks.Pid = @intCast(process.getCurrentPid());
     if (gui_window.destroyByTask(pid) == 0) {
         debug.klog("[fb-diag] sysDestroyWindow pid={d}: no window of its own\n", .{pid});
     }
@@ -520,7 +521,7 @@ pub fn sysGetScreenSize(buf_ptr: u32) u32 {
 pub fn sysGetWindowSize(buf_ptr: u32) u32 {
     if (!validateUserPtrWriteAligned(buf_ptr, 8, 4)) return E_FAULT;
     const buf: [*]u32 = @ptrFromInt(@as(usize, buf_ptr));
-    const pid: u8 = @intCast(process.getCurrentPid());
+    const pid: tasks.Pid = @intCast(process.getCurrentPid());
     desktop.getWindowContentSize(pid, buf);
     return 0;
 }
@@ -533,7 +534,7 @@ pub fn sysGetWindowSize(buf_ptr: u32) u32 {
 pub fn sysGetWindowAlloc(buf_ptr: u32) u32 {
     if (!validateUserPtrWriteAligned(buf_ptr, 8, 4)) return E_FAULT;
     const buf: [*]u32 = @ptrFromInt(@as(usize, buf_ptr));
-    const pid: u8 = @intCast(process.getCurrentPid());
+    const pid: tasks.Pid = @intCast(process.getCurrentPid());
     desktop.getWindowAllocSize(pid, buf);
     return 0;
 }

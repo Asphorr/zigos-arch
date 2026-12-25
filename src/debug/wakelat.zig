@@ -9,13 +9,11 @@
 //! the scheduler reads them.
 
 const std = @import("std");
-const config = @import("../config.zig");
+const tasks = @import("../proc/tasks.zig");
 const smp = @import("../cpu/smp.zig");
 const apic = @import("../irq/apic.zig");
 const perf = @import("perf.zig");
 const serial = @import("serial.zig");
-
-const MAX_PROCS = config.MAX_PROCS;
 
 pub const Src = enum(u8) { other, explicit, hires, tick, gpu_io, parked };
 const N_SRC = @typeInfo(Src).@"enum".fields.len;
@@ -40,13 +38,16 @@ const N_WHERE = 6;
 var run_h: [N_SRC][N_WHERE]Hist = [_][N_WHERE]Hist{[_]Hist{.{}} ** N_WHERE} ** N_SRC;
 var late_h: [N_LATE]Hist = [_]Hist{.{}} ** N_LATE;
 
-/// The waker's tag for the next .sleeping→.ready of the pid.
-var hint: [MAX_PROCS]u8 = .{0} ** MAX_PROCS;
-/// Stamped at .ready, consumed at dispatch; 0 = none.
-var ready_tsc: [MAX_PROCS]u64 = .{0} ** MAX_PROCS;
-var ready_tag: [MAX_PROCS]u8 = .{0} ** MAX_PROCS;
-/// virtio-gpu completion IRQ time for a parked .gpu_io waiter.
-var irq_tsc: [MAX_PROCS]u64 = .{0} ** MAX_PROCS;
+pub const PerTask = struct {
+    /// Stamped at .ready, consumed at dispatch; 0 = none.
+    ready_tsc: u64 = 0,
+    /// virtio-gpu completion IRQ time for a parked .gpu_io waiter.
+    irq_tsc: u64 = 0,
+    /// The waker's tag for the next .sleeping→.ready of the pid.
+    hint: u8 = 0,
+    ready_tag: u8 = 0,
+};
+const of = tasks.Field(.wakelat);
 
 inline fn perUs() u64 {
     return apic.tscPerQuantum() / 10_000;
@@ -69,47 +70,47 @@ fn record(h: *Hist, cycles: u64) void {
 }
 
 pub inline fn hintWake(pid: usize, src: Src) void {
-    if (pid >= MAX_PROCS) return;
-    @atomicStore(u8, &hint[pid], @intFromEnum(src), .monotonic);
+    if (pid >= tasks.count()) return;
+    @atomicStore(u8, &of.at(pid).hint, @intFromEnum(src), .monotonic);
 }
 
 /// sched.wake's tag; keeps a more specific one its caller set.
 pub inline fn hintWakeDefault(pid: usize, src: Src) void {
-    if (pid >= MAX_PROCS) return;
-    _ = @cmpxchgStrong(u8, &hint[pid], 0, @intFromEnum(src), .monotonic, .monotonic);
+    if (pid >= tasks.count()) return;
+    _ = @cmpxchgStrong(u8, &of.at(pid).hint, 0, @intFromEnum(src), .monotonic, .monotonic);
 }
 
 /// setState, .sleeping→.ready, before the pid enters a run queue.
 pub fn noteReady(pid: usize, assigned_cpu: u8, target_busy: bool) void {
-    if (pid >= MAX_PROCS) return;
-    const src = @atomicRmw(u8, &hint[pid], .Xchg, 0, .monotonic);
+    if (pid >= tasks.count()) return;
+    const src = @atomicRmw(u8, &of.at(pid).hint, .Xchg, 0, .monotonic);
     const remote: u8 = @intFromBool(assigned_cpu != smp.myCpu().cpu_id);
     const now = perf.rdtsc();
-    @atomicStore(u8, &ready_tag[pid], src * N_WHERE + remote * 2 + @intFromBool(target_busy), .monotonic);
-    @atomicStore(u64, &ready_tsc[pid], now, .release);
+    @atomicStore(u8, &of.at(pid).ready_tag, src * N_WHERE + remote * 2 + @intFromBool(target_busy), .monotonic);
+    @atomicStore(u64, &of.at(pid).ready_tsc, now, .release);
     if (src == @intFromEnum(Src.gpu_io)) {
-        const t = @atomicRmw(u64, &irq_tsc[pid], .Xchg, 0, .acquire);
+        const t = @atomicRmw(u64, &of.at(pid).irq_tsc, .Xchg, 0, .acquire);
         if (t != 0 and now >= t) noteLate(.gpu_irq, now - t);
     }
 }
 
 /// schedule(), `pid` picked to run on this CPU.
 pub fn noteRun(pid: usize) void {
-    if (pid >= MAX_PROCS) return;
-    const t = @atomicRmw(u64, &ready_tsc[pid], .Xchg, 0, .acquire);
+    if (pid >= tasks.count()) return;
+    const t = @atomicRmw(u64, &of.at(pid).ready_tsc, .Xchg, 0, .acquire);
     if (t == 0) return;
     const now = perf.rdtsc();
     if (now < t) return;
-    const tag = @atomicLoad(u8, &ready_tag[pid], .monotonic);
+    const tag = @atomicLoad(u8, &of.at(pid).ready_tag, .monotonic);
     if (tag / N_WHERE >= N_SRC) return;
     record(&run_h[tag / N_WHERE][tag % N_WHERE], now - t);
 }
 
 /// maybePreemptOnWake decided against an IPI for this remote wake.
 pub fn noteNoIpi(pid: usize) void {
-    if (pid >= MAX_PROCS) return;
-    const tag = @atomicLoad(u8, &ready_tag[pid], .monotonic);
-    if (tag % N_WHERE < 4) @atomicStore(u8, &ready_tag[pid], tag + 2, .monotonic);
+    if (pid >= tasks.count()) return;
+    const tag = @atomicLoad(u8, &of.at(pid).ready_tag, .monotonic);
+    if (tag % N_WHERE < 4) @atomicStore(u8, &of.at(pid).ready_tag, tag + 2, .monotonic);
 }
 
 /// What a waker's .sleeping → .ready flip found instead (sched.setStateFrom):
@@ -119,17 +120,17 @@ pub const Stale = enum(u8) { running, ready, other };
 var stale_wakes: [@typeInfo(Stale).@"enum".fields.len]u64 = .{0} ** @typeInfo(Stale).@"enum".fields.len;
 
 pub fn noteStaleWake(pid: usize, seen: Stale) void {
-    if (pid >= MAX_PROCS) return;
-    @atomicStore(u8, &hint[pid], 0, .monotonic);
-    @atomicStore(u64, &irq_tsc[pid], 0, .monotonic);
+    if (pid >= tasks.count()) return;
+    @atomicStore(u8, &of.at(pid).hint, 0, .monotonic);
+    @atomicStore(u64, &of.at(pid).irq_tsc, 0, .monotonic);
     _ = @atomicRmw(u64, &stale_wakes[@intFromEnum(seen)], .Add, 1, .monotonic);
 }
 
 /// A pid leaving .ready without running (kill): its stamp must not be
 /// charged to the slot's next occupant.
 pub fn drop(pid: usize) void {
-    if (pid >= MAX_PROCS) return;
-    @atomicStore(u64, &ready_tsc[pid], 0, .release);
+    if (pid >= tasks.count()) return;
+    @atomicStore(u64, &of.at(pid).ready_tsc, 0, .release);
 }
 
 pub fn noteLate(which: Late, cycles: u64) void {
@@ -138,8 +139,8 @@ pub fn noteLate(which: Late, cycles: u64) void {
 
 /// virtio-gpu completion IRQ for a .gpu_io waiter; noteReady measures from it.
 pub fn noteGpuIrq(pid: usize) void {
-    if (pid >= MAX_PROCS) return;
-    @atomicStore(u64, &irq_tsc[pid], perf.rdtsc(), .release);
+    if (pid >= tasks.count()) return;
+    @atomicStore(u64, &of.at(pid).irq_tsc, perf.rdtsc(), .release);
 }
 
 /// IPI send → handler entry on the target, per target CPU.

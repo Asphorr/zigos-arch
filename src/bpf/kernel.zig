@@ -37,6 +37,7 @@ const vm = @import("vm.zig");
 const verifier = @import("verifier.zig");
 const jit = @import("jit.zig");
 const process = @import("../proc/process.zig");
+const tasks = @import("../proc/tasks.zig");
 const spinlock = @import("../proc/spinlock.zig");
 const serial = @import("../debug/serial.zig");
 const common = @import("../syscall/common.zig");
@@ -48,12 +49,17 @@ const paging = @import("../mm/paging.zig");
 /// byte offset, like every real eBPF ctx struct).
 pub const SyscallCtx = extern struct {
     nr: u64, // syscall number
-    pid: u64, // calling pid (0xFFFFFFFF if pre-task, filtered before run)
+    pid: u64, // the calling task's slot: what `count` counts by
 };
 
 // === the map: per-pid syscall counts ===
 
-var counts: [process.MAX_PROCS]u64 = [_]u64{0} ** process.MAX_PROCS;
+const counts = tasks.Field(.bpf_count);
+
+/// A new task is in `slot`: its count is its own, not its predecessor's.
+pub fn startCount(slot: usize) void {
+    @atomicStore(u64, counts.at(slot), 0, .monotonic);
+}
 var total: u64 = 0;
 
 // === hook bookkeeping ===
@@ -73,8 +79,8 @@ const HOOK_FUEL: u64 = 256;
 
 fn helperCountPid(pid: u64, _: u64, _: u64, _: u64, _: u64) callconv(.c) u64 {
     // The program controls this argument — validate like any user input.
-    if (pid >= process.MAX_PROCS) return 1;
-    _ = @atomicRmw(u64, &counts[@intCast(pid)], .Add, 1, .monotonic);
+    if (pid >= tasks.count()) return 1;
+    _ = @atomicRmw(u64, counts.at(@intCast(pid)), .Add, 1, .monotonic);
     _ = @atomicRmw(u64, &total, .Add, 1, .monotonic);
     return 0;
 }
@@ -274,10 +280,10 @@ fn hookJitInit() void {
 /// (real KVM/HW), not just under the off-target differential harness.
 fn hookSelfTest(buf: []u8) bool {
     const tp: usize = 0; // a real pid slot; restored below so nothing leaks
-    const save_c = @atomicLoad(u64, &counts[tp], .monotonic);
+    const save_c = @atomicLoad(u64, counts.at(tp), .monotonic);
     const save_t = @atomicLoad(u64, &total, .monotonic);
     defer {
-        @atomicStore(u64, &counts[tp], save_c, .monotonic);
+        @atomicStore(u64, counts.at(tp), save_c, .monotonic);
         @atomicStore(u64, &total, save_t, .monotonic);
     }
 
@@ -294,7 +300,7 @@ fn hookSelfTest(buf: []u8) bool {
     var machine = vm.Vm{};
     const r_interp = (machine.runEnv(&BUILTIN_PROG, @intFromPtr(&ctx), HOOK_FUEL, env) catch return false).r0;
 
-    const helper_ran_twice = @atomicLoad(u64, &counts[tp], .monotonic) == save_c +% 2;
+    const helper_ran_twice = @atomicLoad(u64, counts.at(tp), .monotonic) == save_c +% 2;
     return r_native == 0 and r_interp == 0 and helper_ran_twice;
 }
 
@@ -451,14 +457,14 @@ pub fn renderProc(buf: []u8) usize {
     }
     n += fmt(buf[n..], "\ntotal:   {d}\n\n{s:<4} {s:<16} {s}\n", .{ @atomicLoad(u64, &total, .monotonic), "pid", "name", "syscalls" });
     var pid: usize = 0;
-    while (pid < process.MAX_PROCS) : (pid += 1) {
-        const c = @atomicLoad(u64, &counts[pid], .monotonic);
+    while (pid < tasks.count() and n < buf.len) : (pid += 1) {
+        const c = @atomicLoad(u64, counts.at(pid), .monotonic);
         if (c == 0) continue;
-        // Name from the PCB; a recycled/exited pid keeps its last name,
-        // which is the useful label for "who burned these".
+        // Name from the PCB; a task that has ended keeps both until its slot
+        // is taken again, which is the useful label for "who burned these".
         const name_z = &process.procs[pid].name;
         const name_len = std.mem.indexOfScalar(u8, name_z, 0) orelse name_z.len;
-        n += fmt(buf[n..], "{d:<4} {s:<16} {d}\n", .{ pid, name_z[0..name_len], c });
+        n += fmt(buf[n..], "{d:<4} {s:<16} {d}\n", .{ process.procs[pid].pid_nr, name_z[0..name_len], c });
     }
     return n;
 }

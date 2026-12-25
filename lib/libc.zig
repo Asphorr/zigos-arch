@@ -1765,55 +1765,67 @@ pub const PROC_PRIO_INTERACTIVE: u8 = 2;
 /// Snapshot of one PCB for `ps` / `top` style display. Layout matches the
 /// kernel's ProcInfoUser exactly — the syscall writes raw bytes here.
 pub const ProcInfo = extern struct {
-    pid: u8,
+    pid: u32,
+    parent_pid: u32,
+    /// The process this thread is of (its first thread's pid), the process
+    /// group and the session.
+    tgid: u32,
+    pgid: u32,
+    sid: u32,
     state: u8,
-    parent_pid: u8,
     priority: u8,
     last_cpu: u8,
     name_len: u8,
-    _pad: [2]u8 = .{ 0, 0 },
+    nice: i8,
+    assigned_cpu: u8,
+    pinned_cpu: u8,
+    _pad: u8 = 0,
     ticks_used: u32,
     user_brk: u32,
+    pf_count: u32,
+    peak_rss_pages: u32,
+    current_rss_pages: u32,
     name: [16]u8,
-    // Layout below MUST match syscall.zig:ProcInfoUser exactly. tgid +
-    // pgid + sid were appended after start_tick so old readers that stop
-    // at start_tick still see correct values for everything before it.
-    // Accounting fields — must match `syscall.zig:ProcInfoUser` exactly
-    // (kernel writes raw bytes via @memcpy). Zero on a not-yet-tracked PCB.
-    cpu_ticks: u64 align(1) = 0,
-    pf_count: u32 align(1) = 0,
-    syscall_count: u64 align(1) = 0,
-    peak_rss_pages: u32 align(1) = 0,
-    current_rss_pages: u32 align(1) = 0,
-    start_tick: u64 align(1) = 0,
-    tgid: u8 = 0,
-    pgid: u8 = 0,
-    sid: u8 = 0,
-    // CFS scheduler fields (added 2026-05-10) — see syscall.zig
-    // ProcInfoUser for the kernel-side mirror this must match.
-    nice: i8 = 0,
-    assigned_cpu: u8 = 0xFF,
-    pinned_cpu: u8 = 0xFF,
-    _pad2: [2]u8 = .{ 0, 0 },
-    vruntime: u64 align(1) = 0,
-    _pad3: [4]u8 = .{ 0, 0, 0, 0 },
+    cpu_ticks: u64,
+    syscall_count: u64,
+    start_tick: u64,
+    vruntime: u64,
 };
 
-/// The kernel's task slot count (config.MAX_PROCS): a buffer of this many
-/// entries holds every task.
-pub const MAX_PROCS = 128;
-
-/// Fill `buf` with one ProcInfo per active (non-unused) process slot.
-/// Returns the count; a buffer shorter than MAX_PROCS gets the first slots
-/// only, a longer one is refused (0).
-pub fn processList(buf: []ProcInfo) u32 {
+/// Fill `buf` with the tasks whose pids are `from` and up, by pid. Returns
+/// how many; fewer than fit means there are no more.
+pub fn processList(buf: []ProcInfo, from: u32) u32 {
     if (buf.len == 0) return 0;
-    return syscall(
+    return syscall3(
         78,
         @truncate(@intFromPtr(buf.ptr)),
         @intCast(buf.len),
+        from,
     );
 }
+
+/// Every task there is, by pid, however many: `while (tasks.next()) |t|`.
+pub const TaskList = struct {
+    page: [16]ProcInfo = undefined,
+    n: u32 = 0,
+    at: u32 = 0,
+    from: u32 = 0,
+    last: bool = false,
+
+    /// Good until the next call.
+    pub fn next(self: *TaskList) ?*const ProcInfo {
+        if (self.at == self.n) {
+            if (self.last) return null;
+            self.n = processList(&self.page, self.from);
+            self.at = 0;
+            self.last = self.n < self.page.len;
+            if (self.n == 0) return null;
+            self.from = self.page[self.n - 1].pid + 1;
+        }
+        defer self.at += 1;
+        return &self.page[self.at];
+    }
+};
 
 // --- USB Mass Storage ---
 

@@ -117,7 +117,7 @@ pub fn classifyCrash(int_no: u64, rip: u64, cr2: u64, rsp: u64) []const u8 {
 
         // #PF — page fault
         14 => blk: {
-            // Definitive: cr2 in a kstack pool guard region → kernel stack
+            // Definitive: cr2 under a task's kernel stack → kernel stack
             // overflow, full stop. Beats the heuristic below.
             if (@import("../proc/process.zig").addrInKstackGuard(@intCast(cr2)) != null) {
                 break :blk "Likely cause: kernel stack overflow — guard page hit; reduce locals or bump KSTACK_SIZE";

@@ -678,9 +678,11 @@ fn handleQuery(pkt: []const u8) void {
         buf[0] = 'm';
         var pos: usize = 1;
         var first = true;
-        for (0..process.MAX_PROCS) |i| {
+        var it = @import("../proc/tasks.zig").live();
+        while (it.next()) |i| {
             const pcb = process.getPCB(i);
-            if (pcb.state != .unused) {
+            // As many as fit: a number is 8 digits at most.
+            if (pcb.state != .unused and pos + 10 < buf.len) {
                 if (!first and pos < buf.len - 1) {
                     buf[pos] = ',';
                     pos += 1;

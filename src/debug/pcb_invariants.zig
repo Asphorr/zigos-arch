@@ -14,12 +14,13 @@
 // but the [pcb-invariant] line names which pid / which field failed —
 // usually enough to narrow the writer to a recent code change.
 //
-// Cost budget: walking MAX_PROCS slots is two atomic loads + ~10 comparisons
+// Cost budget: walking SCAN_SLOTS slots is two atomic loads + ~10 comparisons
 // per slot, a few tens of µs at most. Running every 1s makes overhead
 // trivial (<0.001% CPU).
 
 const std = @import("std");
 const process = @import("../proc/process.zig");
+const tasks = @import("../proc/tasks.zig");
 const smp = @import("../cpu/smp.zig");
 // File-scope hoist (LLVM Invalid-type roulette bait inside big fns).
 const SAVED_RIP_OFF: usize = @import("../proc/frames.zig").dispatch.saved_rip_off;
@@ -44,17 +45,9 @@ var violations: u32 = 0;
 /// initial useful autopsy.
 var reported: bool = false;
 
-/// Convert a kstack_top to its owning pool-slot index, or null if it is not
-/// a slot's high edge. Every task's kstack is its pool slot, so null is
-/// corruption.
-fn poolSlotForTop(top: usize) ?usize {
-    const base = @intFromPtr(&process.kstack_pool[0]);
-    const total = config.MAX_PROCS * config.KSTACK_SLOT_SIZE;
-    if (top <= base or top > base + total) return null;
-    const off = top - base;
-    if (off % config.KSTACK_SLOT_SIZE != 0) return null;
-    return (off / config.KSTACK_SLOT_SIZE) - 1;
-}
+/// Slots looked at in one scan; the next goes on from there.
+const SCAN_SLOTS: usize = 256;
+var scan_from: usize = 0;
 
 /// One PCB's invariants. Returns the failing field name, or null on pass.
 fn checkPcb(pid: usize) ?[]const u8 {
@@ -62,16 +55,16 @@ fn checkPcb(pid: usize) ?[]const u8 {
     if (p.state == .unused) return null;
 
     // ---- kstack_top must match the immutable per-PID witness ----
-    const expected_top = @atomicLoad(usize, &process.expected_kstack_tops[pid], .acquire);
+    const expected_top = @atomicLoad(usize, process.expected_kstack_tops.at(pid), .acquire);
     if (expected_top == 0) {
         // Slot in .loading state pre-witness-stamp? Skip; the create path
         // sets witness BEFORE setState(.ready), so any non-unused PCB
         // visible to the scheduler should have a witness.
         if (p.state == .loading) return null;
-        return "expected_kstack_tops[pid]==0 for non-loading PCB";
+        return "expected_kstack_tops==0 for non-loading PCB";
     }
     if (p.kernel_stack_top != expected_top) {
-        return "kernel_stack_top != expected_kstack_tops[pid]";
+        return "kernel_stack_top != expected_kstack_tops";
     }
 
     // ---- kesp must point INSIDE this PCB's own kstack body OR inside
@@ -99,9 +92,8 @@ fn checkPcb(pid: usize) ?[]const u8 {
         return "kernel_esp outside kstack body and not in any IST1";
     }
 
-    // ---- kstack_top must be this pid's own pool slot ----
-    const slot = poolSlotForTop(expected_top) orelse return "kstack_top is not a kstack_pool slot top";
-    if (slot != pid) return "kstack_top's pool slot != pid";
+    // ---- kstack_top must be this pid's own ----
+    if (expected_top != tasks.stackTop(pid)) return "kstack_top is not the slot's";
 
     // ---- Saved RIP plausibility (only for non-running PCBs THAT HAVE
     //      BEEN THROUGH switchTo's save path at least once) ----
@@ -111,7 +103,7 @@ fn checkPcb(pid: usize) ?[]const u8 {
     //   - first dispatch of fresh task → retToUserStub (in .text)
     //   - first dispatch of fresh kernel task → entry_fn_addr (in .text)
     //
-    // Gate on pcb_has_been_saved: before a task's first switchTo save,
+    // Gate on save_trace's `real`: before a task's first switchTo save,
     // *(kesp+48) is whatever the task's entry prologue (`push rbp`) wrote
     // — the popped rbp from the synthetic 6-zero frame is 0, so kesp+48
     // becomes 0 IMMEDIATELY after first dispatch. That's normal, not
@@ -143,7 +135,7 @@ fn checkPcb(pid: usize) ?[]const u8 {
         const save_trace = @import("save_trace.zig");
         if (save_trace.isPidRunningOrSchedulingOut(@intCast(pid))) {
             // skip the saved-RIP body check — see comment above
-        } else if (@atomicLoad(bool, &save_trace.pcb_has_been_saved[pid], .acquire)) {
+        } else if (@atomicLoad(bool, &save_trace.last_save.at(pid).real, .acquire)) {
             const rip_slot = p.kernel_esp +% SAVED_RIP_OFF;
             // Allow rip_slot in body OR in any IST1 — matches the kesp range
             // accepted above. Resume-via-IST1 still has the saved RA on IST1.
@@ -234,8 +226,8 @@ fn structuralFail(kind: []const u8) noreturn {
     @panic("structural data-structure invariant violated");
 }
 
-/// Walk every alive PCB. On the first invariant miss, klog + panic.
-/// Cheap: ~64 reads/PCB × MAX_PROCS = ~2K loads. Safe to call from inside
+/// Walk the PCBs, SCAN_SLOTS a call. On the first invariant miss, klog + panic.
+/// Cheap: ~64 reads/PCB. Safe to call from inside
 /// handleIRQ0 (cli is held). Returns the count of violations found (0 on
 /// pass — the panic path doesn't return).
 pub fn scan() void {
@@ -260,7 +252,10 @@ pub fn scan() void {
     if (!@import("../mm/pmm.zig").validateIndex()) structuralFail("pmm.validateIndex");
     if (!@import("../proc/pipe.zig").validate()) structuralFail("pipe.validate");
 
-    for (0..config.MAX_PROCS) |pid| {
+    const n = tasks.count();
+    for (0..@min(n, SCAN_SLOTS)) |_| {
+        const pid = scan_from % n;
+        scan_from = pid + 1;
         const failure = checkPcb(pid) orelse continue;
         // Latch the one-shot flag so subsequent ticks don't re-fire.
         @atomicStore(bool, &reported, true, .release);
@@ -271,7 +266,7 @@ pub fn scan() void {
             unreachable;
         }
         const p = &process.procs[pid];
-        const expected_top = @atomicLoad(usize, &process.expected_kstack_tops[pid], .acquire);
+        const expected_top = @atomicLoad(usize, process.expected_kstack_tops.at(pid), .acquire);
         const name = if (p.name_len == 0) "(unnamed)" else p.name[0..@min(p.name_len, p.name.len)];
         const tsc: u64 = asm volatile (
             \\ rdtsc

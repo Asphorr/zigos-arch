@@ -127,9 +127,9 @@ pub fn destroy(s: *Socket) void {
 
 // --- The file -------------------------------------------------------------
 
-pub const ops: file.Ops = .{ .read = opRead, .write = opWrite, .release = opRelease, .poll = opPoll, .events = opEvents };
+pub const ops: file.Ops = .{ .read = opRead, .write = opWrite, .release = opRelease, .poll = opPoll, .events = opEvents, .interest = opInterest };
 /// The table of a socket bound to a path: letting go of the inode may sleep.
-pub const ops_named: file.Ops = .{ .read = opRead, .write = opWrite, .release = opRelease, .release_sleeps = true, .poll = opPoll, .events = opEvents };
+pub const ops_named: file.Ops = .{ .read = opRead, .write = opWrite, .release = opRelease, .release_sleeps = true, .poll = opPoll, .events = opEvents, .interest = opInterest };
 
 pub fn of(f: *file.File) ?*Socket {
     if (f.kind != .socket) return null;
@@ -163,6 +163,10 @@ fn opPoll(f: *file.File, _: *process.PCB) u16 {
 
 fn opEvents(f: *file.File) u32 {
     return events(of(f).?);
+}
+
+fn opInterest(f: *file.File, in: *fdpoll.Interest) void {
+    addKeys(of(f).?, in);
 }
 
 /// A failure as read and write return it through the file layer.
@@ -232,11 +236,39 @@ fn connectSettled(s: *Socket) bool {
     return s.conn == NONE or !net.tcpView(s.conn).connecting;
 }
 
+/// What the events of `s` come under: those of the slot it has, its own
+/// address before it has one. Whoever gives it one says so (gotSlot).
+fn addKeys(s: *Socket, in: *fdpoll.Interest) void {
+    if (s.ux) |u| return unix.interest(u, in);
+    const conn = @atomicLoad(u8, &s.conn, .acquire);
+    const listener = @atomicLoad(u8, &s.listener, .acquire);
+    in.add(if (s.udp != NO_UDP)
+        net.udpKey(s.udp)
+    else if (listener != NONE)
+        fdpoll.keyOfHandle(.{ .kind = .tcp_listener, .id = listener })
+    else if (conn != NONE)
+        fdpoll.keyOfHandle(.{ .kind = .tcp_sock, .id = conn })
+    else
+        fdpoll.keyOf(s));
+}
+
+fn keysOf(s: *Socket) fdpoll.Interest {
+    var in: fdpoll.Interest = .{};
+    addKeys(s, &in);
+    return in;
+}
+
+/// `s` has a connection or a listener now: who waits for it by its address
+/// looks again, and waits by the slot.
+fn gotSlot(s: *Socket) void {
+    fdpoll.notify(fdpoll.keyOf(s));
+}
+
 /// Sleep until `ready(ctx)`. A timeout (`ticks`, 0 for none) is EAGAIN, as
 /// SO_RCVTIMEO and SO_SNDTIMEO have it.
-fn wait(ctx: anytype, comptime ready: fn (@TypeOf(ctx)) bool, ticks: u64) Error!void {
+fn wait(ctx: anytype, comptime keys: fn (@TypeOf(ctx)) fdpoll.Interest, comptime ready: fn (@TypeOf(ctx)) bool, ticks: u64) Error!void {
     const deadline = if (ticks == 0) 0 else process.nowTick() +| ticks +| 1;
-    return switch (fdpoll.waitFor(ctx, ready, deadline)) {
+    return switch (fdpoll.waitFor(ctx, keys, ready, deadline)) {
         .ready => {},
         .interrupted => error.Interrupted,
         .timed_out => error.Again,
@@ -318,6 +350,7 @@ pub fn listen(s: *Socket) Error!void {
     s.listener = (if (s.bound_port != 0) net.tcpListen(s.bound_port) else net.tcpListenAny()) orelse return error.AddrInUse;
     s.bound_port = net.tcpListenerPort(s.listener);
     s.bound = true;
+    gotSlot(s);
 }
 
 fn failureOf(why: net.TcpFail) Error {
@@ -359,13 +392,14 @@ pub fn connectInet(s: *Socket, to: net.Endpoint, nonblock: bool) Error!void {
                     // Every connection slot in the system is held.
                     error.NoSlot => error.NoBufs,
                 };
+                gotSlot(s);
             }
         }
     }
     if (!connectSettled(s)) {
         if (nonblock) return error.InProgress;
         // Interrupted, the handshake goes on: the next connect is EALREADY.
-        try wait(s, connectSettled, s.snd_timeout);
+        try wait(s, keysOf, connectSettled, s.snd_timeout);
     }
     const v = net.tcpView(s.conn);
     if (v.failed) {
@@ -415,7 +449,7 @@ pub fn accept(s: *Socket, nonblock: bool) Error!*Socket {
             }
         }
         if (nonblock) return error.Again;
-        try wait(s, canAccept, s.rcv_timeout);
+        try wait(s, keysOf, canAccept, s.rcv_timeout);
     }
 }
 
@@ -428,7 +462,9 @@ pub fn shutdown(s: *Socket, rd: bool, wr: bool) Error!void {
     }
     if (rd) s.rd_shut = true;
     if (wr) s.wr_shut = true;
-    fdpoll.notify();
+    // For who waits on this socket itself; the other end is told above.
+    const in = keysOf(s);
+    fdpoll.notify(in.key);
 }
 
 // --- Addresses ---------------------------------------------------------------
@@ -595,7 +631,7 @@ fn settle(s: *Socket, dontwait: bool, ticks: u64) Error!void {
     if (s.conn == NONE) return error.NotConnected;
     if (connectSettled(s)) return;
     if (dontwait) return error.Again;
-    try wait(s, connectSettled, ticks);
+    try wait(s, keysOf, connectSettled, ticks);
 }
 
 fn recvTcp(s: *Socket, io: *Cursor, len: usize, fl: RecvFlags) Error!Received {
@@ -621,7 +657,7 @@ fn recvTcp(s: *Socket, io: *Cursor, len: usize, fl: RecvFlags) Error!Received {
         if (v.failed) return failureOf(v.fail);
         if (v.eof) return .{ .len = 0 };
         if (fl.dontwait) return error.Again;
-        wait(s, canRead, s.rcv_timeout) catch |e| return if (total > 0) .{ .len = total } else e;
+        wait(s, keysOf, canRead, s.rcv_timeout) catch |e| return if (total > 0) .{ .len = total } else e;
     }
 }
 
@@ -640,7 +676,7 @@ fn sendTcp(s: *Socket, io: *Cursor, len: usize, fl: SendFlags) Error!usize {
                 .bytes => |n| off += n,
                 .full => {
                     if (fl.dontwait) return if (total + off > 0) total + off else error.Again;
-                    wait(s, canWrite, s.snd_timeout) catch |e| return if (total + off > 0) total + off else e;
+                    wait(s, keysOf, canWrite, s.snd_timeout) catch |e| return if (total + off > 0) total + off else e;
                 },
                 .closed => {
                     if (total + off > 0) return total + off;
@@ -668,7 +704,7 @@ fn recvUdp(s: *Socket, io: *Cursor, len: usize, fl: RecvFlags, from: ?*Addr) Err
         }
         if (s.rd_shut) return .{ .len = 0 };
         if (fl.dontwait) return error.Again;
-        try wait(s, canRead, s.rcv_timeout);
+        try wait(s, keysOf, canRead, s.rcv_timeout);
     }
 }
 
@@ -707,7 +743,7 @@ fn recvUnixStream(s: *Socket, u: *unix.Sock, io: *Cursor, len: usize, fl: RecvFl
             .empty => {
                 if (total > 0 and !fl.waitall) return .{ .len = total };
                 if (fl.dontwait) return if (total > 0) .{ .len = total } else error.Again;
-                wait(s, canRead, s.rcv_timeout) catch |e| return if (total > 0) .{ .len = total } else e;
+                wait(s, keysOf, canRead, s.rcv_timeout) catch |e| return if (total > 0) .{ .len = total } else e;
             },
         }
     }
@@ -727,7 +763,7 @@ fn sendUnixStream(s: *Socket, u: *unix.Sock, io: *Cursor, len: usize, fl: SendFl
                 .bytes => |n| off += n,
                 .full => {
                     if (fl.dontwait) return if (total + off > 0) total + off else error.Again;
-                    wait(s, canWrite, s.snd_timeout) catch |e| return if (total + off > 0) total + off else e;
+                    wait(s, keysOf, canWrite, s.snd_timeout) catch |e| return if (total + off > 0) total + off else e;
                 },
                 .broken => return if (total + off > 0) total + off else error.Pipe,
                 .not_connected => return error.NotConnected,
@@ -756,13 +792,19 @@ fn recvUnixMessage(s: *Socket, u: *unix.Sock, io: *Cursor, len: usize, fl: RecvF
             .not_connected => return error.NotConnected,
             .empty => {
                 if (fl.dontwait) return error.Again;
-                try wait(s, canRead, s.rcv_timeout);
+                try wait(s, keysOf, canRead, s.rcv_timeout);
             },
         }
     }
 }
 
 const Room = struct { u: *unix.Sock, to: ?unix.Target, len: usize };
+
+fn roomKeys(r: *Room) fdpoll.Interest {
+    var in: fdpoll.Interest = .{};
+    unix.sendInterest(r.u, r.to, &in);
+    return in;
+}
 
 fn roomFor(r: *Room) bool {
     return unix.messageWouldGo(r.u, r.to, r.len);
@@ -786,7 +828,7 @@ fn sendUnixMessage(s: *Socket, u: *unix.Sock, io: *Cursor, len: usize, fl: SendF
             .bytes => |n| return n,
             .full => {
                 if (fl.dontwait) return error.Again;
-                try wait(&room, roomFor, s.snd_timeout);
+                try wait(&room, roomKeys, roomFor, s.snd_timeout);
             },
             .broken => return error.Pipe,
             .not_connected => return if (s.type == .dgram) error.DestAddrRequired else error.NotConnected,

@@ -23,7 +23,7 @@ ZIG=/opt/zig-x86_64-linux-0.15.2/zig tools/vmm-test/run.sh
 | test | proves |
 |------|--------|
 | random operations | 8 seeds x 6000 ops over up to three address spaces (faults, installs, unmap of a page and of a range, reprotect, evictions, fork, destroy), with failed allocations: after every op each page of five runs (the window's edges, a 2 MB and a 1 GB edge) has the model's PTE word, every frame the model's reference count; a range is flushed once, whole, with every frame still held; at the end no frame, table or slot is left |
-| a new address space | the kernel's three slots and an empty user half; both failed allocations leave nothing behind |
+| a new address space | the kernel's four slots and an empty user half; both failed allocations leave nothing behind |
 | unmapping takes out the tables | exact table count after each step, tables not free before `flush`, ranges outside the window ignored |
 | a page on swap keeps its table | unmapping its neighbour does not take the PT |
 | more than one Reclaim chunk | 1200 pages, none free before `flush` |

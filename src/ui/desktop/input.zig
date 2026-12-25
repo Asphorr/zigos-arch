@@ -10,6 +10,7 @@ const debug = @import("../../debug/debug.zig");
 const events_mod = @import("../events.zig");
 const EventKind = events_mod.EventKind;
 const wm = @import("window.zig");
+const tasks = @import("../../proc/tasks.zig");
 const windows = &wm.windows;
 const slot_used = &wm.slot_used;
 const windowAt = wm.windowAt;
@@ -235,10 +236,10 @@ pub fn keys(frame_kind: DirtyKind) DirtyKind {
             if (slot_used[wm.focused] and windows[wm.focused].visible) {
                 // Terminal windows use shell_pid; GUI windows use owner_pid.
                 // Reading the wrong one earlier silently dropped Ctrl+C in
-                // every terminal because owner_pid stays 0xFF for them.
+                // every terminal because owner_pid stays NO_PID for them.
                 const fw = &windows[wm.focused];
-                const target: u8 = if (fw.term != null) fw.shell_pid else fw.owner_pid;
-                if (target != 0xFF) _ = @import("../../proc/signals.zig").send(target, @import("../../proc/signals.zig").SIGINT);
+                const target: tasks.Pid = if (fw.term != null) fw.shell_pid else fw.owner_pid;
+                if (target != tasks.NO_PID) _ = @import("../../proc/signals.zig").send(target, @import("../../proc/signals.zig").SIGINT);
             }
         } else {
             // Drain unrecognized F-keys so the ring doesn't fill.
@@ -345,7 +346,7 @@ pub fn keys(frame_kind: DirtyKind) DirtyKind {
                     var t_assigned: u8 = 0xFF;
                     var t_vruntime: u64 = 0;
                     var t_wait: u8 = 0xFF;
-                    if (target_pid < process.MAX_PROCS) {
+                    if (target_pid < tasks.count()) {
                         const tp = &process.procs[target_pid];
                         t_state = @intFromEnum(tp.state);
                         t_assigned = tp.assigned_cpu;

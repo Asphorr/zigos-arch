@@ -45,8 +45,8 @@ const Pty = struct {
 var lock: SpinLock = .{};
 var ptys: [MAX]Pty = [_]Pty{.{}} ** MAX; // (p:lock)
 
-const master_ops: file.Ops = .{ .read = masterRead, .write = masterWrite, .release = masterRelease, .poll = masterPoll, .events = endEvents };
-const slave_ops: file.Ops = .{ .read = slaveRead, .write = slaveWrite, .release = slaveRelease, .poll = slavePoll, .events = endEvents };
+const master_ops: file.Ops = .{ .read = masterRead, .write = masterWrite, .release = masterRelease, .poll = masterPoll, .events = endEvents, .interest = endInterest };
+const slave_ops: file.Ops = .{ .read = slaveRead, .write = slaveWrite, .release = slaveRelease, .poll = slavePoll, .events = endEvents, .interest = endInterest };
 
 pub const Error = error{ NoRoom, NoDevice, Io };
 
@@ -337,6 +337,12 @@ fn slavePoll(f: *file.File, _: *process.PCB) u16 {
     const out = &pipe.pipes[outOf(f)];
     if (out.count < pipe.PIPE_BUF_SIZE and out.readers > 0) m |= fdpoll.POLLOUT | fdpoll.POLLWRNORM;
     return m;
+}
+
+/// Both pipes' events matter at either end.
+fn endInterest(f: *file.File, in: *fdpoll.Interest) void {
+    in.add(fdpoll.keyOfHandle(.{ .kind = .pipe, .id = keysOf(f) }));
+    in.add(fdpoll.keyOfHandle(.{ .kind = .pipe, .id = outOf(f) }));
 }
 
 fn endEvents(f: *file.File) u32 {

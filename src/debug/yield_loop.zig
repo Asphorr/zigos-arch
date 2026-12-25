@@ -27,7 +27,8 @@
 // Cost: 1 load + a few compares per blockOn. ~50 bytes per pid in BSS.
 
 const std = @import("std");
-const config = @import("../config.zig");
+const tasks = @import("../proc/tasks.zig");
+const task_lists = @import("../proc/task_lists.zig");
 const process = @import("../proc/process.zig");
 const serial = @import("serial.zig");
 const symbols = @import("symbols.zig");
@@ -39,7 +40,7 @@ const WINDOW_TICKS: u64 = 100;
 /// 100 Hz = 5 seconds — well past any legitimate I/O.
 const STUCK_TICKS: u64 = 500;
 
-const Slot = struct {
+pub const Slot = struct {
     wait_kind: u8 = 0xFF,
     wait_target: u32 = 0,
     caller_ra: u64 = 0,
@@ -53,14 +54,18 @@ const Slot = struct {
     fired: bool = false,
 };
 
-var slots: [config.MAX_PROCS]Slot align(64) = [_]Slot{.{}} ** config.MAX_PROCS;
+const slots = tasks.Field(.yield_loop);
+
+pub fn initSlot(slot: usize) void {
+    slots.at(slot).* = .{};
+}
+
 var disabled: bool = false;
 
 /// Reset a pid's state. Called from `resetPcbExceptState` so a recycled
 /// pid slot starts clean.
 pub fn resetPid(pid: usize) void {
-    if (pid >= config.MAX_PROCS) return;
-    slots[pid] = .{};
+    slots.at(pid).* = .{};
 }
 
 /// Globally suppress trips. Used by panic paths to prevent recursive
@@ -74,7 +79,7 @@ pub fn disable() void {
 /// site at the level above blockOn.
 pub fn observe(pid: usize, kind: process.WaitKind, target: u32, caller_ra: u64) void {
     if (disabled) return;
-    if (pid >= config.MAX_PROCS) return;
+    if (pid >= tasks.count()) return;
     // ksoftirqd parks on .softirq every time its pending mask drains empty — a
     // legitimate worker idle-wait with an identical (kind, target, caller_ra)
     // fingerprint each time, exactly the pattern this detector trips on. Exempt
@@ -94,7 +99,7 @@ pub fn observe(pid: usize, kind: process.WaitKind, target: u32, caller_ra: u64) 
     // The setState serializing lock fixes the underlying race; re-enabling
     // observe() here means a future regression in the dispatch path
     // resurfaces immediately instead of masquerading as a wedge.
-    const s = &slots[pid];
+    const s = slots.at(pid);
     if (s.fired) return;
 
     const tick = process.tick_count;
@@ -122,10 +127,9 @@ pub fn observe(pid: usize, kind: process.WaitKind, target: u32, caller_ra: u64) 
     s.last_tick = tick;
 }
 
-/// Stuck-waiter detector. Called from `wakeExpired`'s explicit-waker-
-/// not-firing branch when a pid has been continuously `.sleeping` with
-/// a non-`.none` `wait_kind` for at least one wake-skip interval (200
-/// ticks). Trips ONCE per pid after STUCK_TICKS since the first
+/// Stuck-waiter detector. Called from sched.auditSleepers' explicit-waker-
+/// not-firing branch for a pid that is `.sleeping` with a non-`.none`
+/// `wait_kind`. Trips ONCE per pid after STUCK_TICKS since the first
 /// observed yield on this (kind, target). Pattern: the bug we're
 /// hunting is a single blockOn that never gets a wake — no repeated
 /// yields for `observe` to see, just a permanent park.
@@ -136,8 +140,8 @@ pub fn observe(pid: usize, kind: process.WaitKind, target: u32, caller_ra: u64) 
 /// dump.
 pub fn checkStuck(pid: usize, kind: process.WaitKind, target: u32) void {
     if (disabled) return;
-    if (pid >= config.MAX_PROCS) return;
-    const s = &slots[pid];
+    if (pid >= tasks.count()) return;
+    const s = slots.at(pid);
     if (s.fired) return;
     const new_kind = @intFromEnum(kind);
     if (s.wait_kind != new_kind or s.wait_target != target) return;
@@ -155,7 +159,7 @@ fn tripStuck(pid: usize, kind: process.WaitKind, target: u32, caller_ra: u64, sp
     // S3: include the parker's PCB state, especially wake_pending (the
     // 2026-05-19 lost-wake handshake field). A common failure mode is
     // "waker fired but didn't set wake_pending → wakeExpired skips".
-    if (pid < config.MAX_PROCS) {
+    if (pid < tasks.count()) {
         const p = &process.procs[pid];
         const name = p.name[0..@min(p.name_len, p.name.len)];
         serial.print("  pid={d} name='{s}' state={s} wake_pending={}\n", .{
@@ -234,23 +238,24 @@ fn dumpResourceState(pid: usize, kind: process.WaitKind, target: u32) void {
         .desktop => serial.print("  desktop parked (no wake source due; wakers: idle-loop, IRQ0 due-check, wakeExpired backstop)\n", .{}),
         .compositor => serial.print("  compositor parked (no frame requested; wakers: requestRender wake, wakeExpired backstop)\n", .{}),
         .acpid => serial.print("  acpid parked (no SCI event; wakers: sci.wakeAcpid stamp, wakeExpired backstop)\n", .{}),
-        .poll => serial.print("  poll parked (wakers: fdpoll.wakePollers on any fd event, wakeExpired at the timeout)\n", .{}),
+        .poll => if (@import("../ipc/fdpoll.zig").sleeperInterest(pid)) |in| {
+            serial.print("  poll parked for {s} key, digest 0x{X} (wakers: fdpoll.notify on an event of one, wakeExpired at the timeout)\n", .{ @tagName(in.n), in.bits });
+        } else serial.print("  poll parked and in no list: nobody will wake it\n", .{}),
         .win_event => serial.print("  win_event parked (wakers: desktop event_wait.notify once the focused window has events, wakeExpired at the timeout)\n", .{}),
     }
 }
 
 fn dumpWaitpid(pid: usize, target: u32) void {
-    if (target == 0xFFFFFFFF) {
-        serial.print("  waitpid: ANY CHILD (target=0xFFFFFFFF)\n", .{});
-    } else {
-        serial.print("  waitpid: specific pid={d}\n", .{target});
-    }
+    serial.print("  waitpid: target=0x{X}\n", .{target});
     var found: u32 = 0;
-    for (0..config.MAX_PROCS) |i| {
+    var it = task_lists.children.at(process.procs[pid].tgid).members();
+    while (it.next()) |i| {
         const p = &process.procs[i];
         if (p.state == .unused) continue;
-        if (p.parent_pid != @as(u8, @intCast(pid))) continue;
-        if (target != 0xFFFFFFFF and target != i) continue;
+        if (found == 32) {
+            serial.print("    ... and more\n", .{});
+            break;
+        }
         const name = p.name[0..@min(p.name_len, p.name.len)];
         serial.print("    child pid={d} name='{s}' state={s} wake_pending={}\n", .{
             i, name, @tagName(p.state), p.wake_pending,
@@ -261,7 +266,7 @@ fn dumpWaitpid(pid: usize, target: u32) void {
         found += 1;
     }
     if (found == 0) {
-        serial.print("    (no matching children in proc table — parent is waiting on ghosts)\n", .{});
+        serial.print("    (it has no children — parent is waiting on ghosts)\n", .{});
     }
 }
 
@@ -291,7 +296,8 @@ fn dumpFutex(pid: usize, target: u32) void {
     // owner's CR3 to be loaded. Skip the value, but enumerate co-waiters.
     serial.print("  futex uaddr=0x{X:0>8} (value not safely readable from kernel ctx)\n", .{target});
     var others: u32 = 0;
-    for (0..config.MAX_PROCS) |i| {
+    var it = tasks.live();
+    while (it.next()) |i| {
         if (i == pid) continue;
         const p = &process.procs[i];
         if (p.state == .sleeping and p.wait_kind == .futex and p.wait_target == target) {
@@ -307,7 +313,8 @@ fn dumpFutex(pid: usize, target: u32) void {
 fn dumpMutex(pid: usize, target: u32) void {
     serial.print("  mutex (low32-of-&owner_pid)=0x{X:0>8}\n", .{target});
     var waiters: u32 = 0;
-    for (0..config.MAX_PROCS) |i| {
+    var it = tasks.live();
+    while (it.next()) |i| {
         const p = &process.procs[i];
         if (p.state == .sleeping and p.wait_kind == .mutex and p.wait_target == target) {
             serial.print("    waiter pid={d}{s}\n", .{ i, if (i == pid) " (this trip)" else "" });

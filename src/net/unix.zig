@@ -83,6 +83,31 @@ pub fn create(kind: Kind, owner: u32) ?*Sock {
     return s;
 }
 
+/// Something changed that a waiter on `s` may care about: what it can read,
+/// room at the other end of a stream, its peer. Lock held.
+fn tell(s: *Sock) void {
+    fdpoll.notify(fdpoll.keyOf(s));
+}
+
+/// What a waiter on `s` waits for. A datagram socket that is connected has
+/// room to send when its peer's ring has, which the peer's events tell.
+pub fn interest(s: *Sock, in: *fdpoll.Interest) void {
+    in.add(fdpoll.keyOf(s));
+    if (s.kind != .dgram) return;
+    lock.acquire();
+    defer lock.release();
+    if (s.peer) |p| in.add(fdpoll.keyOf(p));
+}
+
+/// What a sender of a message to `to`, or to its peer, waits for: also the
+/// ring it goes into.
+pub fn sendInterest(s: *Sock, to: ?Target, in: *fdpoll.Interest) void {
+    in.add(fdpoll.keyOf(s));
+    lock.acquire();
+    defer lock.release();
+    if (if (to) |t| lookup(t) else s.peer) |p| in.add(fdpoll.keyOf(p));
+}
+
 /// Take `s` off the list and clear every pointer to it. Lock held.
 fn detach(s: *Sock) void {
     var link: *?*Sock = &all;
@@ -100,10 +125,12 @@ fn detach(s: *Sock) void {
         x.peer_gone = true;
         x.peer_done = true;
         x.events +%= 1;
+        tell(x);
     }
     for (&bound) |*b| {
         if (b.* == s) b.* = null;
     }
+    tell(s);
 }
 
 fn free(s: *Sock) void {
@@ -130,7 +157,6 @@ pub fn destroy(s: *Sock) u32 {
     for (unaccepted[0..n]) |q| free(q.?);
     const inum = s.inum;
     free(s);
-    fdpoll.notify();
     return inum;
 }
 
@@ -208,6 +234,7 @@ pub fn connect(s: *Sock, t: Target) ConnectError!void {
         s.peer_gone = false;
         s.peer_done = false;
         s.was_connected = true;
+        tell(s);
         return;
     }
     const srv = create(s.kind, 0) orelse return error.NoMem;
@@ -229,7 +256,8 @@ pub fn connect(s: *Sock, t: Target) ConnectError!void {
         l.backlog[(l.backlog_head + l.backlog_count) % BACKLOG] = srv;
         l.backlog_count += 1;
         l.events +%= 1;
-        fdpoll.notify();
+        tell(l);
+        tell(s);
         return;
     };
     _ = destroy(srv);
@@ -288,7 +316,7 @@ pub fn sendStream(s: *Sock, bytes: []const u8) Sent {
     ringPut(p, p.head + p.used, bytes[0..n]);
     p.used += n;
     p.events +%= 1;
-    fdpoll.notify();
+    tell(p);
     return .{ .bytes = n };
 }
 
@@ -316,7 +344,7 @@ pub fn sendMessage(s: *Sock, to: ?Target, bytes: []const u8) Sent {
     ringPut(p, at, bytes);
     p.used += need;
     p.events +%= 1;
-    fdpoll.notify();
+    tell(p);
     return .{ .bytes = bytes.len };
 }
 
@@ -361,8 +389,10 @@ pub fn recvStream(s: *Sock, out: []u8, peek: bool) Received {
         s.head = (s.head + n) % RING;
         s.used -= n;
         // Room for the writer at the other end.
-        if (s.peer) |p| p.events +%= 1;
-        fdpoll.notify();
+        if (s.peer) |p| {
+            p.events +%= 1;
+            tell(p);
+        }
     }
     return .{ .bytes = n };
 }
@@ -385,9 +415,11 @@ pub fn recvMessage(s: *Sock, out: []u8, peek: bool, from: *[NAME_MAX]u8, from_le
         const whole = MSG_HDR + name_len + len;
         s.head = (s.head + whole) % RING;
         s.used -= whole;
-        // Room for whoever sends here; they are found by name, not by a
-        // pointer, so there is no counter of theirs to move.
-        fdpoll.notify();
+        // Room for whoever sends here. A connected one counts it as an
+        // event of its own; the rest are found by name, not by a pointer,
+        // and wait for ours.
+        if (s.kind != .dgram) if (s.peer) |p| tell(p);
+        tell(s);
     }
     return .{ .bytes = len };
 }
@@ -404,7 +436,9 @@ pub fn shutdown(s: *Sock, rd: bool, wr: bool) void {
         };
     }
     s.events +%= 1;
-    fdpoll.notify();
+    // Who sends here, or reads what was sent from here, sees the end.
+    if (s.peer) |p| tell(p);
+    tell(s);
 }
 
 /// What `s` is ready for, as poll bits.

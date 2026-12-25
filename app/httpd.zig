@@ -309,14 +309,15 @@ fn apiScreen() []const u8 {
 }
 
 fn apiProcs() []const u8 {
-    var procs: [libc.MAX_PROCS]libc.ProcInfo = undefined;
-    const n = libc.processList(&procs);
-
     jsonReset();
     jsonStr("{\"procs\":[");
-    for (0..n) |i| {
-        if (i > 0) jsonStr(",");
-        const p = procs[i];
+    var first = true;
+    var tasks: libc.TaskList = .{};
+    while (tasks.next()) |p| {
+        // What a reply has room for: an entry and the end.
+        if (json_buf.len - json_len < 256) break;
+        if (!first) jsonStr(",");
+        first = false;
         jsonStr("{\"pid\":");
         jsonU32(p.pid);
         jsonStr(",\"ppid\":");

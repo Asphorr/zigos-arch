@@ -7,6 +7,7 @@
 const std = @import("std");
 const logfmt = @import("../util/logfmt.zig");
 const process = @import("../proc/process.zig");
+const tasks = @import("../proc/tasks.zig");
 const pid_nr = @import("../proc/pid_nr.zig");
 const signals = @import("../proc/signals.zig");
 const tty = @import("../tty/tty.zig");
@@ -222,13 +223,13 @@ fn fixedChildren(k: Kind) []const Entry {
 
 /// The slot of a task /proc shows, by number: alive or a zombie, not an
 /// idle task.
-fn slotOf(nr: u32) ?u8 {
+fn slotOf(nr: u32) ?tasks.Pid {
     const slot = pid_nr.slotOf(nr) orelse return null;
     if (process.procs[slot].is_idle) return null;
     return slot;
 }
 
-fn leaderNr(slot: u8) u32 {
+fn leaderNr(slot: tasks.Pid) u32 {
     return process.procs[process.procs[slot].tgid].pid_nr;
 }
 
@@ -544,7 +545,8 @@ pub const Dent = struct { name: []const u8, ino: u64, dtype: u8, next: u64 };
 
 /// The entry of directory `dir` at position `pos` or the first one after
 /// it, and the position after that: ".", "..", the fixed names, then the
-/// numbered ones (pos past the fixed names counts slots or fds).
+/// numbered ones, in order (pos past the fixed names is the number to go on
+/// from).
 pub fn entryAt(dir: Node, pos: u64, name_buf: *[16]u8) ?Dent {
     if (pos == 0) return .{ .name = ".", .ino = inoOf(dir), .dtype = DT_DIR, .next = 1 };
     if (pos == 1) return .{ .name = "..", .ino = inoOf(parentOf(dir)), .dtype = DT_DIR, .next = 2 };
@@ -556,15 +558,16 @@ pub fn entryAt(dir: Node, pos: u64, name_buf: *[16]u8) ?Dent {
     }
     var k: u64 = pos - 2 - fixed.len;
     switch (dir.kind) {
-        .root, .task_dir => while (k < process.MAX_PROCS) : (k += 1) {
-            const p = &process.procs[@intCast(k)];
-            if (p.state == .unused or p.state == .loading or p.is_idle) continue;
+        .root, .task_dir => while (pid_nr.from(k)) |at| : (k += 1) {
+            const p = &process.procs[at.slot];
+            k = at.nr;
+            if (p.is_idle) continue;
             const lead_slot = p.tgid;
-            if (dir.kind == .root and lead_slot != k) continue;
+            if (dir.kind == .root and lead_slot != at.slot) continue;
             if (dir.kind == .task_dir and process.procs[lead_slot].pid_nr != dir.tgid) continue;
-            const name = logfmt.bufPrint(name_buf, "{d}", .{p.pid_nr}) catch return null;
+            const name = logfmt.bufPrint(name_buf, "{d}", .{at.nr}) catch return null;
             const kind: Kind = if (dir.kind == .root) .pid_dir else .tid_dir;
-            return .{ .name = name, .ino = inoOf(.{ .kind = kind, .pid = p.pid_nr }), .dtype = DT_DIR, .next = 2 + fixed.len + k + 1 };
+            return .{ .name = name, .ino = inoOf(.{ .kind = kind, .pid = at.nr }), .dtype = DT_DIR, .next = 2 + fixed.len + k + 1 };
         },
         .fd_dir => while (k < config.MAX_FDS) : (k += 1) {
             const f = fileOf(dir, @intCast(k)) orelse continue;
@@ -732,14 +735,14 @@ fn fill(n: Node, out: *Out) void {
         .hostname => out.put("zigos\n"),
         .domainname => out.put("(none)\n"),
         .pid_max => out.print("{d}\n", .{pid_nr.LIMIT}),
-        .threads_max => out.print("{d}\n", .{process.MAX_PROCS}),
+        .threads_max => out.print("{d}\n", .{tasks.maxTasks()}),
         .ngroups_max => out.put("65536\n"),
         .cap_last_cap => out.put("40\n"),
         .boot_id => uuidLine(out, bootId()),
         .uuid => uuidLine(out, freshUuid()),
         .overcommit_memory => out.put("0\n"),
         .max_map_count => out.put("65530\n"),
-        .file_max => out.print("{d}\n", .{@as(u64, process.MAX_PROCS) * config.MAX_FDS}),
+        .file_max => out.print("{d}\n", .{@as(u64, tasks.maxTasks()) * config.MAX_FDS}),
         .nr_open => out.print("{d}\n", .{config.MAX_FDS}),
         .somaxconn => out.put("4096\n"),
         .trace_paths => out.put(if (@atomicLoad(bool, &trace_paths, .monotonic)) "1\n" else "0\n"),
@@ -942,15 +945,9 @@ fn renderStat(out: *Out) void {
         if (!smp.cpus[c].alive and c != 0) continue;
         out.print("cpu{d} {d} 0 0 {d} 0 0 0 0 0 0\n", .{ c, rows[c][0], rows[c][1] });
     }
-    var running: u32 = 0;
-    var total: u32 = 0;
-    for (&process.procs) |*p| {
-        if (p.state == .unused or p.state == .loading or p.is_idle) continue;
-        total += 1;
-        if (p.state == .running or p.state == .ready) running += 1;
-    }
+    const c = countTasks();
     out.print("intr {d}\nctxt {d}\nbtime {d}\nprocesses {d}\nprocs_running {d}\nprocs_blocked 0\nsoftirq 0 0 0 0 0 0 0 0 0 0 0\n", .{
-        ticks, ticks, time.bootEpochSeconds(), total, @max(running, 1),
+        ticks, ticks, time.bootEpochSeconds(), pid_nr.given(), @max(c.running, 1),
     });
 }
 
@@ -966,20 +963,26 @@ fn renderUptime(out: *Out) void {
 }
 
 fn renderLoadavg(out: *Out) void {
-    var running: u32 = 0;
-    var total: u32 = 0;
-    var last: u32 = 0;
-    for (&process.procs) |*p| {
-        if (p.state == .unused or p.state == .loading or p.is_idle) continue;
-        total += 1;
-        if (p.state == .running or p.state == .ready) running += 1;
-        last = @max(last, p.pid_nr);
-    }
+    const c = countTasks();
     const avg = @import("../proc/loadavg.zig").hundredths();
     out.print("{d}.{d:0>2} {d}.{d:0>2} {d}.{d:0>2} {d}/{d} {d}\n", .{
         avg[0] / 100,    avg[0] % 100, avg[1] / 100, avg[1] % 100, avg[2] / 100, avg[2] % 100,
-        @max(running, 1), total,        last,
+        @max(c.running, 1), c.total, pid_nr.lastGiven(),
     });
+}
+
+/// The tasks but for the idle ones, and how many of them run or are ready to.
+fn countTasks() struct { total: u32, running: u32 } {
+    var running: u32 = 0;
+    var idle: u32 = 0;
+    for (&smp.cpus, 0..) |*cpu, i| {
+        if (cpu.idle_pid != null) idle += 1;
+        if (!cpu.alive and i != 0) continue;
+        running += @atomicLoad(u16, &cpu.runqueue.nr_runnable, .monotonic);
+        const cur = smp.peekCurrentPid(i) orelse continue;
+        if (!process.procs[cur].is_idle) running += 1;
+    }
+    return .{ .total = tasks.inUse() -| idle, .running = running };
 }
 
 fn rdtsc() u64 {
@@ -1056,7 +1059,7 @@ fn renderLimits(out: *Out) void {
         .{ "Max stack size", stack, stack, "bytes" },
         .{ "Max core file size", 0, null, "bytes" },
         .{ "Max resident set", null, null, "bytes" },
-        .{ "Max processes", process.MAX_PROCS, process.MAX_PROCS, "processes" },
+        .{ "Max processes", tasks.maxTasks(), tasks.maxTasks(), "processes" },
         .{ "Max open files", config.MAX_FDS, config.MAX_FDS, "files" },
         .{ "Max locked memory", null, null, "bytes" },
         .{ "Max address space", null, null, "bytes" },
@@ -1113,12 +1116,7 @@ fn stateName(c: u8) []const u8 {
 }
 
 fn threadsOf(lead: *const process.PCB) u32 {
-    var n: u32 = 0;
-    for (&process.procs) |*p| {
-        if (p.state == .unused or p.state == .loading or p.state == .zombie) continue;
-        if (p.tgid == lead.tgid) n += 1;
-    }
-    return @max(n, 1);
+    return @max(process.countThreadsInGroup(lead.tgid), 1);
 }
 
 /// The process's CPU time in clock ticks: its threads' together.
@@ -1128,7 +1126,7 @@ fn cpuTicks(lead: *const process.PCB) u64 {
 
 fn parentNr(p: *const process.PCB) u32 {
     const pp = p.parent_pid;
-    if (pp >= process.MAX_PROCS or process.procs[pp].state == .unused or pp == p.tgid) return 0;
+    if (pp == 0 or pp >= tasks.count() or process.procs[pp].state == .unused or pp == p.tgid) return 0;
     return process.procs[process.procs[pp].tgid].pid_nr;
 }
 
@@ -1176,13 +1174,9 @@ fn oomScore(lead: *process.PCB) u64 {
 
 /// Hold the read side of `lead`'s address-space lock, if the process still
 /// has its image: teardown and execve change the tables and regions under
-/// the write side, so they are read only after this. From another process
-/// the lock is a foreign one (tearDownTask lets it go if the reader dies).
+/// the write side, so they are read only after this.
 fn withAs(lead: *process.PCB) bool {
     const nr = lead.pid_nr;
-    if (process.currentPCB()) |me| {
-        if (me.tgid != lead.tgid) me.foreign_as_lock = lead.tgid;
-    }
     lead.as_lock.acquireRead();
     // A zombie lead keeps the tables while other threads of it live.
     if (lead.pid_nr == nr and lead.page_directory != null and (lead.state != .zombie or process.pinnedLead(lead.tgid))) return true;
@@ -1192,7 +1186,6 @@ fn withAs(lead: *process.PCB) bool {
 
 fn doneAs(lead: *process.PCB) void {
     lead.as_lock.releaseRead();
-    if (process.currentPCB()) |m| m.foreign_as_lock = process.NO_FOREIGN_LOCK;
 }
 
 fn sigSets(lead: *process.PCB) struct { ign: u64, cgt: u64 } {

@@ -22,6 +22,7 @@
 // few minutes if it's a real timing window.
 
 const process = @import("../proc/process.zig");
+const tasks = @import("../proc/tasks.zig");
 const debug = @import("../debug/debug.zig");
 const serial = @import("../debug/serial.zig");
 const vfs = @import("../fs/vfs.zig");
@@ -52,7 +53,7 @@ pub fn taskEntry() callconv(.c) noreturn {
     var spawn_failures: u64 = 0;
     var killed: u64 = 0;
 
-    var pids: [BATCH]u8 = undefined;
+    var pids: [BATCH]tasks.Pid = undefined;
 
     var i: u32 = 0;
     while (i < ITERATIONS) : (i += 1) {
@@ -63,7 +64,7 @@ pub fn taskEntry() callconv(.c) noreturn {
         var b: u32 = 0;
         while (b < BATCH) : (b += 1) {
             const fresh = vfs.loadFileFresh(VICTIM_NAME) orelse {
-                pids[b] = 0xFF;
+                pids[b] = tasks.NO_PID;
                 spawn_failures += 1;
                 continue;
             };
@@ -78,7 +79,7 @@ pub fn taskEntry() callconv(.c) noreturn {
                 // some scheduler corners.
             } else {
                 // loadAndStart already freed the buffer on failure.
-                pids[b] = 0xFF;
+                pids[b] = tasks.NO_PID;
                 spawn_failures += 1;
             }
         }
@@ -90,7 +91,7 @@ pub fn taskEntry() callconv(.c) noreturn {
         // store fires somewhere in there.
         b = 0;
         while (b < BATCH) : (b += 1) {
-            if (pids[b] != 0xFF) {
+            if (pids[b] != tasks.NO_PID) {
                 process.killProcess(pids[b]);
                 killed += 1;
             }

@@ -6,6 +6,7 @@
 //! is the only writer. Readers load the three words one by one.
 
 const process = @import("process.zig");
+const smp = @import("../cpu/smp.zig");
 const time = @import("../time/time.zig");
 
 const FIXED_1: u64 = 1 << 11;
@@ -20,13 +21,14 @@ var next_ns: u64 = 0;
 
 /// Tasks running or ready, the caller and the idle tasks apart.
 fn active() u64 {
-    const me = process.getCurrentPid();
     var n: u64 = 0;
-    for (&process.procs, 0..) |*p, i| {
-        if (i == me or p.is_idle) continue;
-        if (p.state == .running or p.state == .ready) n += 1;
+    for (&smp.cpus, 0..) |*c, i| {
+        if (!c.alive) continue;
+        n += @atomicLoad(u16, &c.runqueue.nr_runnable, .monotonic);
+        const cur = smp.peekCurrentPid(i) orelse continue;
+        if (!process.procs[cur].is_idle) n += 1;
     }
-    return n;
+    return n -| 1;
 }
 
 /// Take the samples that are due.

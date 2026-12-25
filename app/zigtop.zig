@@ -138,11 +138,10 @@ fn drawSparkline(canvas: *gfx.Canvas, x: u32, y: u32, w: u32, h: u32) void {
 
 // === Process list — sort top-N by CPU% ===
 
-const MAX_PROCS: u32 = libc.MAX_PROCS;
 const TOP_N: u32 = 12;
 
 const Row = struct {
-    pid: u8,
+    pid: u32,
     state: u8,
     cpu_pct: u32,
     rss_kb: u32,
@@ -150,21 +149,26 @@ const Row = struct {
     name: [16]u8,
 };
 
-var rows: [MAX_PROCS]Row = undefined;
+/// The first TOP_N by rowCmp, one more to sort into.
+var rows: [TOP_N + 1]Row = undefined;
+/// All tasks, and what they add up to.
 var rows_count: u32 = 0;
+var total_pct: u32 = 0;
 
 fn collectProcs() void {
-    var procs: [MAX_PROCS]libc.ProcInfo = undefined;
-    const n = libc.processList(&procs);
     rows_count = 0;
+    total_pct = 0;
     // Same CPU% formula ps.zig uses: cpu_ticks / process_uptime_ticks.
     const uptime_ticks: u64 = @max(1, libc.uptime() / 10);
-    for (procs[0..n]) |p| {
+    var tasks: libc.TaskList = .{};
+    while (tasks.next()) |p| {
         if (p.state == libc.PROC_STATE_UNUSED) continue;
         const proc_age = if (uptime_ticks > p.start_tick) uptime_ticks - p.start_tick else uptime_ticks;
         const denom: u64 = if (proc_age > 0) proc_age else 1;
         const pct: u32 = @intCast(@min(@as(u64, 999), p.cpu_ticks * 100 / denom));
-        rows[rows_count] = .{
+        total_pct +|= pct;
+        var j = @min(rows_count, TOP_N);
+        rows[j] = .{
             .pid = p.pid,
             .state = p.state,
             .cpu_pct = pct,
@@ -173,16 +177,9 @@ fn collectProcs() void {
             .name = p.name,
         };
         rows_count += 1;
-    }
-    // Insertion sort by cpu_pct descending, then rss_kb descending. With
-    // at most MAX_PROCS entries the O(n²) is fine.
-    var i: u32 = 1;
-    while (i < rows_count) : (i += 1) {
-        var j = i;
+        // Into its place by cpu_pct descending, then rss_kb descending.
         while (j > 0 and rowCmp(rows[j], rows[j - 1]) > 0) : (j -= 1) {
-            const tmp = rows[j];
-            rows[j] = rows[j - 1];
-            rows[j - 1] = tmp;
+            std.mem.swap(Row, &rows[j], &rows[j - 1]);
         }
     }
 }
@@ -231,8 +228,6 @@ fn drawHeader(canvas: *gfx.Canvas, x: u32, y: u32, w: u32, h: u32, mi: libc.MemI
     fa.drawText(canvas, @intCast(x + 10), @intCast(y + 30), ln, C_VAL, &fa.default_16);
 
     // Aggregate from process snapshot: total CPU% (sum), process count.
-    var total_pct: u32 = 0;
-    for (rows[0..rows_count]) |r| total_pct += r.cpu_pct;
     var buf2: [80]u8 = undefined;
     const ln2 = std.fmt.bufPrint(&buf2, "Total CPU {d}%   Procs {d}   Free {d} MiB / {d} MiB", .{
         total_pct,
@@ -287,7 +282,7 @@ fn drawProcPanel(canvas: *gfx.Canvas, x: u32, y: u32, w: u32, h: u32) void {
     while (i < limit) : (i += 1) {
         const r = rows[i];
         // PID.
-        var pid_buf: [4]u8 = undefined;
+        var pid_buf: [8]u8 = undefined;
         const pid_str = formatPadU32(&pid_buf, r.pid, 3);
         fa.drawText(canvas, @intCast(x + 10), @intCast(row_y), pid_str, C_VAL, &fa.default_16);
         // STATE (colored).

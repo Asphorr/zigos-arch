@@ -50,7 +50,7 @@
 //     PT page. Without it `destroyAddressSpace` walks an empty PDPT
 //     and we miss the page-table teardown coverage.
 //   - We `reapStaleZombies(0)` after each kill so PCB slots return to
-//     `.unused` immediately; otherwise we'd hit MAX_PROCS within a
+//     `.unused` immediately; otherwise we'd run out of slots within a
 //     few iterations and start counting spawn failures instead of
 //     real cleanup activity.
 
@@ -60,6 +60,7 @@ const elf_loader = @import("../proc/elf_loader.zig");
 const vfs = @import("../fs/vfs.zig");
 const pmm = @import("../mm/pmm.zig");
 const serial = @import("../debug/serial.zig");
+const tasks = @import("../proc/tasks.zig");
 
 const APP_BIN = "iretq_spin.elf";
 const ITERATIONS: u32 = 200;
@@ -89,7 +90,7 @@ pub fn taskEntry() callconv(.c) noreturn {
         // so we never call freePmmRange ourselves.
         const fresh = vfs.loadFileFresh(APP_BIN) orelse {
             spawn_failures += 1;
-            // Drain zombies and back off — without this, MAX_PROCS-full
+            // Drain zombies and back off — without this, a full task table
             // wedges the loop.
             _ = process.reapStaleZombies(0);
             process.kernelSleepMs(0);
@@ -102,7 +103,7 @@ pub fn taskEntry() callconv(.c) noreturn {
             process.kernelSleepMs(0);
             continue;
         }
-        const pid: u8 = @intCast(pid_or_null.?);
+        const pid: tasks.Pid = @intCast(pid_or_null.?);
         spawned += 1;
 
         // --- Yield: let the spinner take one timer IRQ + take its

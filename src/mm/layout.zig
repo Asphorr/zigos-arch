@@ -62,6 +62,10 @@ pub var image_phys_offset: u64 = 0;
 pub const PHYSMAP_BASE: u64 = 0xFFFF800000000000;
 pub const PHYSMAP_SIZE: u64 = 0x8000000000; // 512 GB (one full PML4 slot)
 
+/// The tables by task slot (PML4[259]), a window each: proc/tasks.zig.
+pub const TASKS_BASE: u64 = 0xFFFF818000000000;
+pub const TASKS_SIZE: u64 = 0x8000000000; // one full PML4 slot
+
 // ── User-space VA layout (per-process, low half) ───────────────────────────
 // Boundaries low→high. The derived ones (USER_SPACE_START) are expressed in
 // terms of their primaries so a single bump stays consistent; verify() below
@@ -136,6 +140,8 @@ fn verify() void {
     // memmap.zig, against lib/boot_protocol.zig).
     if (KERNEL_VIRT_BASE != 0xFFFFFFFF80000000) @compileError("layout: KERNEL_VIRT_BASE drifted from linker.ld value");
     if (PHYSMAP_BASE != 0xFFFF800000000000) @compileError("layout: PHYSMAP_BASE drifted from its pinned value");
+    if (TASKS_BASE & (TASKS_SIZE - 1) != 0) @compileError("layout: TASKS_BASE not aligned to its PML4 slot");
+    if (TASKS_BASE < PHYSMAP_BASE + PHYSMAP_SIZE) @compileError("layout: TASKS_BASE inside the physmap");
     if (PHYSMAP_BASE & (PHYSMAP_SIZE - 1) != 0) @compileError("layout: PHYSMAP_BASE not aligned to PHYSMAP_SIZE");
     if (PHYSMAP_BASE < USER_CANONICAL_MAX) @compileError("layout: PHYSMAP_BASE must be in the high half");
     if (KERNEL_VIRT_BASE < USER_CANONICAL_MAX) @compileError("layout: KERNEL_VIRT_BASE must be in the high half");

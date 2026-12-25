@@ -37,6 +37,7 @@ const errno = @import("../proc/errno.zig");
 const file = @import("file.zig");
 const File = file.File;
 const locks = @import("locks.zig");
+const tasks = @import("../proc/tasks.zig");
 
 pub const O_CREATE: u32 = 0x100;
 pub const O_APPEND: u32 = 0x400; // start the fd's offset at file_size so writes append
@@ -455,7 +456,7 @@ fn consoleRead(f: *File, pcb: *process.PCB, buf: [*]u8, count: u32) u32 {
     // Reads from the focused window's per-window event queue
     // (ui/events.zig). Lazy import to keep vfs ↔ desktop one-way.
     const desktop = @import("../ui/desktop.zig");
-    const cur: u8 = @intCast(pcb.tgid);
+    const cur: tasks.Pid = @intCast(pcb.tgid);
     var bytes_read: u32 = 0;
     while (bytes_read < count) {
         if (desktop.popCharEvent(cur)) |ch| {

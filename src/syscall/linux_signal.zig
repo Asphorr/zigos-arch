@@ -389,7 +389,7 @@ fn armTimer(lead: *PCB, first: u64, every: u64) void {
     }
     const deadline = process.nowTick() + first;
     @atomicStore(u64, &lead.alarm_tick, deadline, .release);
-    sched.registerAlarmDeadline(deadline);
+    sched.registerAlarmDeadline(lead.tgid, deadline);
 }
 
 /// alarm(seconds): SIGALRM for the process in `seconds`, 0 to call it off.

@@ -65,6 +65,7 @@ const DirtyKind = damage.DirtyKind;
 const seedRegion = damage.seedRegion;
 const wantRegion = damage.wantRegion;
 const screen = @import("desktop/screen.zig");
+const tasks = @import("../proc/tasks.zig");
 const adoptBackBuffer = screen.adoptBackBuffer;
 const bakeCursorToBackBuffer = screen.bakeCursorToBackBuffer;
 const unbakeCursorFromBackBuffer = screen.unbakeCursorFromBackBuffer;
@@ -127,13 +128,13 @@ pub const Standing = client.Standing;
 /// Whether task `pid` belongs to a program the user has in front of them
 /// (client.actsFor). With no desktop there is one console and nobody to
 /// take from: everything is allowed.
-pub fn actsFor(pid: u8, standing: Standing) bool {
+pub fn actsFor(pid: tasks.Pid, standing: Standing) bool {
     return !active or client.actsFor(pid, standing);
 }
 
 /// set_wallpaper: a program on screen or the boot helper
 /// (client.maySetWallpaper); anyone while there is no desktop.
-pub fn maySetWallpaper(pid: u8) bool {
+pub fn maySetWallpaper(pid: tasks.Pid) bool {
     return !active or client.maySetWallpaper(pid);
 }
 
@@ -503,7 +504,7 @@ pub var active: bool = false;
 // keyboard IRQ. Path 2 didn't exist (idle_monitor_word had no writer).
 
 /// PCB pid of the desktop task; captured at run() entry. null until then.
-var desktop_pid: ?u8 = null;
+var desktop_pid: ?tasks.Pid = null;
 /// True while the desktop task is blocked in parkOrYield. Read by the
 /// IRQ0 due-check and the idle-loop waker (both BSP-local).
 var parked: bool = false;
@@ -513,7 +514,7 @@ pub fn desktopParkedAndDue() bool {
     return shouldResumeDesktop();
 }
 
-pub fn desktopPid() ?u8 {
+pub fn desktopPid() ?tasks.Pid {
     return desktop_pid;
 }
 
@@ -549,9 +550,8 @@ const GUI_PARK_REFRESH_TICKS: u64 = 10;
 /// The desktop loop's yield point. Anything due → plain yield (user
 /// tasks run; the timer's force_yield/shouldResumeDesktop brings us
 /// back, exactly as before). Nothing due → BLOCK until a wake path
-/// fires. wake_tick is set BEFORE blockOn so a wakeExpired deadline
-/// can't be missed; blockOn's wake_pending handshake covers racing
-/// sched.wake() calls.
+/// fires. blockOnDeadline looks at the deadline again once asleep, and its
+/// wake_pending handshake covers racing sched.wake() calls.
 fn parkOrYield() void {
     if (shouldResumeDesktop()) {
         yieldToScheduler();
@@ -577,10 +577,8 @@ fn parkOrYield() void {
     if (keyboard.nextRepeatTick(process.tick_count)) |t| wake.requestSelfWake(t);
     const self_due = wake.selfWakeAt();
     const deadline: u64 = if (self_due != 0) self_due else process.tick_count + PARK_BACKSTOP_TICKS;
-    @atomicStore(u64, &pcb.wake_tick, deadline, .release);
-    sched.registerWakeDeadline(deadline);
     @atomicStore(bool, &parked, true, .release);
-    sched.blockOn(.desktop, 0);
+    sched.blockOnDeadline(.desktop, 0, deadline);
     @atomicStore(bool, &parked, false, .release);
     // wake_tick is one-shot; clear so a stale deadline can't re-trip the
     // orphan-sleep diagnostics on a future unrelated park.

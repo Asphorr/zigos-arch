@@ -12,6 +12,7 @@
 const std = @import("std");
 const heap = @import("../../mm/heap.zig");
 const SpinLock = @import("../../proc/spinlock.zig").SpinLock;
+const tasks = @import("../../proc/tasks.zig");
 
 pub const RATE: u32 = 22050;
 
@@ -49,7 +50,7 @@ const VOICE_FRAMES: u32 = 4096;
 const Voice = struct {
     /// The process (tgid) whose sound this is. It keeps the voice until
     /// another one needs it and it has nothing left to play.
-    owner: u8 = 0xFF,
+    owner: tasks.Pid = tasks.NO_PID,
     /// Counters of frames, ring positions modulo VOICE_FRAMES.
     written: u32 = 0,
     played: u32 = 0,
@@ -96,7 +97,7 @@ pub fn isBusy() bool {
 
 /// Sound of process `owner`: how many of the frames there was room for.
 /// `frames` is kernel memory.
-pub fn write(owner: u8, frames: []const Frame) usize {
+pub fn write(owner: tasks.Pid, frames: []const Frame) usize {
     const f = lock.acquireIrqSave();
     defer lock.releaseIrqRestore(f);
     if (device == null) return 0;
@@ -113,7 +114,7 @@ pub fn write(owner: u8, frames: []const Frame) usize {
 }
 
 /// Under the lock: `owner`'s voice, or one that has fallen silent.
-fn voiceOf(owner: u8) ?usize {
+fn voiceOf(owner: tasks.Pid) ?usize {
     var silent: ?usize = null;
     for (&voices, 0..) |*v, i| {
         if (v.owner == owner) return i;

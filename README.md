@@ -73,7 +73,9 @@ screen mode (the menu's `E` sets the same line on a real machine).
 Races show when a CPU stops at the wrong moment. `race=64` makes the kernel do
 that on purpose, one short pause in 64 passages of a lock, a wake-up or a page
 table change (`src/debug/race_delay.zig`):
-`CMDLINE="race=64" bash tools/mode_battery.sh full`.
+`CMDLINE="race=64" bash tools/mode_battery.sh full`. `task_first=300` puts all
+tasks in slots from 300 up, as on a machine with that many running, and
+`lt_many` (boot mode 19) makes as many tasks as there may be.
 
 ### Linux programs and the self-build
 
@@ -98,7 +100,8 @@ machines.
 ## What's in it
 
 - **Kernel (`src/`):** SMP scheduler (hybrid-CFS, three priority bands ×
-  min-vruntime within each), x86_64 4-level paging with PCID + global
+  min-vruntime within each), tasks by the thousand (as many as a quarter of
+  the memory holds, 32768 at most), x86_64 4-level paging with PCID + global
   pages, demand paging with a page cache and swap, file and shared
   mappings through the page cache, an out-of-memory killer that honours
   `oom_score_adj`, IOMMU isolation per DMA device, NVMe async I/O with
@@ -163,7 +166,8 @@ src/
   driver/   by class: bus (pci virtio) block (nvme ahci ata) nic (e1000 i225 virtio_net)
             gpu (virtio_gpu gop_fb bga vga) sound (ac97 hda virtio_sound) input usb (xhci)
             console iommu
-  proc/     process sched runqueue signals pipe session hrtimer elf_loader
+  proc/     process tasks task_lists sched runqueue deadlines signals pipe
+            session pid_nr hrtimer elf_loader
   tty/      tty pty
   mm/       pmm vmm vma heap tlsf slab page_cache swap shm pmem
   fs/       vfs ext2 fat32 tarfs devfs procfs lproc gpt

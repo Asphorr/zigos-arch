@@ -47,7 +47,7 @@ const memmap = @import("../mm/memmap.zig");
 const heap = @import("../mm/heap.zig");
 const nvme = @import("../driver.zig").nvme;
 const spinlock = @import("../proc/spinlock.zig");
-const pid_set = @import("../util/pid_set.zig");
+const task_lists = @import("../proc/task_lists.zig");
 
 const common = @import("../syscall/common.zig");
 const E_INVAL = common.E_INVAL;
@@ -56,6 +56,7 @@ const E_FAULT = common.E_FAULT;
 const E_BADF = common.E_BADF;
 
 const fdpoll = @import("fdpoll.zig");
+const tasks = @import("../proc/tasks.zig");
 
 pub const OP_NOP: u8 = 0;
 pub const OP_READ: u8 = 1;
@@ -213,7 +214,7 @@ const Instance = struct {
     /// 0 means "no one is parked / no waiter cares" — worker skips the wake.
     cq_min_complete: u32 = 0, // (a) enter() writes before park, worker reads
     /// Tasks waiting in enter() for completions (wakeCqWaiters).
-    cq_waiters: pid_set.AtomicPidSet = .{}, // (a)
+    cq_waiters: task_lists.List(.waiting) = .{},
 };
 
 /// Wake `inst_id`'s worker by pid. wake() sets its wake_pending whatever its
@@ -224,17 +225,16 @@ const Instance = struct {
 fn wakeWorker(inst_id: usize) void {
     if (inst_id >= MAX_INSTANCES_TOTAL) return;
     const pid = @atomicLoad(u32, &instances[inst_id].worker_pid, .acquire);
-    if (pid < process.MAX_PROCS) process.wake(@intCast(pid));
+    if (pid < tasks.count()) process.wake(@intCast(pid));
 }
 
 /// Wake, by pid and for the same reason, every task waiting in enter() on
-/// `inst_id`. The set's locked RMW orders the caller's preceding cq_tail
-/// store before the read of the waiter set, against enter()'s
-/// publish-bit-then-read-cq_tail.
+/// `inst_id`. The list's lock orders the caller's preceding cq_tail store
+/// before the walk, against enter()'s join-then-read-cq_tail.
 fn wakeCqWaiters(inst_id: usize) void {
     if (inst_id >= MAX_INSTANCES_TOTAL) return;
     var it = instances[inst_id].cq_waiters.members();
-    while (it.next()) |pid| process.wake(@intCast(pid));
+    while (it.next()) |pid| process.wake(pid);
 }
 
 var instances: [MAX_INSTANCES_TOTAL]Instance = [_]Instance{.{}} ** MAX_INSTANCES_TOTAL;
@@ -394,13 +394,8 @@ const CopyDir = enum { to_owner, from_owner };
 fn copyWithOwner(owner_pcb: *process.PCB, addr: usize, buf: []u8, dir: CopyDir) bool {
     if (owner_pcb.page_dir_phys == 0) return false;
     const owner_leader = process.leader(owner_pcb);
-    const me = process.currentPCB() orelse return false;
-    me.foreign_as_lock = owner_leader.tgid;
     owner_leader.as_lock.acquireRead();
-    defer {
-        owner_leader.as_lock.releaseRead();
-        me.foreign_as_lock = process.NO_FOREIGN_LOCK;
-    }
+    defer owner_leader.as_lock.releaseRead();
 
     const pin = spinlock.pinPreemption();
     defer spinlock.unpinPreemption(pin);
@@ -431,7 +426,7 @@ fn copyWithOwner(owner_pcb: *process.PCB, addr: usize, buf: []u8, dir: CopyDir) 
 /// mmap — stall every fault in the owner, that pipe writer's included. Only
 /// the copy to or from the user buffer takes the lock (copyWithOwner).
 fn executeSyncAsWorker(inst: *Instance, sqe: Sqe) i32 {
-    if (inst.owner_pid >= process.MAX_PROCS) return ERES_FAULT;
+    if (inst.owner_pid >= tasks.count()) return ERES_FAULT;
     const owner_pcb = &process.procs[inst.owner_pid];
 
     switch (sqe.opcode) {
@@ -500,13 +495,13 @@ const SubmitResult = enum {
 /// sqe.fd  — fd index into the caller's fd_table.
 /// sqe.len — events mask (POLLIN/POLLOUT/POLLERR/POLLHUP). Low 16 bits used.
 fn submitPollOp(inst: *Instance, inst_id: u8, sqe: Sqe) SubmitResult {
-    if (inst.owner_pid >= process.MAX_PROCS) {
+    if (inst.owner_pid >= tasks.count()) {
         return postInlineCqe(inst, sqe.user_data, ERES_FAULT);
     }
     if (sqe.fd >= config.MAX_FDS) {
         return postInlineCqe(inst, sqe.user_data, ERES_BADF);
     }
-    const pid: u8 = @intCast(inst.owner_pid);
+    const pid: tasks.Pid = @intCast(inst.owner_pid);
     const fd: u8 = @intCast(sqe.fd);
     const events: u16 = @intCast(sqe.len & 0xFFFF);
     if (events == 0) {
@@ -616,7 +611,7 @@ fn submitNvmeOp(inst: *Instance, inst_id: u8, slot_idx: u8, sqe: Sqe) SubmitResu
         return .invalid;
     }
 
-    if (inst.owner_pid >= process.MAX_PROCS) {
+    if (inst.owner_pid >= tasks.count()) {
         @atomicStore(bool, &p.in_use, false, .release);
         return .invalid;
     }
@@ -697,7 +692,7 @@ fn handleCompletion(inst: *Instance, p: *PendingOp) void {
     var res: i32 = if (success) @intCast(p.bytes) else ERES_IO;
 
     if (success and p.op == OP_NVME_READ) {
-        if (inst.owner_pid >= process.MAX_PROCS) {
+        if (inst.owner_pid >= tasks.count()) {
             res = ERES_FAULT;
         } else {
             const owner_pcb = &process.procs[inst.owner_pid];
@@ -1109,8 +1104,8 @@ pub fn enter(user_va: u32, to_submit: u32, min_complete: u32) u32 {
         // Completions wake waiters by pid (wakeCqWaiters): publish ours
         // before the first look at cq_tail.
         const self_pid = process.getCurrentPid();
-        inst.cq_waiters.enter(self_pid);
-        defer inst.cq_waiters.leave(self_pid);
+        inst.cq_waiters.join(self_pid);
+        defer task_lists.leave(.waiting, self_pid);
 
         while (true) {
             const cq_tail = @atomicLoad(u32, &hdr.cq_tail, .acquire);
@@ -1152,7 +1147,7 @@ pub fn releaseAllForGroup(tgid: u32) void {
 
 fn ownedBy(it: *const Instance, id: u32, group: bool) bool {
     if (!group) return it.owner_pid == id;
-    return it.owner_pid < process.MAX_PROCS and process.procs[it.owner_pid].tgid == id;
+    return it.owner_pid < tasks.count() and process.procs[it.owner_pid].tgid == id;
 }
 
 fn releaseOwnedBy(id: u32, group: bool) void {
@@ -1168,7 +1163,7 @@ fn releaseOwnedBy(id: u32, group: bool) void {
             if (!ownedBy(it, id, group)) continue;
             owned_slots[idx] = true;
             @atomicStore(bool, &it.exit_requested, true, .release);
-            if (it.worker_pid < process.MAX_PROCS) {
+            if (it.worker_pid < tasks.count()) {
                 // A signal, which the worker never gets to take: it ends the
                 // wait of a read or write that would go on for ever.
                 _ = signals.sendInfo(@intCast(it.worker_pid), signals.SIGKILL, .{});

@@ -17,6 +17,7 @@ const paging = @import("paging.zig");
 const pmm = @import("pmm.zig");
 const pte_mod = @import("pte.zig");
 const swap = @import("swap.zig");
+const tasks = @import("../proc/tasks.zig");
 const tables = @import("user_tables.zig");
 const tlb = @import("../cpu/mmu/tlb.zig");
 const Space = @import("../cpu/mmu/pcid.zig").Space;
@@ -56,11 +57,12 @@ inline fn invlpg(virt: usize) void {
 // ── Address spaces ──────────────────────────────────────────────────────────
 
 /// The slots every address space shares with the kernel's own PML4: the
-/// physmap, the vmalloc arena and the kernel image. Shared by reference, so
+/// physmap, the vmalloc arena, the task tables and the kernel image. Shared by reference, so
 /// what the kernel changes under them is every process's at once.
 const KERNEL_SLOTS = [_]usize{
     layout.pml4Index(layout.PHYSMAP_BASE),
     layout.pml4Index(@as(usize, @import("vmalloc.zig").VMALLOC_BASE)),
+    layout.pml4Index(layout.TASKS_BASE),
     layout.pml4Index(layout.KERNEL_VIRT_BASE),
 };
 
@@ -220,7 +222,7 @@ pub fn installUserPage(pml4: Root, virt: usize, phys: Phys, flags: u64) MapError
     if (!made) invlpg(virt);
 
     // For the autopsy's "who mapped this address?".
-    const pid: u8 = if (@import("../cpu/smp.zig").currentPid()) |p| @intCast(p) else 0xFF;
+    const pid: tasks.Pid = if (@import("../cpu/smp.zig").currentPid()) |p| @intCast(p) else tasks.NO_PID;
     @import("../debug/kdbg.zig").mmapEvent(pid, virt, phys.raw() & PAGE_MASK, flags);
     return made;
 }

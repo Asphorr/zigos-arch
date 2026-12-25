@@ -41,12 +41,13 @@ const process = @import("../proc/process.zig");
 const elf_loader = @import("../proc/elf_loader.zig");
 const vfs = @import("../fs/vfs.zig");
 const smp = @import("../cpu/smp.zig");
+const tasks = @import("../proc/tasks.zig");
 const serial = @import("../debug/serial.zig");
 const debug = @import("../debug/debug.zig");
 
 // Tunables. ITERATIONS chosen for a few-minute run; raise if the race
 // doesn't surface. ACTIVE_TARGET keeps roughly that many spinners alive
-// at once — enough to keep both CPUs busy without filling MAX_PROCS.
+// at once — enough to keep both CPUs busy without filling the task table.
 const ITERATIONS: u32 = 4_000;
 const ACTIVE_TARGET: u32 = 6;
 const VICTIM_BIN: []const u8 = "iretq_spin.elf";
@@ -57,13 +58,13 @@ const VICTIM_BIN: []const u8 = "iretq_spin.elf";
 // idle is lost on a different harness path) and we abort.
 const POLL_BUDGET_TICKS: u32 = 20;
 
-var active: [ACTIVE_TARGET]u8 = [_]u8{0xFF} ** ACTIVE_TARGET;
+var active: [ACTIVE_TARGET]tasks.Pid = @splat(tasks.NO_PID);
 var rotor: u32 = 0;
 
 /// Issue one async load, poll until BSP creates the process, return its pid.
 /// Returns null if the request couldn't be queued (already in flight) or
 /// the load failed mid-air.
-fn asyncSpawn() ?u8 {
+fn asyncSpawn() ?tasks.Pid {
     if (!smp.requestAppLoad(VICTIM_BIN)) {
         // Another in-flight request — bail; caller retries next iter.
         return null;
@@ -104,14 +105,14 @@ pub fn taskEntry() callconv(.c) noreturn {
         const slot = rotor % ACTIVE_TARGET;
         rotor +%= 1;
 
-        if (active[slot] != 0xFF) {
+        if (active[slot] != tasks.NO_PID) {
             const old = active[slot];
             // The victim may already be a zombie (self-exited from a
             // crash, or reaped by the auto-orphan path). killProcess
             // is a no-op on .unused / .zombie, so this is safe.
             process.killProcess(old);
             kills += 1;
-            active[slot] = 0xFF;
+            active[slot] = tasks.NO_PID;
         }
 
         // Always reap stale zombies first — keeps the PCB table from
@@ -155,9 +156,9 @@ pub fn taskEntry() callconv(.c) noreturn {
     // active set. Not strictly required — we're about to halt — but
     // useful when running several harness modes back-to-back.
     for (&active) |*pid| {
-        if (pid.* != 0xFF) {
+        if (pid.* != tasks.NO_PID) {
             process.killProcess(pid.*);
-            pid.* = 0xFF;
+            pid.* = tasks.NO_PID;
         }
     }
     _ = process.reapStaleZombies(0);
@@ -178,7 +179,7 @@ pub fn taskEntry() callconv(.c) noreturn {
 fn countLive() u32 {
     var n: u32 = 0;
     for (active) |pid| {
-        if (pid != 0xFF) n += 1;
+        if (pid != tasks.NO_PID) n += 1;
     }
     return n;
 }

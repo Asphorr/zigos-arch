@@ -27,10 +27,10 @@
 // CAS-serialized through setState; PICK_CAS at line 2318 has a brief race
 // window only on simultaneous candidate-pickers, accepted-as-best-effort).
 //
-// Size: 16 entries × MAX_PROCS=128 pids × 24 bytes = 48 KB BSS. Static.
+// Size: 16 entries of 24 bytes a slot (tasks.zig).
 
 const std = @import("std");
-const config = @import("../config.zig");
+const tasks = @import("../proc/tasks.zig");
 const smp = @import("../cpu/smp.zig");
 const serial = @import("serial.zig");
 const process = @import("../proc/process.zig");
@@ -41,8 +41,8 @@ pub const Kind = enum(u8) {
     none = 0,
     setstate = 1, // payload_a = old_state, payload_b = new_state
     pick_cas = 2, // payload_a = (none), payload_b = (none)
-    setcurpid_in = 3, // cpu.current_pid set TO this pid; payload_a = prev_pid_on_cpu (0xFF=null)
-    setcurpid_out = 4, // cpu.current_pid moved AWAY from this pid; payload_a = next_pid_on_cpu (0xFF=null)
+    setcurpid_in = 3, // cpu.current_pid set TO this pid; other = prev_pid_on_cpu (NO_PID=null)
+    setcurpid_out = 4, // cpu.current_pid moved AWAY from this pid; other = next_pid_on_cpu (NO_PID=null)
     rq_enter = 5, // payload_a = priority (0=bg/1=normal/2=interactive)
     rq_leave = 6,
 };
@@ -55,15 +55,20 @@ pub const Entry = extern struct {
     kind: Kind = .none,
     payload_a: u8 = 0xFF,
     payload_b: u8 = 0xFF,
-    _pad: [4]u8 = .{ 0, 0, 0, 0 },
+    other: tasks.Pid = tasks.NO_PID,
+    _pad: [2]u8 = .{ 0, 0 },
 };
 
-const Ring = struct {
+pub const Ring = struct {
     entries: [RING_SIZE]Entry = [_]Entry{.{}} ** RING_SIZE,
     head: u32 = 0,
 };
 
-var rings: [config.MAX_PROCS]Ring align(64) = [_]Ring{.{}} ** config.MAX_PROCS;
+const rings = tasks.Field(.pid_act);
+
+pub fn initSlot(slot: usize) void {
+    rings.at(slot).* = .{};
+}
 
 inline fn rdtsc() u64 {
     return asm volatile (
@@ -81,30 +86,33 @@ inline fn rdtsc() u64 {
 /// sites without losing the original stamp point. Pass `@returnAddress()`
 /// at the stamp call.
 pub fn record(pid: usize, kind: Kind, payload_a: u8, payload_b: u8, caller_ra: u64) void {
-    if (pid >= config.MAX_PROCS) return;
+    put(pid, .{ .kind = kind, .payload_a = payload_a, .payload_b = payload_b, .caller_ra = caller_ra });
+}
+
+/// record of a setcurpid_*, `other` being who was or is there instead.
+pub fn recordCurrent(pid: usize, kind: Kind, other: tasks.Pid, caller_ra: u64) void {
+    put(pid, .{ .kind = kind, .other = other, .caller_ra = caller_ra });
+}
+
+fn put(pid: usize, what: Entry) void {
+    if (pid >= tasks.count()) return;
     const cpu_id = blk: {
         const c = smp.myCpu();
         if (c.cpu_id < smp.MAX_CPUS) break :blk c.cpu_id;
         break :blk @as(u8, 0xFE);
     };
-    const ring = &rings[pid];
+    const ring = rings.at(pid);
     const slot: usize = ring.head % RING_SIZE;
     ring.head +%= 1;
-    ring.entries[slot] = .{
-        .tsc = rdtsc(),
-        .caller_ra = caller_ra,
-        .cpu_id = cpu_id,
-        .kind = kind,
-        .payload_a = payload_a,
-        .payload_b = payload_b,
-    };
+    ring.entries[slot] = what;
+    ring.entries[slot].tsc = rdtsc();
+    ring.entries[slot].cpu_id = cpu_id;
 }
 
 /// Reset a pid's ring. Call from process create/recycle paths so a reused
 /// slot starts clean (otherwise the autopsy mixes prior life with new).
 pub fn resetPid(pid: usize) void {
-    if (pid >= config.MAX_PROCS) return;
-    rings[pid] = .{};
+    rings.at(pid).* = .{};
 }
 
 fn kindName(k: Kind) []const u8 {
@@ -143,12 +151,12 @@ fn prioName(p: u8) []const u8 {
 /// Dump a single pid's ring, oldest-first. Called from pcb_invariants /
 /// panic-path autopsy for the failing pid.
 pub fn dump(pid: usize) void {
-    if (pid >= config.MAX_PROCS) {
+    if (pid >= tasks.count()) {
         serial.print("[pid-act] pid={d} out of range\n", .{pid});
         return;
     }
     const symbols = @import("symbols.zig");
-    const r = &rings[pid];
+    const r = rings.at(pid);
     const total = r.head;
     const count: usize = @min(@as(usize, total), RING_SIZE);
     const name = blk: {
@@ -176,17 +184,17 @@ pub fn dump(pid: usize) void {
             ),
             .pick_cas => serial.print("  .ready -> .running (CAS)", .{}),
             .setcurpid_in => {
-                if (e.payload_a == 0xFF) {
+                if (e.other == tasks.NO_PID) {
                     serial.print("  cpu{d}.current_pid: (none) -> pid", .{e.cpu_id});
                 } else {
-                    serial.print("  cpu{d}.current_pid: pid{d} -> pid", .{ e.cpu_id, e.payload_a });
+                    serial.print("  cpu{d}.current_pid: pid{d} -> pid", .{ e.cpu_id, e.other });
                 }
             },
             .setcurpid_out => {
-                if (e.payload_a == 0xFF) {
+                if (e.other == tasks.NO_PID) {
                     serial.print("  cpu{d}.current_pid: pid -> (none)", .{e.cpu_id});
                 } else {
-                    serial.print("  cpu{d}.current_pid: pid -> pid{d}", .{ e.cpu_id, e.payload_a });
+                    serial.print("  cpu{d}.current_pid: pid -> pid{d}", .{ e.cpu_id, e.other });
                 }
             },
             .rq_enter, .rq_leave => serial.print("  cpu{d}.rq.{s}", .{ e.cpu_id, prioName(e.payload_a) }),
@@ -202,10 +210,13 @@ pub fn dump(pid: usize) void {
 
 /// Dump every alive pid's ring. Used by general autopsy paths.
 pub fn dumpAll() void {
-    var p: usize = 0;
-    while (p < config.MAX_PROCS) : (p += 1) {
+    var it = tasks.live();
+    var shown: u32 = 0;
+    while (it.next()) |p| {
         if (process.procs[p].state == .unused) continue;
-        if (rings[p].head == 0) continue;
+        if (rings.at(p).head == 0) continue;
+        if (shown == 128) break;
+        shown += 1;
         dump(p);
     }
 }

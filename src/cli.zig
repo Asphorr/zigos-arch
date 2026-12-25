@@ -5,6 +5,8 @@ const vfs = @import("fs/vfs.zig");
 const elf_loader = @import("proc/elf_loader.zig");
 const pmm = @import("mm/pmm.zig");
 const process = @import("proc/process.zig");
+const tasks = @import("proc/tasks.zig");
+const pid_nr = @import("proc/pid_nr.zig");
 const fat32 = @import("fs/fat32/fat32.zig");
 const heap = @import("mm/heap.zig");
 const desktop = @import("ui/desktop.zig");
@@ -356,13 +358,14 @@ fn cmdPs() void {
     vga.fg = .DarkGray;
     vga.print("  ---  --------  ----------------\n", .{});
     vga.fg = .LightGray;
-    for (0..process.MAX_PROCS) |i| {
+    var it = tasks.live();
+    while (it.next()) |i| {
         const pcb = process.getPCB(i);
         if (pcb.state == .unused) continue;
         vga.print("  ", .{});
         vga.fg = .White;
-        vga.print("{d}", .{i});
-        if (i < 10) vga.print(" ", .{});
+        vga.print("{d}", .{pcb.pid_nr});
+        if (pcb.pid_nr < 10) vga.print(" ", .{});
         vga.print("   ", .{});
         const state_str = switch (pcb.state) {
             .ready => "ready   ",
@@ -599,22 +602,22 @@ fn cmdRm(name: []const u8) void {
     }
 }
 
-fn cmdKill(pid_str: []const u8) void {
-    const pid = std.fmt.parseInt(u8, pid_str, 10) catch {
-        printErr("Usage: kill <pid>\n", .{});
-        return;
+/// The slot of the task a command names by its number.
+fn taskArg(s: []const u8, usage: []const u8) ?tasks.Pid {
+    const nr = parseDecimal(s) orelse {
+        printErr("Usage: {s} <pid>\n", .{usage});
+        return null;
     };
-    if (pid >= process.MAX_PROCS) {
-        printErr("Invalid PID: {d}\n", .{pid});
-        return;
-    }
-    const pcb = process.getPCB(pid);
-    if (pcb.state == .unused) {
-        printErr("No process with PID {d}\n", .{pid});
-    } else {
-        process.killProcess(pid);
-        printOk("Killed PID {d}\n", .{pid});
-    }
+    return pid_nr.slotOf(nr) orelse {
+        printErr("No process with PID {d}\n", .{nr});
+        return null;
+    };
+}
+
+fn cmdKill(pid_str: []const u8) void {
+    const pid = taskArg(pid_str, "kill") orelse return;
+    process.killProcess(pid);
+    printOk("Killed PID {s}\n", .{pid_str});
 }
 
 fn cmdLsusb() void {
@@ -757,22 +760,10 @@ fn cmdPoke(args: []const u8) void {
 
 fn cmdStack(pid_str: ?[]const u8) void {
     if (pid_str) |s| {
-        const pid = parseDecimal(s) orelse {
-            printErr("Usage: stack [pid]\n", .{});
-            return;
-        };
-        if (pid >= process.MAX_PROCS) {
-            printErr("Invalid PID\n", .{});
-            return;
-        }
-        const pcb = process.getPCB(pid);
-        if (pcb.state == .unused) {
-            printErr("Process {d} not running\n", .{pid});
-            return;
-        }
+        const pcb = process.getPCB(taskArg(s, "stack") orelse return);
 
         printSection("Stack trace for PID ");
-        vga.print("{d}\n", .{pid});
+        vga.print("{s}\n", .{s});
 
         // Read saved frame from kernel stack
         const frame: [*]const u64 = @ptrFromInt(pcb.kernel_esp);
@@ -812,24 +803,12 @@ fn cmdStack(pid_str: ?[]const u8) void {
 }
 
 fn cmdRegs(pid_str: []const u8) void {
-    const pid = parseDecimal(pid_str) orelse {
-        printErr("Usage: regs <pid>\n", .{});
-        return;
-    };
-    if (pid >= process.MAX_PROCS) {
-        printErr("Invalid PID\n", .{});
-        return;
-    }
-    const pcb = process.getPCB(pid);
-    if (pcb.state == .unused) {
-        printErr("Process {d} not running\n", .{pid});
-        return;
-    }
+    const pcb = process.getPCB(taskArg(pid_str, "regs") orelse return);
 
     const frame: [*]const u64 = @ptrFromInt(pcb.kernel_esp);
 
     printSection("Registers for PID ");
-    vga.print("{d}\n", .{pid});
+    vga.print("{s}\n", .{pid_str});
     vga.fg = .LightCyan;
     vga.print("  RAX={X:0>16} RBX={X:0>16}\n", .{ frame[14], frame[11] });
     vga.print("  RCX={X:0>16} RDX={X:0>16}\n", .{ frame[13], frame[12] });
@@ -845,18 +824,10 @@ fn cmdRegs(pid_str: []const u8) void {
 }
 
 fn cmdDump(pid_str: []const u8) void {
-    const pid = parseDecimal(pid_str) orelse {
-        printErr("Usage: dump <pid>\n", .{});
-        return;
-    };
-    if (pid >= process.MAX_PROCS) {
-        printErr("Invalid PID\n", .{});
-        return;
-    }
-    const pcb = process.getPCB(pid);
+    const pcb = process.getPCB(taskArg(pid_str, "dump") orelse return);
 
     printSection("Process ");
-    vga.print("{d}\n", .{pid});
+    vga.print("{s}\n", .{pid_str});
 
     const state_str: []const u8 = switch (pcb.state) {
         .unused => "unused",
@@ -909,16 +880,16 @@ fn cmdDump(pid_str: []const u8) void {
 fn cmdSymbols(arg: ?[]const u8) void {
     if (arg) |s| {
         // Try parsing as PID first
-        if (parseDecimal(s)) |pid| {
-            if (pid < process.MAX_PROCS) {
+        if (parseDecimal(s)) |nr| {
+            if (pid_nr.slotOf(nr)) |pid| {
                 const pcb = process.getPCB(pid);
                 if (pcb.sym_table) |st| {
                     printSection("Symbols for PID ");
-                    vga.print("{d}\n", .{pid});
+                    vga.print("{d}\n", .{nr});
                     symbols.listSymbols(st, null, true);
                     return;
                 } else {
-                    printErr("No symbols for PID {d}\n", .{pid});
+                    printErr("No symbols for PID {d}\n", .{nr});
                     return;
                 }
             }

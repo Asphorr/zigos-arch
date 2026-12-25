@@ -12,7 +12,7 @@
 // Categories, checked in order:
 //   1. Kernel high half (>= KERNEL_VIRT_BASE, < PHYSMAP_BASE) — symbol+offset
 //   2. Physmap window — heap range / slab object / kasan shadow / generic
-//   3. Kstack of pid N — based on expected_kstack_tops[]
+//   3. Kstack of pid N — its window (proc/tasks.zig)
 //   4. User space — VA range + sub-region (text/heap/stack)
 //   5. Static low-VA memmap regions — guest_fb, back_buffer, uefi_pt, etc.
 //   6. Otherwise: unmapped / unknown
@@ -28,6 +28,7 @@ const heap = @import("../mm/heap.zig");
 const slab = @import("../mm/slab.zig");
 const kasan = @import("kasan.zig");
 const config = @import("../config.zig");
+const tasks = @import("../proc/tasks.zig");
 
 var buf: [256]u8 = undefined;
 
@@ -72,16 +73,11 @@ fn render(addr: usize) ![]const u8 {
         return logfmt.bufPrint(&buf, "physmap phys=0x{x}", .{phys});
     }
 
-    // 3. Kstack — walk expected_kstack_tops[] for any pid that owns this VA.
-    const proc = @import("../proc/process.zig");
-    for (proc.expected_kstack_tops, 0..) |top, pid| {
-        if (top == 0) continue;
-        const lo = top - config.KSTACK_SIZE;
-        if (addr >= lo and addr < top) {
-            return logfmt.bufPrint(&buf, "kstack pid={d} '{s}' top-0x{x}", .{
-                pid, procName(@intCast(pid)), top - addr,
-            });
-        }
+    // 3. A task's kernel stack window.
+    if (tasks.stackAddr(addr)) |at| {
+        return logfmt.bufPrint(&buf, "{s} pid={d} '{s}' top-0x{x}", .{
+            if (at.off >= config.KSTACK_GUARD_SIZE) "kstack" else "under kstack", at.slot, procName(@intCast(at.slot)), tasks.STACK_STRIDE - at.off,
+        });
     }
 
     // 4. User-space layout. The "user-text" sub-range is a heuristic for
@@ -109,9 +105,9 @@ fn render(addr: usize) ![]const u8 {
     return logfmt.bufPrint(&buf, "unmapped/unknown 0x{x}", .{addr});
 }
 
-fn procName(pid: u8) []const u8 {
+fn procName(pid: tasks.Pid) []const u8 {
     const proc = @import("../proc/process.zig");
-    if (pid >= proc.MAX_PROCS) return "?";
+    if (pid >= tasks.count()) return "?";
     const p = &proc.procs[pid];
     if (p.name_len == 0) return "?";
     return p.name[0..p.name_len];

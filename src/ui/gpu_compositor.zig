@@ -48,6 +48,7 @@ const Phys = @import("../util/addr.zig").Phys;
 const Mutex = @import("../proc/spinlock.zig").Mutex;
 const venus = @import("venus_kernel.zig");
 const shaders = @import("gpu_compositor_shaders.zig");
+const tasks = @import("../proc/tasks.zig");
 
 // ── Venus / Vulkan setup state ──────────────────────────────────────────
 //
@@ -569,7 +570,7 @@ const WindowSlot = struct {
     /// by the builder; live or building → retired by the owner, lock-free.
     state: SlotState = .free,
     /// Thread group it was allocated for. Written before `state` leaves free.
-    owner: u8 = 0,
+    owner: tasks.Pid = 0,
     width: u32 = 0,                  // image extent width (visible / sampled)
     height: u32 = 0,                 // image extent height (visible / sampled)
     mem_w: u32 = 0,                  // memory layout width (16-aligned)
@@ -620,7 +621,7 @@ var screen_h_cache: u32 = 0;
 // Event-driven wake plumbing. The compositor parks in parkUntilRender, and
 // damage sources call `requestRender()` to bump pending_wakes and wake the
 // kernel task.
-pub var compositor_pid: u8 = 0xFF;
+pub var compositor_pid: tasks.Pid = tasks.NO_PID;
 var pending_wakes: u32 = 0;
 
 // The desktop's backbuf, the background source and the pending damage
@@ -638,7 +639,7 @@ var offered_backbuf: ?[*]volatile u32 = null;
 /// Mode 9: called by the desktop before it touches the backbuf in a loop
 /// iteration. True if it now holds source_lock (release with endDraw).
 pub fn beginDraw() bool {
-    if (@atomicLoad(u8, &compositor_pid, .acquire) == 0xFF) return false;
+    if (@atomicLoad(tasks.Pid, &compositor_pid, .acquire) == tasks.NO_PID) return false;
     source_lock.acquire();
     return true;
 }
@@ -668,17 +669,15 @@ pub fn backBufferAdopted() void {
 pub const PARK_BACKSTOP_TICKS: u64 = 100;
 
 /// Block the compositor task until requestRender wakes it or the backstop
-/// expires. Same shape as desktop.parkOrYield: wake_tick stored, deadline
-/// registered, then blockOn (whose wake_pending handshake catches a wake
-/// that raced the caller's pending_wakes check); wake_tick cleared after
-/// so a stale one-shot can't trip the orphan-sleep diagnostics later.
+/// expires. Same shape as desktop.parkOrYield: blockOnDeadline (whose
+/// wake_pending handshake catches a wake that raced the caller's
+/// pending_wakes check); wake_tick cleared after so a stale one-shot can't
+/// trip the orphan-sleep diagnostics later.
 fn parkUntilRender() void {
     const me: usize = process.getCurrentPid();
     const pcb = &process.procs[me];
     const deadline = process.tick_count + PARK_BACKSTOP_TICKS;
-    @atomicStore(u64, &pcb.wake_tick, deadline, .release);
-    @import("../proc/sched.zig").registerWakeDeadline(deadline);
-    process.blockOn(.compositor, 0);
+    @import("../proc/sched.zig").blockOnDeadline(.compositor, 0, deadline);
     @atomicStore(u64, &pcb.wake_tick, 0, .release);
 }
 
@@ -820,7 +819,7 @@ fn damageBounds() [4]u32 {
 pub fn requestRender() void {
     pending_full = true;
     _ = @atomicRmw(u32, &pending_wakes, .Add, 1, .seq_cst);
-    if (compositor_pid != 0xFF) {
+    if (compositor_pid != tasks.NO_PID) {
         @import("../proc/process.zig").wake(compositor_pid);
     }
 }
@@ -854,7 +853,7 @@ fn addPendingRect(r: [4]u32) void {
 pub fn requestRenderRect(x: u32, y: u32, w: u32, h: u32) void {
     addPendingRect(.{ x, y, w, h });
     _ = @atomicRmw(u32, &pending_wakes, .Add, 1, .seq_cst);
-    if (compositor_pid != 0xFF) {
+    if (compositor_pid != tasks.NO_PID) {
         @import("../proc/process.zig").wake(compositor_pid);
     }
 }
@@ -884,7 +883,7 @@ pub fn requestRenderFromDirty() void {
         while (i < n) : (i += 1) addPendingRect(dirty.getRect(i));
     }
     _ = @atomicRmw(u32, &pending_wakes, .Add, 1, .seq_cst);
-    if (compositor_pid != 0xFF) {
+    if (compositor_pid != tasks.NO_PID) {
         @import("../proc/process.zig").wake(compositor_pid);
     }
 }
@@ -1981,7 +1980,7 @@ pub fn isReady() bool {
 /// The slot is `owner`'s (a thread group) until it gives it up: see
 /// WindowSlot. Its memory comes back zeroed. Null when there is no slot to
 /// be had; the window then draws through the CPU path.
-pub fn allocateWindowImage(owner: u8, image_w: u32, image_h: u32, mem_w: u32, mem_h: u32) ?WindowImage {
+pub fn allocateWindowImage(owner: tasks.Pid, image_w: u32, image_h: u32, mem_w: u32, mem_h: u32) ?WindowImage {
     if (!vulkan_render_ready) return null;
     if (image_w == 0 or image_h == 0 or mem_w == 0 or mem_h == 0) return null;
     if (mem_w < image_w or mem_h < image_h) return null;
@@ -2058,15 +2057,15 @@ fn buildSlotImage(sl: *WindowSlot) bool {
 fn retire(sl: *WindowSlot, from: SlotState) bool {
     if (@cmpxchgStrong(SlotState, &sl.state, from, .retired, .acq_rel, .acquire) != null) return false;
     _ = @atomicRmw(u32, &retired_slots, .Add, 1, .release);
-    const pid = @atomicLoad(u8, &compositor_pid, .acquire);
-    if (pid != 0xFF) process.wake(pid);
+    const pid = @atomicLoad(tasks.Pid, &compositor_pid, .acquire);
+    if (pid != tasks.NO_PID) process.wake(pid);
     return true;
 }
 
 /// Give up slot `idx` of thread group `owner`. Its window must be gone and
 /// the group must no longer map the slot's memory: the pages go to another
 /// window next. Any context; the compositor task does the rest.
-pub fn releaseWindowImage(idx: u8, owner: u8) void {
+pub fn releaseWindowImage(idx: u8, owner: tasks.Pid) void {
     if (idx >= MAX_WINDOW_SLOTS) return;
     const sl = &window_slots[idx];
     if (sl.live() and sl.owner == owner) _ = retire(sl, .live);
@@ -2076,7 +2075,7 @@ pub fn releaseWindowImage(idx: u8, owner: u8) void {
 /// killed thread included. For when none of them is being built or mapped:
 /// the group's end, or a new window after an ended task's was reclaimed
 /// (gui_window.reclaimLeftFb, under its setup lock).
-pub fn releaseWindowImagesOf(owner: u8) void {
+pub fn releaseWindowImagesOf(owner: tasks.Pid) void {
     for (&window_slots) |*sl| {
         const st = @atomicLoad(SlotState, &sl.state, .acquire);
         if ((st == .live or st == .building) and sl.owner == owner) _ = retire(sl, st);
@@ -2781,7 +2780,7 @@ fn run() noreturn {
     @import("../proc/spinlock.zig").registerMutex("gpu_compositor.venus_lock", &venus_lock);
     @import("../proc/spinlock.zig").registerMutex("gpu_compositor.source_lock", &source_lock);
     // Publish our PID so requestRender() can wake us.
-    @atomicStore(u8, &compositor_pid, @intCast(process.getCurrentPid()), .release);
+    @atomicStore(tasks.Pid, &compositor_pid, @intCast(process.getCurrentPid()), .release);
 
     // Co-op mode: the desktop is already running and owns the display.
     // We sample one of its windows' published gui_fb back-buffers as our

@@ -21,10 +21,10 @@
 const std = @import("std");
 const logfmt = @import("../util/logfmt.zig");
 const smp = @import("../cpu/smp.zig");
-const config = @import("../config.zig");
 const process = @import("../proc/process.zig");
 const serial = @import("serial.zig");
 const symbols = @import("symbols.zig");
+const tasks = @import("../proc/tasks.zig");
 
 pub const RING_SIZE: usize = 32;
 
@@ -33,12 +33,12 @@ pub const Entry = extern struct {
     /// caller's @returnAddress — symbolizes to the schedule() / enter
     /// callsite that did the assignment. Most diagnostic field.
     caller_ra: u64 = 0,
-    /// 0xFF = null
-    old_pid: u8 = 0xFF,
-    /// 0xFF = null
-    new_pid: u8 = 0xFF,
+    /// NO_PID = null
+    old_pid: tasks.Pid = tasks.NO_PID,
+    /// NO_PID = null
+    new_pid: tasks.Pid = tasks.NO_PID,
     cpu_id: u8 = 0xFF,
-    _pad: [5]u8 = .{ 0, 0, 0, 0, 0 },
+    _pad: [3]u8 = .{ 0, 0, 0 },
 };
 
 const Ring = struct {
@@ -57,12 +57,12 @@ inline fn rdtsc() u64 {
         :: .{ .rdx = true });
 }
 
-inline fn pidOrSentinel(p: ?usize) u8 {
-    if (p) |v| {
-        if (v >= config.MAX_PROCS) return 0xFE;
-        return @intCast(v);
-    }
-    return 0xFF;
+/// What is recorded for a number that is no slot.
+const OOB: tasks.Pid = tasks.NO_PID - 1;
+
+inline fn pidOrSentinel(p: ?usize) tasks.Pid {
+    const v = p orelse return tasks.NO_PID;
+    return if (v < tasks.MAX_PROCS) @intCast(v) else OOB;
 }
 
 /// Record-only — does NOT mutate cpu.current_pid. The setter below
@@ -95,12 +95,10 @@ pub inline fn setCurrentPid(cpu: *smp.CpuLocal, new: ?usize) void {
     const pid_act = @import("pid_act.zig");
     const ra = @returnAddress();
     if (old) |op| {
-        const next_pid: u8 = if (new) |np| @intCast(np) else 0xFF;
-        pid_act.record(op, .setcurpid_out, next_pid, 0xFF, ra);
+        pid_act.recordCurrent(op, .setcurpid_out, pidOrSentinel(new), ra);
     }
     if (new) |np| {
-        const prev_pid: u8 = if (old) |op| @intCast(op) else 0xFF;
-        pid_act.record(np, .setcurpid_in, prev_pid, 0xFF, ra);
+        pid_act.recordCurrent(np, .setcurpid_in, pidOrSentinel(old), ra);
     }
     smp.noteIdleSwitch(cpu, isIdle(old), isIdle(new));
     cpu.current_pid = new;
@@ -115,12 +113,12 @@ pub inline fn setCurrentPid(cpu: *smp.CpuLocal, new: ?usize) void {
 
 inline fn isIdle(p: ?usize) bool {
     const pid = p orelse return false;
-    return pid < config.MAX_PROCS and process.procs[pid].is_idle;
+    return pid < tasks.count() and process.procs[pid].is_idle;
 }
 
-fn fmtPid(buf: []u8, p: u8) []const u8 {
-    if (p == 0xFF) return "null";
-    if (p == 0xFE) return "OOB";
+fn fmtPid(buf: []u8, p: tasks.Pid) []const u8 {
+    if (p == tasks.NO_PID) return "null";
+    if (p == OOB) return "OOB";
     return logfmt.bufPrint(buf, "{d}", .{p}) catch "?";
 }
 

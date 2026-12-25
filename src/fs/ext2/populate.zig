@@ -35,8 +35,7 @@ const debug = @import("../../debug/debug.zig");
 ///
 /// PMM-BACKED, allocated on first use and reached through the physmap —
 /// NOT static BSS: megabytes of image every boot would load and hold for
-/// one installer run; same
-/// lesson proc.process.kstack_pool learned. Never freed: one install per
+/// one installer run. Never freed: one install per
 /// boot, and the installer's only exit is a reboot.
 var target_mount_ptr: ?*block.Mount = null;
 pub var copy_buf: []u8 = &.{};

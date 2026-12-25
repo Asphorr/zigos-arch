@@ -162,15 +162,14 @@ fn runSyscall(sys_num: u32, arg1: u32, arg2: u32, arg3: u32, frame_raw: ?*anyopa
         // ~120, leaves headroom).
         process.recordSyscall(pcb, @truncate(sys_num));
     }
-    // First-occurrence per (PID, syscall) trace — surfaces "is this process
+    // First-occurrence per (PID, syscall) trace, for the first slots — surfaces "is this process
     // making any syscalls at all" at near-zero runtime cost.
     {
         const cur_pid = process.getCurrentPid();
         const trace_dbg = struct {
-            var seen: [process.MAX_PROCS][256]bool =
-                [_][256]bool{[_]bool{false} ** 256} ** process.MAX_PROCS;
+            var seen: [128][256]bool = @splat(@splat(false));
         };
-        if (cur_pid < process.MAX_PROCS and sys_num < 256 and !trace_dbg.seen[cur_pid][sys_num]) {
+        if (cur_pid < trace_dbg.seen.len and sys_num < 256 and !trace_dbg.seen[cur_pid][sys_num]) {
             trace_dbg.seen[cur_pid][sys_num] = true;
             debug.klog("[sc] PID={d} sys#{d}\n", .{ cur_pid, sys_num });
         }
@@ -619,7 +618,7 @@ fn doSyscallInner(sys_num: u32, arg1: u32, arg2: u32, arg3: u32, frame: ?*signal
         74 => net.sysNetTcpStatus(arg1),
         75 => net.sysNetTcpListen(arg1),
         77 => net.sysNetTcpAccept(arg1),
-        78 => proc.sysProcessList(arg1, arg2),
+        78 => proc.sysProcessList(arg1, arg2, arg3),
         79 => sys.sysUsbInfo(arg1),
         80 => sys.sysUsbReadSector(arg1, arg2),
         81 => sys.sysUsbWriteSector(arg1, arg2),

@@ -274,7 +274,7 @@ pub fn peerCheck(self: *smp.CpuLocal) void {
     const locked = @import("../proc/spinlock.zig").cpuHoldsAnyLock(peer.cpu_id);
     serial.print("\n[watchdog] cpu{d} tick frozen ~{d}s (holds_lock={any}; peer steal total {d} ms) — probing host-pause vs wedge before halting\n", .{ peer.cpu_id, WATCHDOG_STRIKES, locked, steal_at_suspect_ns / 1_000_000 });
     // Name what the frozen peer is spinning on RIGHT NOW. Catches the
-    // unregistered setstate_locks[]/rq.lock contention even on a freeze that
+    // unregistered sched.Slot.lock / rq.lock contention even on a freeze that
     // later RESUMES — so we get the lock without needing a hard watchdog halt
     // (which only fires on the minority of bursts that don't self-recover). A
     // spin_target of 0 here also discriminates a genuine host-pause (peer
@@ -396,7 +396,7 @@ fn fire(self: *smp.CpuLocal, peer: *smp.CpuLocal) void {
     // Decode the peer's current PCB if any.
     if (peer.current_pid) |peer_pid| {
         const process = @import("../proc/process.zig");
-        if (peer_pid < process.MAX_PROCS) {
+        if (peer_pid < @import("../proc/tasks.zig").count()) {
             const pcb = &process.procs[peer_pid];
             const name_slice = pcb.name[0..@min(pcb.name_len, pcb.name.len)];
             serial.print("[wedge] peer pid={d} name='{s}' state={d} wait_kind={d} wait_target=0x{X} kernel_esp=0x{X:0>16} kstack_top=0x{X:0>16}\n", .{
@@ -419,7 +419,7 @@ fn fire(self: *smp.CpuLocal, peer: *smp.CpuLocal) void {
     // by symbol so we don't have to puzzle over raw return addresses.
     @import("../proc/spinlock.zig").dumpAllLocks();
     // ...and the lock each CPU is CURRENTLY spinning to acquire — names the
-    // contended lock even when it's unregistered (setstate_locks[]/rq.lock) or
+    // contended lock even when it's unregistered (sched.Slot.lock, rq.lock) or
     // free again by now, which is exactly the schedstress-wedge case.
     @import("../proc/spinlock.zig").dumpSpinTargets();
     // ...and the last polled-hardware wait each CPU started (deadline

@@ -11,8 +11,8 @@
 //! set may itself be watched by another. One level only: a set that
 //! watches a set can't be watched, which keeps the asking from looping.
 //!
-//! Waiting is the poll(2) sleeper set (fdpoll): any event wakes every
-//! waiter, and each looks at its own set again.
+//! Waiting is poll(2)'s (fdpoll.waitFor): an event of a file in the set, or
+//! a change of the set, wakes the waiters, and each looks at the set again.
 
 const std = @import("std");
 const process = @import("../proc/process.zig");
@@ -66,7 +66,7 @@ var lock: SpinLock = .{};
 var sets: ?*Set = null;
 var next_serial: u32 = 1;
 
-pub const ops: file.Ops = .{ .release = opRelease, .poll = opPoll };
+pub const ops: file.Ops = .{ .release = opRelease, .poll = opPoll, .interest = opInterest };
 
 fn setOf(f: *file.File) ?*Set {
     if (f.kind != .epoll) return null;
@@ -172,7 +172,31 @@ pub fn ctl(epf: *file.File, op: Op, fd: i32, f: *file.File, events: u32, data: u
         .del => clear(set, found orelse return error.NotFound),
     }
     // A waiter may be asleep on the set as it was.
-    fdpoll.notify();
+    fdpoll.notify(fdpoll.keyOf(set));
+}
+
+/// The set itself, and what is in it. Lock held: it keeps the files there.
+fn addKeys(set: *Set, in: *fdpoll.Interest) void {
+    in.add(fdpoll.keyOf(set));
+    for (&set.items) |*item| {
+        const f = item.f orelse continue;
+        // A set in a set holds no further ones.
+        if (setOf(f)) |child| addKeys(child, in) else f.ops.interest(f, in);
+    }
+}
+
+fn keysOf(set: *Set) fdpoll.Interest {
+    var in: fdpoll.Interest = .{};
+    lock.acquire();
+    defer lock.release();
+    addKeys(set, &in);
+    return in;
+}
+
+fn opInterest(f: *file.File, in: *fdpoll.Interest) void {
+    lock.acquire();
+    defer lock.release();
+    addKeys(setOf(f).?, in);
 }
 
 pub const Event = struct { events: u32, data: u64 };
@@ -246,6 +270,10 @@ pub const Waited = union(enum) { ready: usize, interrupted };
 
 const Waiting = struct { set: *Set, pcb: *process.PCB, out: []Event, n: usize = 0 };
 
+fn waitingKeys(w: *Waiting) fdpoll.Interest {
+    return keysOf(w.set);
+}
+
 fn anyReady(w: *Waiting) bool {
     w.n = collect(w.set, w.pcb, w.out, false);
     return w.n != 0;
@@ -257,7 +285,7 @@ pub fn wait(epf: *file.File, pcb: *process.PCB, out: []Event, deadline: u64, pol
     const set = setOf(epf) orelse return null;
     var w = Waiting{ .set = set, .pcb = pcb, .out = out };
     if (poll_once) return .{ .ready = collect(set, pcb, out, false) };
-    return switch (fdpoll.waitFor(&w, anyReady, deadline)) {
+    return switch (fdpoll.waitFor(&w, waitingKeys, anyReady, deadline)) {
         .ready => .{ .ready = w.n },
         .timed_out => .{ .ready = 0 },
         .interrupted => .interrupted,

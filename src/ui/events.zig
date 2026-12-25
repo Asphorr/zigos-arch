@@ -57,7 +57,7 @@ pub const EventKind = enum(u8) {
     /// This window just became the focused window. `a` = pid that was
     /// previously focused, or 0xFF.
     focus_in = 6,
-    /// This window just lost focus. `a` = pid that's now focused, or 0xFF.
+    /// This window just lost focus. `a` = pid that's now focused, or ~0 for none.
     focus_out = 7,
     /// Window content area was resized (interactive resize completed).
     /// `a` = new width, `b` = new height.

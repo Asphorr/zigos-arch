@@ -958,7 +958,7 @@ pub fn offlineApsForS3Resume() void {
 ///   1. Its live register context is lost (only the BSP's was saved), so a task
 ///      that was *running* on it at suspend can't be resumed — it's stranded.
 ///   2. Any lock it held at power-off stays stuck-held; the re-onlined AP's
-///      idle→schedule path (sched_lock, setstate_locks) — or, for that matter,
+///      idle→schedule path (sched_lock, a slot's lock) — or, for that matter,
 ///      the BSP's own resume device re-init (global pmm.lock via xHCI re-enum) —
 ///      can then spin forever on it. This is a pre-existing S3 risk, not new to
 ///      AP re-online. In practice a user suspends from an *idle* desktop: the APs

@@ -63,8 +63,9 @@ pub const Step = enum {
     /// GDTR and TR to this CPU's own GDT and TSS, IDTR to the shared IDT.
     descriptor_tables,
     /// EFER.SCE and NXE, STAR, LSTAR, SFMASK. Until NXE is on, a page mapped
-    /// no-execute is a reserved-bit fault: what the entries above touch —
-    /// the kernel image, cpus[], the LAPIC's page — is mapped without it.
+    /// no-execute is a reserved-bit fault, and the entries above touch some:
+    /// address spaces and tasks have their tables there (proc/tasks.zig). So
+    /// a CPU that starts or wakes has it on from the trampoline.
     syscall,
     /// IA32_DEBUGCTL.LBR: without it a crash on this CPU dumps an empty
     /// branch ring.

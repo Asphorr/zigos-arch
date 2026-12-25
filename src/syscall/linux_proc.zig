@@ -33,6 +33,8 @@ const linux_fs = @import("linux_fs.zig");
 const linux_signal = @import("linux_signal.zig");
 const linux_time = @import("linux_time.zig");
 const debug = @import("../debug/debug.zig");
+const tasks = @import("../proc/tasks.zig");
+const task_lists = @import("../proc/task_lists.zig");
 
 // Linux errno.
 const EPERM: i64 = 1;
@@ -75,7 +77,10 @@ pub fn forkWith(frame: *signals.SyscallFrame, spec: process.ForkSpec) u64 {
     var full = spec;
     full.child_nr = &child;
     // never_inline: watch.zig names forkCurrent as a kernel_esp writer.
-    _ = @call(.never_inline, process.forkCurrent, .{ frame, full }) orelse return err(EAGAIN);
+    _ = @call(.never_inline, process.forkCurrent, .{ frame, full }) catch |e| return switch (e) {
+        error.NoRoom => err(EAGAIN),
+        error.Interrupted => err(linux_signal.ERESTARTNOINTR),
+    };
     return child;
 }
 
@@ -311,23 +316,21 @@ fn waitStatus(s: u32) u32 {
     return SIGKILL;
 }
 
-/// The children a wait4 is for: all, the one in a slot, or those of a
-/// process group.
+/// The children a wait4 is for: all, one by its number, or those of a process
+/// group.
 const Awaited = union(enum) {
     any,
-    slot: u8,
+    one: struct { slot: tasks.Pid, nr: u32 },
     group: u32,
 
     fn has(self: Awaited, slot: usize) bool {
         return switch (self) {
             .any => true,
-            .slot => |s| s == slot,
+            .one => |o| o.slot == slot and process.procs[slot].pid_nr == o.nr,
             .group => |g| process.procs[slot].pgid == g,
         };
     }
 };
-
-const ANY_CHILD: u32 = 0xFFFF_FFFF;
 
 /// wait4(pid, status, options, rusage). pid > 0 names a child, -1 is any
 /// child, 0 the children in the caller's process group and below -1 those
@@ -336,25 +339,23 @@ const ANY_CHILD: u32 = 0xFFFF_FFFF;
 /// rusage comes back zeroed.
 pub fn wait4(pid_arg: u64, status_va: u64, options: u64, rusage_va: u64) u64 {
     const me = smp.currentPid() orelse return err(EFAULT);
-    const group: u8 = process.procs[me].tgid;
+    const group: tasks.Pid = process.procs[me].tgid;
     const pid: i32 = @bitCast(@as(u32, @truncate(pid_arg)));
     const awaited: Awaited = if (pid > 0)
-        .{ .slot = pid_nr.slotOf(@intCast(pid)) orelse return err(ECHILD) }
+        .{ .one = .{ .slot = pid_nr.slotOf(@intCast(pid)) orelse return err(ECHILD), .nr = @intCast(pid) } }
     else if (pid == -1)
         .any
     else if (pid == 0)
         .{ .group = process.procs[group].pgid }
     else
         .{ .group = @intCast(-@as(i64, pid)) };
-    // What a dying child wakes: a waiter for its slot, or for any.
-    const wake_on: u32 = switch (awaited) {
-        .slot => |s| s,
-        else => ANY_CHILD,
-    };
     if (status_va != 0 and !common.validateUserPtrWriteAligned(status_va, 4, 4)) return err(EFAULT);
     if (rusage_va != 0 and !common.validateUserPtrWrite(rusage_va, RUSAGE_BYTES)) return err(EFAULT);
     // Registered before the first look, so a child dying after it wakes us.
-    lifecycle.childWaitEnter(me);
+    lifecycle.childWaitEnter(me, switch (awaited) {
+        .one => |o| o.slot,
+        else => tasks.NO_PID,
+    });
     defer lifecycle.childWaitLeave(me);
     while (true) {
         var st: u32 = 0;
@@ -374,7 +375,8 @@ pub fn wait4(pid_arg: u64, status_va: u64, options: u64, rusage_va: u64) u64 {
         // A signal for the caller ends the wait, after the look above: a
         // child ready with it (SIGCHLD's own) is still reaped by this call.
         if (signals.interrupts(&process.procs[me])) return err(linux_signal.ERESTARTSYS);
-        process.blockOn(.waitpid, wake_on);
+        // What it waits for, for the dumps: the number asked for.
+        process.blockOn(.waitpid, @bitCast(pid));
     }
 }
 
@@ -383,17 +385,17 @@ var reap_lock: @import("../proc/spinlock.zig").SpinLock = .{};
 
 /// Reap a zombie child of `group` among the `awaited`, its wait status in
 /// `status`. Returns the child's number; null if none is reapable now.
-fn reapChild(group: u8, awaited: Awaited, status: *u32) ?u32 {
+fn reapChild(group: tasks.Pid, awaited: Awaited, status: *u32) ?u32 {
     reap_lock.acquire();
     defer reap_lock.release();
     while (true) {
-        const z: u8 = switch (awaited) {
-            .any => process.findZombieChild(group, ANY_CHILD),
-            .slot => |s| process.findZombieChild(group, s),
+        const z: tasks.Pid = switch (awaited) {
+            .any => process.findZombieChild(group, tasks.NO_PID),
+            .one => |o| if (awaited.has(o.slot)) process.findZombieChild(group, o.slot) else null,
             .group => blk: {
-                for (0..process.MAX_PROCS) |i| {
-                    if (!awaited.has(i)) continue;
-                    if (process.findZombieChild(group, @intCast(i))) |z| break :blk z;
+                var it = task_lists.children.at(group).members();
+                while (it.next()) |i| {
+                    if (awaited.has(i) and lifecycle.isZombieChild(i, group)) break :blk i;
                 }
                 break :blk null;
             },
@@ -410,9 +412,10 @@ fn reapChild(group: u8, awaited: Awaited, status: *u32) ?u32 {
 /// A child of `group` among the `awaited` that stopped (WUNTRACED) or went
 /// on (WCONTINUED) and wasn't reported yet; its status as wait4 gives it.
 /// The report is taken: the next wait4 doesn't see it again.
-fn changedChild(group: u8, awaited: Awaited, options: u64, status: *u32) ?u32 {
+fn changedChild(group: tasks.Pid, awaited: Awaited, options: u64, status: *u32) ?u32 {
     if (options & (WUNTRACED | WCONTINUED) == 0) return null;
-    for (0..process.MAX_PROCS) |i| {
+    var it = task_lists.children.at(group).members();
+    while (it.next()) |i| {
         const p = &process.procs[i];
         if (p.state == .unused or p.tgid != i or p.parent_pid != group) continue;
         // A lead whose thread ended before the others is the process still.
@@ -433,12 +436,14 @@ fn changedChild(group: u8, awaited: Awaited, options: u64, status: *u32) ?u32 {
     return null;
 }
 
-fn hasChild(group: u8, awaited: Awaited) bool {
-    for (0..process.MAX_PROCS) |i| {
-        const p = &process.procs[i];
-        // The process's own threads carry its slot as their parent too.
-        if (p.state == .unused or p.parent_pid != group or p.tgid == group) continue;
-        if (awaited.has(i)) return true;
+fn hasChild(group: tasks.Pid, awaited: Awaited) bool {
+    if (awaited == .one) {
+        const i = awaited.one.slot;
+        return awaited.has(i) and lifecycle.isChild(i, group);
+    }
+    var it = task_lists.children.at(group).members();
+    while (it.next()) |i| {
+        if (lifecycle.isChild(i, group) and awaited.has(i)) return true;
     }
     return false;
 }
@@ -451,7 +456,7 @@ fn fromCaller(code: i32) signals.Info {
 
 /// Signal `sig` for the process the task in `slot` belongs to; 0 only
 /// checks that it is there.
-fn signalProcess(slot: u8, sig: u32) u64 {
+fn signalProcess(slot: tasks.Pid, sig: u32) u64 {
     const t = &process.procs[slot];
     if (t.state == .unused or t.state == .loading) return err(ESRCH);
     // A lead whose thread ended before the others is the process still.
@@ -474,19 +479,30 @@ pub fn kill(pid_arg: u64, sig_arg: u64) u64 {
     const everyone = pid == -1;
     const group: u32 = if (pid == 0) me.pgid else @intCast(-@as(i64, pid));
     var found = false;
-    var self = false;
-    for (0..process.MAX_PROCS) |i| {
+    var ends = false;
+    var all = tasks.live();
+    var members = session.groupToSignal(group, sig);
+    while (if (everyone) all.next() else if (members.next()) |i| @as(usize, i) else null) |i| {
         const p = &process.procs[i];
+        // The child of a fork under way takes it as it starts.
+        if (!everyone and p.state == .loading) {
+            if (signals.sendProcess(@intCast(i), sig, fromCaller(signals.SI_USER_CODE))) found = true;
+            continue;
+        }
         if (!session.isProcess(i) or p.is_idle or p.page_dir_phys == 0) continue;
         if (p.state == .zombie and !process.pinnedLead(i)) continue;
-        if (everyone) {
-            if (p == me or p.personality != .linux) continue;
-        } else if (p.pgid != group) continue;
+        if (everyone and (p == me or p.personality != .linux)) continue;
         found = true;
-        // The caller's own process goes last: its end ends this loop.
-        if (p == me) self = true else _ = signalProcess(@intCast(i), sig);
+        if (p != me) {
+            _ = signalProcess(@intCast(i), sig);
+        } else if (signals.endsProcess(me, sig)) {
+            // The caller's own process goes last: its end ends this loop.
+            // Its other threads don't fork any more until then.
+            ends = true;
+            lifecycle.makeNoMore(me);
+        } else _ = signals.sendProcess(me.tgid, sig, fromCaller(signals.SI_USER_CODE));
     }
-    if (self) return signalProcess(me.tgid, sig);
+    if (ends) signals.end(me, sig);
     return if (found) 0 else err(ESRCH);
 }
 
@@ -709,15 +725,18 @@ fn pollFor(fds_va: u64, nfds: u64, timeout_ns: ?u64) u64 {
 /// ended the wait. Touches no user memory.
 pub fn pollWait(me: usize, fds: []PollFd, timeout_ns: ?u64) ?u64 {
     const pcb = &process.procs[me];
-    const group: u8 = pcb.tgid;
+    const group: tasks.Pid = pcb.tgid;
     const deadline: u64 = if (timeout_ns) |ns| deadlineAfter(ns) else 0;
-    // Registered before the first look, so an fd event after it wakes us.
-    fdpoll.sleeperEnter(me);
+    // A poll that waits is listed under its files before the look that finds
+    // nothing, so an event after it wakes us. The first look goes without:
+    // it often is the only one.
+    var listed = false;
     defer {
         fdpoll.sleeperLeave(me);
         @atomicStore(u64, &pcb.wake_tick, 0, .release);
     }
     while (true) {
+        if (listed) fdpoll.sleeperEnter(me, interestOf(group, fds));
         var ready: u64 = 0;
         for (fds) |*p| {
             const fd = p.fd;
@@ -740,8 +759,26 @@ pub fn pollWait(me: usize, fds: []PollFd, timeout_ns: ?u64) ?u64 {
         if (ready > 0) return ready;
         if (timeout_ns) |ns| if (ns == 0 or process.tick_count >= deadline) return 0;
         if (signals.interrupts(pcb)) return null;
+        if (!listed) {
+            listed = true;
+            continue;
+        }
         sched.blockOnDeadline(.poll, 0, deadline);
     }
+}
+
+/// The keys of the events a poll of `fds` waits for. A descriptor another
+/// thread puts a different file behind meanwhile is waited for as it was, as
+/// on Linux.
+fn interestOf(group: tasks.Pid, fds: []const PollFd) fdpoll.Interest {
+    var in: fdpoll.Interest = .{};
+    for (fds) |p| {
+        if (p.fd < 0) continue;
+        const f = file.get(&process.procs[group], @intCast(p.fd)) orelse continue;
+        defer file.putNoSleep(f);
+        f.ops.interest(f, &in);
+    }
+    return in;
 }
 
 /// The tick a wait of `ns` ends at: rounded up, one tick more.
@@ -824,15 +861,11 @@ comptime {
 /// sysinfo(info): memory and uptime, in bytes (mem_unit 1).
 pub fn sysinfo(va: u64) u64 {
     if (!common.validateUserPtrWrite(va, @sizeOf(SysInfo))) return err(EFAULT);
-    var live: u16 = 0;
-    for (0..process.MAX_PROCS) |i| {
-        if (process.procs[i].state != .unused) live += 1;
-    }
     const info: SysInfo = .{
         .uptime = @intCast(process.tick_count / 100),
         .totalram = @as(u64, pmm.managedFrameCount()) * 4096,
         .freeram = @as(u64, pmm.freeFrameCount()) * 4096,
-        .procs = live,
+        .procs = @intCast(tasks.inUse()),
         .mem_unit = 1,
     };
     @as(*align(1) SysInfo, @ptrFromInt(va)).* = info;

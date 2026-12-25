@@ -47,7 +47,7 @@ pub const TRACE: bool = @import("build_options").swap_trace;
 /// One step of the evict / swap-in protocol, to the log when TRACE is on.
 pub inline fn trace(comptime fmt: []const u8, args: anytype) void {
     if (TRACE) {
-        const pid: u32 = if (smp.currentPid()) |p| @intCast(p) else 0xFF;
+        const pid: u32 = if (smp.currentPid()) |p| @intCast(p) else 0xFFFF;
         debug.klog("[mtswap-trace] pid={d} cpu{d} " ++ fmt ++ "\n", .{ pid, smp.myCpu().cpu_id } ++ args);
     }
 }
@@ -74,8 +74,8 @@ var used_count: usize = 0; // (a) bumped by alloc/freeSlot; consumers may read o
 var slot_gen: []u8 = &.{};
 
 comptime {
-    // SlotMap.more counts address spaces.
-    std.debug.assert(@import("../config.zig").MAX_PROCS <= 256);
+    // SlotMap.more counts address spaces, one a task at most.
+    std.debug.assert(@import("../config.zig").MAX_PROCS <= std.math.maxInt(@typeInfo(@FieldType(SlotMap, "more")).pointer.child));
 }
 
 /// Everything the slot lock protects, behind the lock (util/guarded.zig):
@@ -90,8 +90,8 @@ const SlotMap = struct {
     used: []u64 = &.{},
     /// Owners of a slot in use beyond the first: a fork gives the child the
     /// pages its parent has on swap by naming the same slots (share). At most
-    /// one an address space, so a byte holds it.
-    more: []u8 = &.{},
+    /// one an address space.
+    more: []u16 = &.{},
     next_scan: usize = 0, // round-robin hint for allocSlot
 
     inline fn bit(slot: usize) u64 {
@@ -253,7 +253,7 @@ pub fn init() void {
     }
     const gens = allocTable(u8, n);
     const words = allocTable(u64, (n + 63) / 64);
-    const more = allocTable(u8, n);
+    const more = allocTable(u16, n);
     if (gens == null or words == null or more == null) {
         debug.klog("[swap] no memory for the tables of {d} slots — swap disabled\n", .{n});
         return;

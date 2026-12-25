@@ -97,7 +97,7 @@ fn spicyArg() u32 {
         20 => 0x1001,
         21 => 0xFFFFF000,
         22 => 0xFFFFEFFF,
-        // table-bound edges (MAX_FDS=16, MAX_PROCS=64, MAX_WINDOWS/NSIG/PIPES=32, FD_REMAP=8)
+        // table-bound edges (MAX_FDS=16, MAX_WINDOWS/NSIG/PIPES=32, FD_REMAP=8)
         23 => 8,
         24 => 16,
         25 => 17,

@@ -12,6 +12,7 @@ const layout = @import("layout.zig");
 const msr = @import("../cpu/arch/msr.zig");
 const cr = @import("../cpu/arch/cr.zig");
 const Phys = @import("../util/addr.zig").Phys;
+const tasks = @import("../proc/tasks.zig");
 
 // Page table entry flags (same bit positions in x86_64)
 pub const PRESENT: u64 = 1 << 0;
@@ -606,28 +607,29 @@ fn ensureMapped(phys: usize, size: usize, cache_flag: u64) void {
 
 pub const GUI_FB_USER_BASE: usize = 0x08000000; // user-space GUI FB virtual address
 
-const MAX_PROCS = @import("../config.zig").MAX_PROCS;
-
-// Track per-PID GUI FB phys allocations. Front buffer (mapped to user)
-// and each back buffer (kernel-only, lazily allocated) are tracked
-// independently so each can live in its own non-contiguous PMM region.
-// 0 in any slot = "not allocated".
-var gui_fb_phys_base: [MAX_PROCS]usize = [_]usize{0} ** MAX_PROCS;
-var gui_fb_back_phys: [MAX_PROCS][3]usize = [_][3]usize{[_]usize{0} ** 3} ** MAX_PROCS;
+/// Per-PID GUI FB phys allocations. Front buffer (mapped to user)
+/// and each back buffer (kernel-only, lazily allocated) are tracked
+/// independently so each can live in its own non-contiguous PMM region.
+/// 0 = "not allocated".
+pub const GuiFb = struct {
+    front: usize = 0,
+    back: [3]usize = .{ 0, 0, 0 },
+};
+const gui_fb = tasks.Field(.gui_fb);
 
 /// Record the base physical address of a process's GUI front buffer.
 /// Called once per sysCreateWindow; front buffer is dual-owner (user
 /// PML4 + kernel desktop ref).
-pub fn registerGuiFB(pid: u8, phys_base: Phys) void {
-    if (pid < MAX_PROCS) gui_fb_phys_base[pid] = phys_base.raw();
+pub fn registerGuiFB(pid: tasks.Pid, phys_base: Phys) void {
+    gui_fb.at(pid).front = phys_base.raw();
 }
 
 /// Record the base physical address of a lazily-allocated back buffer
 /// slot (0..2). Single-owner (kernel only). Called from
 /// desktop.snapshotGuiFb's first-touch path.
-pub fn registerGuiFBBack(pid: u8, slot: u8, phys_base: Phys) void {
-    if (pid >= MAX_PROCS or slot >= 3) return;
-    gui_fb_back_phys[pid][slot] = phys_base.raw();
+pub fn registerGuiFBBack(pid: tasks.Pid, slot: u8, phys_base: Phys) void {
+    if (slot >= 3) return;
+    gui_fb.at(pid).back[slot] = phys_base.raw();
 }
 
 /// Atomically take the phys for a back-buffer slot, clearing the entry.
@@ -636,10 +638,10 @@ pub fn registerGuiFBBack(pid: u8, slot: u8, phys_base: Phys) void {
 /// stay in sync — if reclaim called freeContiguous directly without
 /// clearing the registry, unmapGuiFB on window destroy would
 /// double-free.
-pub fn takeGuiFbBackPhys(pid: u8, slot: u8) ?Phys {
-    if (pid >= MAX_PROCS or slot >= 3) return null;
-    const phys = gui_fb_back_phys[pid][slot];
-    gui_fb_back_phys[pid][slot] = 0;
+pub fn takeGuiFbBackPhys(pid: tasks.Pid, slot: u8) ?Phys {
+    if (pid >= tasks.count() or slot >= 3) return null;
+    const phys = gui_fb.at(pid).back[slot];
+    gui_fb.at(pid).back[slot] = 0;
     return if (phys == 0) null else Phys.of(phys);
 }
 
@@ -649,22 +651,22 @@ pub fn takeGuiFbBackPhys(pid: u8, slot: u8) ?Phys {
 /// destroyAddressSpace walks the PML4. Each back-buffer slot, if
 /// allocated, is a separate single-owner contiguous block reclaimed
 /// in one freeContiguous call.
-pub fn unmapGuiFB(pid: u8, num_pages_per_buf: u32) void {
-    if (pid >= MAX_PROCS) return;
-    const front = gui_fb_phys_base[pid];
+pub fn unmapGuiFB(pid: tasks.Pid, num_pages_per_buf: u32) void {
+    if (pid >= tasks.count()) return;
+    const front = gui_fb.at(pid).front;
     if (front != 0) {
         var i: u32 = 0;
         while (i < num_pages_per_buf) : (i += 1) {
             pmm.releaseFrame(Phys.of(front + i * 4096));
         }
-        gui_fb_phys_base[pid] = 0;
+        gui_fb.at(pid).front = 0;
     }
     var s: u8 = 0;
     while (s < 3) : (s += 1) {
-        const back = gui_fb_back_phys[pid][s];
+        const back = gui_fb.at(pid).back[s];
         if (back != 0) {
             pmm.freeContiguous(Phys.of(back), num_pages_per_buf);
-            gui_fb_back_phys[pid][s] = 0;
+            gui_fb.at(pid).back[s] = 0;
         }
     }
 }

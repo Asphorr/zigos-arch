@@ -12,6 +12,7 @@
 const std = @import("std");
 const logfmt = @import("../util/logfmt.zig");
 const process = @import("../proc/process.zig");
+const tasks = @import("../proc/tasks.zig");
 const elf_loader = @import("../proc/elf_loader.zig");
 const vfs = @import("../fs/vfs.zig");
 const pmm = @import("../mm/pmm.zig");
@@ -81,6 +82,8 @@ const CASES = [_]Case{
     // All memory taken, twice: once is the whole story, and a repeat only
     // fills the machine again.
     .{ .path = "/bin/lt_oom.elf", .timeout_ms = 600_000, .once = true },
+    // Tasks by the thousand, up to the most there may be.
+    .{ .path = "/bin/lt_many.elf", .timeout_ms = 300_000, .once = true },
     // A static busybox, its shell running a script of applets, pipes, files
     // and jobs (tools/add_busybox_to_image.sh).
     .{
@@ -244,7 +247,7 @@ fn runOnce(c: Case) Outcome {
     };
     const pid = elf_loader.spawnPath(c.path, launch) orelse return .spawn_failed;
     // Parent it here so the exit leaves a zombie holding the status.
-    process.getPCB(pid).parent_pid = @intCast(process.getCurrentPid());
+    process.setParent(pid, process.getCurrentPid());
     var term: ?Terminal = null;
     if (c.terminal.len != 0) {
         term = Terminal.open(pid) orelse {
@@ -259,7 +262,7 @@ fn runOnce(c: Case) Outcome {
     // Done when the lead is a zombie and no thread of the group is left.
     var waited: u32 = 0;
     var timed_out = false;
-    while (!process.hasEnded(pid) or process.countThreadsInGroup(@intCast(pid)) != 0) : (waited += 10) {
+    while (process.findZombieChild(@intCast(process.getCurrentPid()), @intCast(pid)) == null) : (waited += 10) {
         if (term) |*t| t.turn(c.terminal, 10);
         if (waited >= STALL_DUMP_MS and waited % STALL_DUMP_MS == 0) dumpTasks(waited);
         if (!timed_out and waited >= c.timeout_ms) {
@@ -405,17 +408,17 @@ const STALL_DUMP_MS: u32 = 60_000;
 /// Every Linux task — what it is and what it waits on — with the leads'
 /// fds and the pipes: for a run that stops making progress.
 fn dumpTasks(waited: u32) void {
-    serial.print("[linuxtest] {d} s in; poll sleepers", .{waited / 1000});
-    for (@import("../ipc/fdpoll.zig").sleeperMask()) |w| serial.print(" 0x{X}", .{w});
-    serial.print(", wait4 sleepers", .{});
-    for (@import("../proc/lifecycle.zig").childWaiterMask()) |w| serial.print(" 0x{X}", .{w});
-    serial.print(":\n", .{});
-    for (0..process.MAX_PROCS) |i| {
+    serial.print("[linuxtest] {d} s in:\n", .{waited / 1000});
+    var it = tasks.live();
+    while (it.next()) |i| {
         const p = &process.procs[i];
         if (p.state == .unused or p.personality != .linux) continue;
         serial.print("[linuxtest]   pid {d} tgid {d} parent {d} '{s}' {s} wait {s}/0x{X} nokill {d} wake_pending {}\n", .{
             i, p.tgid, p.parent_pid, std.mem.sliceTo(&p.name, 0), @tagName(p.state), @tagName(p.wait_kind), p.wait_target, p.nokill, p.wake_pending,
         });
+        if (p.wait_kind == .poll) if (@import("../ipc/fdpoll.zig").sleeperInterest(i)) |in| {
+            serial.print("[linuxtest]     in poll for {s} key, digest 0x{X}\n", .{ @tagName(in.n), in.bits });
+        } else serial.print("[linuxtest]     in poll, and in no list\n", .{});
         // A task that is ready yet never runs: whose queue, if any, holds it.
         const smp = @import("../cpu/smp.zig");
         var queued: u8 = 0xFF;

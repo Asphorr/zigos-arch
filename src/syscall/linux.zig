@@ -519,7 +519,7 @@ pub fn dispatch(num: u32, frame: *signals.SyscallFrame) u64 {
         // own; the process id is the group lead's.
         SYS_getpid => return (proc() orelse return err(EFAULT)).pid_nr,
         SYS_gettid => return (process.currentPCB() orelse return err(EFAULT)).pid_nr,
-        SYS_getppid => return pid_nr.of((proc() orelse return err(EFAULT)).parent_pid),
+        SYS_getppid => return pid_nr.ofParent(proc() orelse return err(EFAULT)),
         SYS_getpgrp => return linux_proc.getpgid(0),
         SYS_getpgid => return linux_proc.getpgid(a1),
         SYS_setpgid => return linux_proc.setpgid(a1, a2),

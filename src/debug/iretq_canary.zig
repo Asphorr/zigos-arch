@@ -338,9 +338,9 @@ fn report(
 // the cross-CPU iretq race never lines up, so the watchpoint never fires —
 // even though the *implementation* is right. Heisendetector.
 //
-// Better: arm once at boot, never re-arm. kstack_pool is a static BSS array
-// (process.zig:39), so PCB N's iretq RIP slot has a known compile-time address:
-//   &kstack_pool[N] + KSTACK_SLOT_SIZE - 0x28
+// Better: arm once at boot, never re-arm. A slot's kernel stack has its
+// address for good (proc/tasks.zig), and so has its iretq RIP slot:
+//   tasks.stackTop(N) - 0x28
 // We arm DR0..DR3 against the iretq RIP slots of PIDs 3..6 (typical user PIDs:
 // shell + first 3 spawned children — covers `cat | wc` since shell=3, cat=4,
 // wc=5). value_threshold=0x1000 filters out legitimate large-RIP writes from
@@ -357,14 +357,9 @@ fn report(
 pub fn armPermanentWatchpoints() void {
     if (!ENABLE) return;
     const watch = @import("watch.zig");
-    // process.kstack_pool is already a pointer-to-region; don't take its
-    // address again (that would be a double pointer and mis-index below).
-    const kstack_pool = process.kstack_pool;
-    const slot_size = @sizeOf(@TypeOf(kstack_pool.*[0]));
-
-    const PIDS_TO_WATCH = [_]u8{ 3, 4, 5, 6 };
+    const PIDS_TO_WATCH = [_]u16{ 3, 4, 5, 6 };
     inline for (PIDS_TO_WATCH, 0..) |pid, dr_idx| {
-        const slot_top = @intFromPtr(&kstack_pool[pid]) + slot_size;
+        const slot_top = @import("../proc/tasks.zig").stackTop(pid);
         const rip_addr = slot_top - 0x28;
         const dr: u2 = @intCast(dr_idx);
         watch.armValueThreshold(

@@ -94,7 +94,7 @@ BITS 32
     mov cr3, eax
 
     mov ecx, MSR_EFER
-    mov eax, LONG_MODE_EFER
+    mov eax, LONG_MODE_EFER | EFER_NXE
     xor edx, edx
     wrmsr
 

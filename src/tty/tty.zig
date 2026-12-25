@@ -22,6 +22,8 @@ const session = @import("../proc/session.zig");
 const pipe = @import("../proc/pipe.zig");
 const keyboard = @import("../driver.zig").keyboard;
 const SpinLock = @import("../proc/spinlock.zig").SpinLock;
+const tasks = @import("../proc/tasks.zig");
+const pid_nr = @import("../proc/pid_nr.zig");
 
 /// File.tty of a file that is not a terminal.
 pub const NONE: u8 = 0xFF;
@@ -93,7 +95,7 @@ pub const Tty = struct {
     out_pipe: u8 = 0xFF,
     /// The window's own shell: it gets Ctrl+C the way it always has while
     /// its group is the foreground one.
-    owner: u8 = 0xFF,
+    owner: tasks.Pid = tasks.NO_PID,
     termios: Termios = sane,
     rows: u16 = 25,
     cols: u16 = 80,
@@ -124,7 +126,7 @@ pub fn get(id: u8) ?*Tty {
 }
 
 /// A terminal over the window's two pipes, `owner` its shell.
-pub fn open(in_pipe: u8, out_pipe: u8, owner: u8, rows: u16, cols: u16) u8 {
+pub fn open(in_pipe: u8, out_pipe: u8, owner: tasks.Pid, rows: u16, cols: u16) u8 {
     table_lock.acquire();
     defer table_lock.release();
     for (&ttys, 0..) |*t, i| {
@@ -189,14 +191,12 @@ fn ended(i: usize) bool {
 }
 
 /// The slot of session `sid`'s leader, a Linux process, while it lives.
-fn leaderOf(sid: u32) ?u8 {
+fn leaderOf(sid: u32) ?tasks.Pid {
     if (sid == 0) return null;
-    for (0..process.MAX_PROCS) |i| {
-        const p = &process.procs[i];
-        if (!session.isProcess(i) or ended(i) or p.personality != .linux) continue;
-        if (p.pid_nr == sid and p.sid == sid) return @intCast(i);
-    }
-    return null;
+    const i = pid_nr.slotOf(sid) orelse return null;
+    const p = &process.procs[i];
+    if (!session.isProcess(i) or ended(i) or p.personality != .linux or p.sid != sid) return null;
+    return i;
 }
 
 /// The other side of the terminal is gone (a pty's master closed): its
@@ -233,23 +233,22 @@ pub fn signalForeground(id: u8, signo: u32) void {
     const owner = t.owner;
     // A shell that died without handing the terminal back leaves it to a
     // group with nobody in it: it goes back to the window's shell.
-    if (owner < process.MAX_PROCS and process.procs[owner].state != .unused and !session.groupHasMember(pgid, null, null)) {
+    if (owner < tasks.count() and process.procs[owner].state != .unused and !session.groupHasMember(pgid, null, null)) {
         pgid = process.procs[owner].pgid;
         @atomicStore(u32, &t.fg_pgid, pgid, .release);
     }
-    if (owner < process.MAX_PROCS and process.procs[owner].state != .unused and process.procs[owner].pgid == pgid) {
+    if (owner < tasks.count() and process.procs[owner].state != .unused and process.procs[owner].pgid == pgid) {
         _ = signals.sendProcess(owner, signo, .{});
     }
     signalLinuxGroup(pgid, signo, owner);
 }
 
 /// `signo` for each Linux process of group `pgid` but `skip`'s slot.
-fn signalLinuxGroup(pgid: u32, signo: u32, skip: ?u8) void {
-    for (0..process.MAX_PROCS) |i| {
-        const p = &process.procs[i];
-        if ((skip != null and i == skip.?) or !session.isProcess(i) or ended(i)) continue;
-        if (p.personality != .linux or p.pgid != pgid) continue;
-        _ = signals.sendProcess(@intCast(i), signo, .{});
+fn signalLinuxGroup(pgid: u32, signo: u32, skip: ?tasks.Pid) void {
+    var it = session.groupToSignal(pgid, signo);
+    while (it.next()) |i| {
+        if (i == skip or ended(i) or process.procs[i].personality != .linux) continue;
+        _ = signals.sendProcess(i, signo, .{});
     }
 }
 
@@ -279,7 +278,7 @@ pub fn jobKey(id: u8, ch: u8) bool {
         return false;
     const owner = t.owner;
     const fg = @atomicLoad(u32, &t.fg_pgid, .acquire);
-    if (owner < process.MAX_PROCS and process.procs[owner].state != .unused and process.procs[owner].pgid == fg) return false;
+    if (owner < tasks.count() and process.procs[owner].state != .unused and process.procs[owner].pgid == fg) return false;
     signalForeground(id, signo);
     return true;
 }
@@ -289,9 +288,9 @@ pub fn jobKey(id: u8, ch: u8) bool {
 /// knows.
 pub fn hasLinuxProgram(id: u8) bool {
     const t = get(id) orelse return false;
-    for (0..process.MAX_PROCS) |i| {
-        const p = &process.procs[i];
-        if (session.isProcess(i) and !ended(i) and p.personality == .linux and p.sid == t.sid) return true;
+    var it = session.members(t.sid);
+    while (it.next()) |i| {
+        if (!ended(i) and process.procs[i].personality == .linux) return true;
     }
     return false;
 }

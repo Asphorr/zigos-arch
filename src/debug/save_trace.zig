@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const process = @import("../proc/process.zig");
+const tasks = @import("../proc/tasks.zig");
 // File-scope hoist, NOT inline in the fn bodies below: an @import of a
 // decl-heavy container inside a giant function is LLVM Invalid-type
 // roulette bait (see reference-llvm-anon-struct-bitcode-bug).
@@ -78,13 +79,12 @@ pub const Entry = extern struct {
     /// more than one record site.
     self_ra: u64 = 0,
     cpu_id: u8 = 0xFF,
-    pid: u8 = 0xFF,
-    /// Padding so the struct is 8-byte aligned & easy to memcpy/cache.
-    _pad: u16 = 0,
     /// Was kesp+48 readable (in this pid's kstack body)? If false the
     /// saved_rip field is the sentinel 0xDEADBEEF_DEADBEEF.
     rip_in_body: u8 = 0,
-    _pad2: [3]u8 = .{ 0, 0, 0 },
+    pid: tasks.Pid = tasks.NO_PID,
+    /// Padding so the struct is 8-byte aligned & easy to memcpy/cache.
+    _pad: u32 = 0,
 };
 
 const Ring = struct {
@@ -96,53 +96,57 @@ const Ring = struct {
 /// across CPUs (each CPU only touches its own ring on the hot path).
 var rings: [smp.MAX_CPUS]Ring align(64) = [_]Ring{.{}} ** smp.MAX_CPUS;
 
-/// Per-pid mirror of the MOST RECENT switchTo save's metadata. Survives
-/// ring rollover (the per-CPU ring keeps only 32 entries; a busy task can
-/// have its trace entries overwritten by other saves before we panic).
-/// At sched-rip-guard time, compare PCB.kernel_esp to last_save_kesp[pid]
-/// and the current memory at kesp+48 to last_save_plus48[pid] to learn:
-///   (a) whether kesp changed since last save (it shouldn't — only switchTo
-///       and create-paths write kernel_esp), and
-///   (b) whether the qword at kesp+48 was overwritten after the save was
-///       recorded (= the bug we're hunting).
-pub var last_save_kesp: [config.MAX_PROCS]u64 = [_]u64{0} ** config.MAX_PROCS;
-pub var last_save_plus48: [config.MAX_PROCS]u64 = [_]u64{0} ** config.MAX_PROCS;
-pub var last_save_tsc: [config.MAX_PROCS]u64 = [_]u64{0} ** config.MAX_PROCS;
+/// A slot's part of this trace.
+pub const Last = struct {
+    /// Mirror of the MOST RECENT switchTo save's metadata. Survives
+    /// ring rollover (the per-CPU ring keeps only 32 entries; a busy task can
+    /// have its trace entries overwritten by other saves before we panic).
+    /// At sched-rip-guard time, compare PCB.kernel_esp to `kesp` and the
+    /// current memory at kesp+48 to `plus48` to learn:
+    ///   (a) whether kesp changed since last save (it shouldn't — only switchTo
+    ///       and create-paths write kernel_esp), and
+    ///   (b) whether the qword at kesp+48 was overwritten after the save was
+    ///       recorded (= the bug we're hunting).
+    kesp: u64 = 0,
+    plus48: u64 = 0,
+    tsc: u64 = 0,
+    /// Set the first time switchTo saves this PCB. Until set, the
+    /// PCB's *(kesp+48) is NOT a saved RIP from any switchTo — it's either
+    /// the synthetic entry_fn_addr from createKernelTask (immediately after
+    /// dispatch ret) OR whatever the task's entry prologue (`push rbp`) wrote
+    /// when it ran (= popped saved-rbp from the synthetic frame = usually 0).
+    /// So pcb_invariants' "kesp+48 must be in kernel .text" check is only valid
+    /// once this is true. False positives caused a
+    /// premature panic on desktop's very first blockOn (2026-05-17) — that path
+    /// sets state=.sleeping but desktop hasn't yet gone through switchTo, so
+    /// kesp+48 is whatever taskEntry's prologue smeared there.
+    real: bool = false,
+};
+pub const last_save = tasks.Field(.save_trace);
 
-/// Per-PID flag set the first time switchTo saves this PCB. Until set, the
-/// PCB's *(kesp+48) is NOT a saved RIP from any switchTo — it's either
-/// the synthetic entry_fn_addr from createKernelTask (immediately after
-/// dispatch ret) OR whatever the task's entry prologue (`push rbp`) wrote
-/// when it ran (= popped saved-rbp from the synthetic frame = usually 0).
-/// So pcb_invariants' "kesp+48 must be in kernel .text" check is only valid
-/// once `pcb_has_been_saved[pid]` is true. False positives caused a
-/// premature panic on desktop's very first blockOn (2026-05-17) — that path
-/// sets state=.sleeping but desktop hasn't yet gone through switchTo, so
-/// kesp+48 is whatever taskEntry's prologue smeared there.
-pub var pcb_has_been_saved: [config.MAX_PROCS]bool = [_]bool{false} ** config.MAX_PROCS;
+pub fn initSlot(slot: usize) void {
+    last_save.at(slot).* = .{};
+}
 
 /// Reset the flag for a slot that's being recycled. Call from process
 /// create-paths so a re-used pid starts as "not yet saved".
-pub fn resetPid(pid: u8) void {
-    if (pid < config.MAX_PROCS) {
-        @atomicStore(bool, &pcb_has_been_saved[pid], false, .release);
-    }
+pub fn resetPid(pid: tasks.Pid) void {
+    @atomicStore(bool, &last_save.at(pid).real, false, .release);
 }
 
 /// Convert a kesp_ptr (= &procs[i].kernel_esp) back to its pid index,
 /// or null if it doesn't point inside the procs[] array. switchTo always
 /// passes a pointer that came from `&procs[cur].kernel_esp`, so this
-/// matches in normal operation. Returns 0xFF (sentinel) if conversion
-/// fails — easier for downstream code than ?u8.
-fn pidFromKespPtr(kesp_ptr: usize) u8 {
-    const base = @intFromPtr(&process.procs[0]);
-    if (kesp_ptr < base) return 0xFF;
+/// matches in normal operation. Returns NO_PID if conversion fails.
+fn pidFromKespPtr(kesp_ptr: usize) tasks.Pid {
+    const base = @intFromPtr(process.procs);
+    if (kesp_ptr < base) return tasks.NO_PID;
     const off = kesp_ptr - base;
     const pcb_size = @sizeOf(process.PCB);
     const kesp_offset = @offsetOf(process.PCB, "kernel_esp");
-    if (off % pcb_size != kesp_offset) return 0xFF;
+    if (off % pcb_size != kesp_offset) return tasks.NO_PID;
     const i = off / pcb_size;
-    if (i >= config.MAX_PROCS) return 0xFF;
+    if (i >= tasks.count()) return tasks.NO_PID;
     return @intCast(i);
 }
 
@@ -197,8 +201,8 @@ pub export fn save_trace_record(kesp_ptr: usize) callconv(.c) void {
     // address. Catching here (at SAVE) keeps the offending schedule's
     // call stack still live — the dispatch consumer's stack is already
     // overwritten by switchTo's pops by the time the bad value bites.
-    if (pid < config.MAX_PROCS) {
-        const top_chk = @atomicLoad(usize, &process.expected_kstack_tops[pid], .acquire);
+    if (pid < tasks.count()) {
+        const top_chk = @atomicLoad(usize, process.expected_kstack_tops.at(pid), .acquire);
         if (top_chk != 0) {
             const body_lo = top_chk -| config.KSTACK_SIZE;
             if (new_kesp < body_lo or new_kesp >= top_chk) {
@@ -218,8 +222,8 @@ pub export fn save_trace_record(kesp_ptr: usize) callconv(.c) void {
     // bogus kesp_ptr doesn't fault.
     var saved_rip: u64 = 0xDEADBEEF_DEADBEEF;
     var rip_in_body: u8 = 0;
-    if (pid < config.MAX_PROCS) {
-        const top = @atomicLoad(usize, &process.expected_kstack_tops[pid], .acquire);
+    if (pid < tasks.count()) {
+        const top = @atomicLoad(usize, process.expected_kstack_tops.at(pid), .acquire);
         if (top != 0) {
             const rip_slot = new_kesp +% SAVED_RIP_OFF;
             const body_lo = top -| config.KSTACK_SIZE;
@@ -243,19 +247,19 @@ pub export fn save_trace_record(kesp_ptr: usize) callconv(.c) void {
     // pcb_invariants is free to assert *(kesp+48) is a kernel .text RA;
     // before set, kesp+48 is whatever the task's entry prologue wrote
     // (or the synthetic entry_fn_addr) and a check there false-fires.
-    if (pid < config.MAX_PROCS) {
-        @atomicStore(bool, &pcb_has_been_saved[pid], true, .release);
+    if (pid < tasks.count()) {
+        @atomicStore(bool, &last_save.at(pid).real, true, .release);
         // Per-pid mirror so sched-rip-guard can correlate "what we saved"
         // vs. "what we see at dispatch" without depending on the per-CPU
         // ring (which may have rolled over). Non-atomic — single writer is
         // this CPU's switchTo, single reader is whichever CPU's schedule
         // will dispatch the pid next. Relaxed-store/relaxed-load semantics
         // are fine for forensics.
-        last_save_kesp[pid] = new_kesp;
-        last_save_plus48[pid] = saved_rip;
+        last_save.at(pid).kesp = new_kesp;
+        last_save.at(pid).plus48 = saved_rip;
         // Through the pointer: `rings[cpu_id]...` read by value copies the
         // whole array (41 KB) onto the outgoing task's kernel stack.
-        last_save_tsc[pid] = ring.entries[slot].tsc;
+        last_save.at(pid).tsc = ring.entries[slot].tsc;
         // HWBP arm: catch any write to kesp+48 whose value ≠ the per-pid
         // save_trace mirror. Uses the mirror_pid_plus1 path in
         // watch.onDebugException, which structurally suppresses:
@@ -296,7 +300,7 @@ fn isKernelText(addr: u64) bool {
     return addr >= memmap.KERNEL_VIRT_BASE and addr < memmap.kernelEnd();
 }
 
-fn isPidRunningAnywhere(pid: u8) bool {
+fn isPidRunningAnywhere(pid: tasks.Pid) bool {
     for (&smp.cpus, 0..) |*c, i| {
         if (i != 0 and !c.alive) continue;
         if (c.current_pid) |cur| {
@@ -313,7 +317,7 @@ fn isPidRunningAnywhere(pid: u8) bool {
 /// often 0xAAAAAAAAAAAAAAAA from Zig's undefined-init pattern. Any scanner
 /// reading kesp+48 here would false-fire on transient stack residue.
 /// Bracket maintained by process.schedule() + save_trace_record.
-pub fn isPidSchedulingOutAnywhere(pid: u8) bool {
+pub fn isPidSchedulingOutAnywhere(pid: tasks.Pid) bool {
     for (&smp.cpus, 0..) |*c, i| {
         if (i != 0 and !c.alive) continue;
         if (c.scheduling_out_pid == @as(u16, pid)) return true;
@@ -327,7 +331,7 @@ pub fn isPidSchedulingOutAnywhere(pid: u8) bool {
 /// the pid's state byte already says .running but no CPU's
 /// `current_pid` field claims it yet — `pcb_invariants` would otherwise
 /// false-fire on this transient.
-pub fn isPidDispatchingInAnywhere(pid: u8) bool {
+pub fn isPidDispatchingInAnywhere(pid: tasks.Pid) bool {
     for (&smp.cpus, 0..) |*c, i| {
         if (i != 0 and !c.alive) continue;
         if (c.dispatching_in_pid == @as(u16, pid)) return true;
@@ -341,7 +345,7 @@ pub fn isPidDispatchingInAnywhere(pid: u8) bool {
 /// pid's state byte still says .running but no CPU's `current_pid`
 /// claims it — `pcb_invariants` would otherwise false-fire on the same
 /// "running but no owner" invariant the inbound helper guards.
-pub fn isPidDispatchingOutAnywhere(pid: u8) bool {
+pub fn isPidDispatchingOutAnywhere(pid: tasks.Pid) bool {
     for (&smp.cpus, 0..) |*c, i| {
         if (i != 0 and !c.alive) continue;
         if (c.dispatching_out_pid == @as(u16, pid)) return true;
@@ -353,7 +357,7 @@ pub fn isPidDispatchingOutAnywhere(pid: u8) bool {
 /// is currently running OR mid-schedule on any CPU. The running case is
 /// obvious (kesp+48 is stale free-stack); the scheduling-out case is the
 /// transient demote window.
-pub fn isPidRunningOrSchedulingOut(pid: u8) bool {
+pub fn isPidRunningOrSchedulingOut(pid: tasks.Pid) bool {
     if (isPidRunningAnywhere(pid)) return true;
     if (isPidSchedulingOutAnywhere(pid)) return true;
     return false;
@@ -371,17 +375,17 @@ pub fn isPidRunningOrSchedulingOut(pid: u8) bool {
 /// Caller decides what to do with the result. Hot-path safe (~10 loads,
 /// no allocations, no locks). Used to bracket suspect kernel paths and
 /// pinpoint the syscall / handler that corrupts a parked task's saved RA.
-pub fn mirrorIntact(pid: u8) bool {
-    if (pid >= config.MAX_PROCS) return true;
-    if (!@atomicLoad(bool, &pcb_has_been_saved[pid], .acquire)) return true;
+pub fn mirrorIntact(pid: tasks.Pid) bool {
+    if (pid >= tasks.count()) return true;
+    if (!@atomicLoad(bool, &last_save.at(pid).real, .acquire)) return true;
     if (isPidRunningOrSchedulingOut(pid)) return true;
     const pcb = &process.procs[pid];
     const kesp = pcb.kernel_esp;
-    if (kesp != last_save_kesp[pid]) return true; // mirror stale, not bug
+    if (kesp != last_save.at(pid).kesp) return true; // mirror stale, not bug
     const top = pcb.kernel_stack_top;
     if (top == 0 or kesp < (top - config.KSTACK_SIZE) or kesp >= top) return true;
     const slot: *volatile u64 = @ptrFromInt(kesp + SAVED_RIP_OFF);
-    return slot.* == last_save_plus48[pid];
+    return slot.* == last_save.at(pid).plus48;
 }
 
 /// Dump every CPU's ring oldest-first. Marks each entry with a verdict:
@@ -412,7 +416,7 @@ pub fn dumpAll() void {
                 break :blk "BAD-RIP";
             };
             const name = blk: {
-                if (e.pid >= config.MAX_PROCS) break :blk "?";
+                if (e.pid >= tasks.count()) break :blk "?";
                 const p = &process.procs[e.pid];
                 if (p.name_len == 0) break :blk "(unnamed)";
                 break :blk p.name[0..@min(p.name_len, p.name.len)];

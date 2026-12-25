@@ -82,7 +82,7 @@ const std = @import("std");
 const smp = @import("../cpu/smp.zig");
 const apic = @import("../irq/apic.zig"); // tscPerQuantum; CPU identity is smp.myCpuId()
 const process = @import("process.zig"); // Mutex block/wake integration
-const PidSet = @import("../util/pid_set.zig").PidSet;
+const tasks = @import("tasks.zig");
 const xcall = @import("../cpu/xcall.zig"); // answered while spinning
 
 // Diagnostics-only — autopsy, tracing, liveness. Nothing in this group
@@ -427,7 +427,7 @@ const CpuLockState = struct {
     /// wins. Read cross-CPU by the wedge autopsy (dumpSpinTargets) to name the
     /// exact lock a stuck CPU is on — the one thing the post-hoc [lock-dump]
     /// can't show: the hot lock is usually free again by dump time, and
-    /// per-PID setstate_locks[] / per-rq rq.lock aren't individually
+    /// per-slot sched.Slot.lock / per-rq rq.lock aren't individually
     /// registered. Only this CPU writes its own; the autopsy reads cross-CPU
     /// with a relaxed load — a momentarily-stale value is fine for a diagnostic.
     spin_target: usize = 0,
@@ -470,7 +470,7 @@ pub fn spinTargetOf(cpu: usize) usize {
 /// timing-dependent deadlock the WITNESS sleep-check only sees for
 /// registered locks. The preempt pin counts every plain acquire, named or
 /// not, so this covers the unregistered majority (per-pipe locks,
-/// setstate_locks[], rq.lock).
+/// sched.Slot.lock, rq.lock).
 ///
 /// Deliberately does NOT warn on IRQs-off: parking with IF=0 is legal
 /// here (#PF-context swap-evict waits — the switch target's rflags
@@ -718,7 +718,7 @@ pub fn sampleHold(cpu: usize, out: *CliHoldRecord) ?u32 {
 /// Linker-provided bounds of the kernel `.text` section (see linker.ld).
 /// The P5 held-path stack-scan uses these to keep only words that point
 /// INTO executable code. The kernel symbol table also carries data
-/// symbols (`kstack_pool` in .bss, the `__bss_phys_*` aliases, …), so an
+/// symbols (what is in .bss, the `__bss_phys_*` aliases, …), so an
 /// unfiltered `resolveKernel` on raw stack words happily labels random
 /// pointers/locals with a data-symbol name — pure noise. A real return
 /// address always lands in `.text`; that's the only filter we need.
@@ -891,10 +891,10 @@ fn restoreIrq(flags: u64) void {
 // =============================================================================
 
 /// Mutex.owner_pid sentinel: nobody holds it.
-pub const NO_OWNER: u16 = 0xFFFF;
+pub const NO_OWNER: u16 = tasks.NO_PID;
 
 /// Mutex.owner_pid sentinel for holds taken from a context with no
-/// current_pid. Outside the valid pid range (below MAX_PROCS) and distinct
+/// current_pid. Outside the valid pid range (below tasks.MAX_PROCS) and distinct
 /// from NO_OWNER, so forceReleaseIfOwnedBy(real pid) can never match it.
 pub const NO_TASK_OWNER: u16 = 0xFFFE;
 
@@ -1102,34 +1102,99 @@ pub const Mutex = struct {
 // would deadlock both); every acquire panics on that. The one reader that
 // passes waiting writers is acquireReadPassingWriters.
 //
-// Holders and waiters are pid bits, so tearDownTask gives back whatever a
-// dying task held or waited for (dropPid).
+// The lock counts its holders and waiters; who they are is in the tasks'
+// records (RwTask), so tearDownTask gives back whatever a dying task held or
+// waited for (dropRwMutexesOf).
 //
 // Wake policy: every release bumps `seq`; if anyone sleeps it wakes all
 // sleepers (thundering herd, as Mutex) and each re-checks under `guard`.
 // =============================================================================
 
+/// What a task has to do with RwMutexes. Its own to change, with the guard of
+/// the lock in question held, until it is dying.
+pub const RwTask = struct {
+    /// The locks it holds, either side.
+    held: [4]?*RwMutex = @splat(null),
+    /// The lock it waits for, in which way, and since which turn of the
+    /// lock's (RwMutex.turn).
+    waits_for: ?*RwMutex = null,
+    way: RwMutex.Mode = .read,
+    since: u64 = 0,
+    /// Counted in that lock's `sleepers`.
+    asleep: bool = false,
+    /// The lock it has let go of, until it has woken those who sleep on it.
+    waking: ?*RwMutex = null,
+
+    fn holds(self: *const RwTask, lock: *const RwMutex) bool {
+        for (self.held) |h| if (h == lock) return true;
+        return false;
+    }
+
+    fn noteHeld(self: *RwTask, lock: *RwMutex) void {
+        for (&self.held) |*h| if (h.* == null) {
+            h.* = lock;
+            return;
+        };
+        @panic("RwMutex: a task holds more of them than RwTask.held has room for");
+    }
+
+    fn noteDropped(self: *RwTask, lock: *const RwMutex) void {
+        for (&self.held) |*h| if (h.* == lock) {
+            h.* = null;
+            return;
+        };
+    }
+};
+const rw_tasks = tasks.Field(.rw_tasks);
+
+pub fn initSlot(slot: usize) void {
+    rw_tasks.at(slot).* = .{};
+}
+
+/// Task `pid` is dying: give back every RwMutex it holds, forget that it
+/// waits for one, and do the wake it may have died short of. Returns how many
+/// locks had something of it.
+pub fn dropRwMutexesOf(pid: usize) u32 {
+    const t = rw_tasks.at(pid);
+    var n: u32 = 0;
+    for (t.held) |h| if (h) |lock| {
+        lock.dropPid(pid);
+        n += 1;
+    };
+    if (t.waits_for) |lock| {
+        lock.dropPid(pid);
+        n += 1;
+    }
+    if (t.waking) |lock| process.wakeMutexWaiters(lock.waitId());
+    t.* = .{};
+    return n;
+}
+
 pub const RwMutex = struct {
     /// Guards every field below but `seq` and `holder_ra`. Held for a few
     /// instructions with IRQs off, so tryAcquireRead works from an interrupt.
     guard: SpinLock = .{},
-    /// (p:guard) Pids holding the read side.
-    readers: PidSet = .{},
     /// (p:guard) Pid holding the write side, or NO_OWNER.
     writer: u16 = NO_OWNER,
-    /// (p:guard) Pids waiting for the write side. Any of them holds new
+    /// (p:guard) How many hold the read side.
+    readers: u32 = 0,
+    /// (p:guard) How many wait for the write side. Any of them holds new
     /// readers off.
-    writers_waiting: PidSet = .{},
-    /// (p:guard) Pids waiting for the read side.
-    readers_waiting: PidSet = .{},
-    /// (p:guard) Pids a writer's release has let in that have not run since:
-    /// each makes itself a reader when it does. Writers wait for them until
-    /// tick `granted_until`.
-    granted: PidSet = .{},
+    writers_waiting: u32 = 0,
+    /// (p:guard) How many wait for the read side, those let in not counted.
+    readers_waiting: u32 = 0,
+    /// (p:guard) How many a writer's release has let in that have not run
+    /// since: each makes itself a reader when it does. Writers wait for them
+    /// until tick `granted_until`. They are those who have waited since
+    /// before turn `granted_to`.
+    granted: u32 = 0,
+    granted_to: u64 = 0,
     granted_until: u64 = 0,
-    /// (p:guard) Pids asleep in an acquire. A release with none skips the
-    /// wake walk.
-    sleepers: PidSet = .{},
+    /// (p:guard) Goes up as a writer lets readers in.
+    turn: u64 = 0,
+    /// (p:guard) How many are asleep in an acquire. A release with none skips
+    /// the wake walk.
+    sleepers: u32 = 0,
     /// Bumped by every release, under guard, with an atomic RMW: its full
     /// barrier orders the bump before the release's scan of waiter states,
     /// against the waiter's setState-then-reload in blockOnLockSeq.
@@ -1137,7 +1202,7 @@ pub const RwMutex = struct {
     /// Where the current or last writer acquired the lock, for autopsies.
     holder_ra: u64 = 0,
 
-    const Mode = enum { read, write };
+    pub const Mode = enum { read, write };
 
     fn waitId(self: *const RwMutex) u32 {
         return @truncate(@intFromPtr(&self.seq));
@@ -1149,11 +1214,11 @@ pub const RwMutex = struct {
 
     /// Under guard: panic if `pid` already holds the lock.
     fn checkNotHeld(self: *RwMutex, pid: usize, flags: u64) void {
-        const reading = self.readers.has(pid);
-        if (!reading and self.writer != pid) return;
+        if (!rw_tasks.at(pid).holds(self)) return;
+        const writing = self.writer == pid;
         self.guard.releaseIrqRestore(flags);
         serial.print("\n!!! RwMutex@0x{X} re-acquired by pid={d}, which holds the {s} side\n", .{
-            @intFromPtr(self), pid, if (reading) "read" else "write",
+            @intFromPtr(self), pid, if (writing) "write" else "read",
         });
         @panic("RwMutex re-acquired by a holder — deadlocks behind a waiting writer");
     }
@@ -1161,16 +1226,56 @@ pub const RwMutex = struct {
     /// Under guard: advance seq; true when a sleeper must be woken.
     fn bumpLocked(self: *RwMutex) bool {
         _ = @atomicRmw(u32, &self.seq, .Add, 1, .seq_cst);
-        return !self.sleepers.isEmpty();
+        return self.sleepers != 0;
     }
 
     /// Under guard: the write side is free again, and it is the turn of those
     /// who wait to read.
     fn endWriterTurn(self: *RwMutex) void {
         self.writer = NO_OWNER;
-        if (self.readers_waiting.isEmpty()) return;
-        self.granted.take(&self.readers_waiting);
+        if (self.readers_waiting == 0) return;
+        self.turn += 1;
+        self.granted_to = self.turn;
+        self.granted += self.readers_waiting;
+        self.readers_waiting = 0;
         self.granted_until = process.nowTick() + 2;
+    }
+
+    /// Under guard: `t` waits to read and a writer's release has let it in.
+    fn isGranted(self: *const RwMutex, t: *const RwTask) bool {
+        return t.waits_for == self and t.way == .read and t.since < self.granted_to;
+    }
+
+    /// Under guard: `t` waits here no more, whether it got the lock or not.
+    fn endWait(self: *RwMutex, t: *RwTask) void {
+        if (t.waits_for != self) return;
+        if (t.asleep) {
+            self.sleepers -= 1;
+            t.asleep = false;
+        }
+        if (t.way == .write) {
+            self.writers_waiting -= 1;
+        } else if (self.isGranted(t)) {
+            self.granted -= 1;
+        } else self.readers_waiting -= 1;
+        t.waits_for = null;
+    }
+
+    /// Under guard: `t` goes to sleep here, if it does not wait yet as of now.
+    fn beginWait(self: *RwMutex, t: *RwTask, comptime way: Mode) void {
+        if (t.waits_for == null) {
+            t.way = way;
+            t.since = self.turn;
+            t.waits_for = self;
+            switch (way) {
+                .read => self.readers_waiting += 1,
+                .write => self.writers_waiting += 1,
+            }
+        }
+        if (!t.asleep) {
+            self.sleepers += 1;
+            t.asleep = true;
+        }
     }
 
     /// Take the read side, sleeping while a writer holds or waits for the
@@ -1190,27 +1295,22 @@ pub const RwMutex = struct {
 
     fn acquireReadImpl(self: *RwMutex, comptime pass_writers: bool) void {
         const pid = currentPid("acquireRead");
+        const t = rw_tasks.at(pid);
         mightSleep(@src());
         while (true) {
             const f = self.guard.acquireIrqSave();
-            self.sleepers.clear(pid);
-            if (self.granted.has(pid)) {
-                self.granted.clear(pid);
-                self.readers.set(pid);
-                self.guard.releaseIrqRestore(f);
-                process.sleepLockTaken(pid);
-                return;
-            }
             self.checkNotHeld(pid, f);
-            if (self.writer == NO_OWNER and (pass_writers or self.writers_waiting.isEmpty())) {
-                self.readers.set(pid);
-                self.readers_waiting.clear(pid);
+            if (self.isGranted(t) or
+                (self.writer == NO_OWNER and (pass_writers or self.writers_waiting == 0)))
+            {
+                self.endWait(t);
+                self.readers += 1;
+                t.noteHeld(self);
                 self.guard.releaseIrqRestore(f);
                 process.sleepLockTaken(pid);
                 return;
             }
-            self.readers_waiting.set(pid);
-            self.sleepers.set(pid);
+            self.beginWait(t, .read);
             const seen = self.seq;
             self.guard.releaseIrqRestore(f);
             process.blockOnLockSeq(self.waitId(), &self.seq, seen, 0);
@@ -1219,14 +1319,16 @@ pub const RwMutex = struct {
 
     /// Take the read side if that needs no wait. Any context, interrupts
     /// included (signal delivery on IRQ return). False if a writer holds or
-    /// waits, or this task already holds the lock.
+    /// waits, or this task already holds the lock or waits for it.
     pub fn tryAcquireRead(self: *RwMutex) bool {
         const pid = currentPid("tryAcquireRead");
+        const t = rw_tasks.at(pid);
         const f = self.guard.acquireIrqSave();
         defer self.guard.releaseIrqRestore(f);
-        if (self.readers.has(pid) or self.granted.has(pid) or self.writer == pid) return false;
-        if (self.writer != NO_OWNER or !self.writers_waiting.isEmpty()) return false;
-        self.readers.set(pid);
+        if (t.holds(self) or t.waits_for == self) return false;
+        if (self.writer != NO_OWNER or self.writers_waiting != 0) return false;
+        self.readers += 1;
+        t.noteHeld(self);
         process.sleepLockTaken(pid);
         return true;
     }
@@ -1242,23 +1344,26 @@ pub const RwMutex = struct {
     pub fn acquire(self: *RwMutex) void {
         const ra = @returnAddress();
         const pid = currentPid("acquire");
+        const t = rw_tasks.at(pid);
         mightSleep(@src());
         while (true) {
             const f = self.guard.acquireIrqSave();
-            self.sleepers.clear(pid);
             self.checkNotHeld(pid, f);
-            const free = self.writer == NO_OWNER and self.readers.isEmpty();
-            if (free and (self.granted.isEmpty() or process.nowTick() >= self.granted_until)) {
-                self.readers_waiting.take(&self.granted); // too late, they wait again
+            const free = self.writer == NO_OWNER and self.readers == 0;
+            if (free and (self.granted == 0 or process.nowTick() >= self.granted_until)) {
+                // Those let in who have not come are too late: they wait again.
+                self.readers_waiting += self.granted;
+                self.granted = 0;
+                self.granted_to = 0;
+                self.endWait(t);
                 self.writer = @intCast(pid);
-                self.writers_waiting.clear(pid);
+                t.noteHeld(self);
                 self.holder_ra = ra;
                 self.guard.releaseIrqRestore(f);
                 process.sleepLockTaken(pid);
                 return;
             }
-            self.writers_waiting.set(pid);
-            self.sleepers.set(pid);
+            self.beginWait(t, .write);
             const seen = self.seq;
             const deadline = if (free) self.granted_until else 0;
             self.guard.releaseIrqRestore(f);
@@ -1272,26 +1377,28 @@ pub const RwMutex = struct {
     }
 
     fn drop(self: *RwMutex, pid: usize, comptime mode: Mode) void {
+        const t = rw_tasks.at(pid);
         const f = self.guard.acquireIrqSave();
-        const held = switch (mode) {
-            .read => self.readers.has(pid),
-            .write => self.writer == pid,
-        };
-        if (!held) {
+        if (!t.holds(self) or (self.writer == pid) != (mode == .write)) {
             self.guard.releaseIrqRestore(f);
             serial.print("\n!!! RwMutex@0x{X} {s} side released by pid={d}, which doesn't hold it\n", .{
                 @intFromPtr(self), @tagName(mode), pid,
             });
             @panic("RwMutex released by a non-holder");
         }
+        t.noteDropped(self);
         switch (mode) {
-            .read => self.readers.clear(pid),
+            .read => self.readers -= 1,
             .write => self.endWriterTurn(),
         }
         const wake = self.bumpLocked();
+        if (wake) t.waking = self;
         self.guard.releaseIrqRestore(f);
         process.sleepLockDropped(pid);
-        if (wake) process.wakeMutexWaiters(self.waitId());
+        if (wake) {
+            process.wakeMutexWaiters(self.waitId());
+            t.waking = null;
+        }
     }
 
     /// True if the calling task holds the lock in `mode` (either mode if
@@ -1300,34 +1407,25 @@ pub const RwMutex = struct {
         const pid = smp.currentPid() orelse return false;
         const f = self.guard.acquireIrqSave();
         defer self.guard.releaseIrqRestore(f);
-        const reading = self.readers.has(pid);
-        const writing = self.writer == pid;
-        return if (mode) |m| switch (m) {
-            .read => reading,
-            .write => writing,
-        } else reading or writing;
+        if (!rw_tasks.at(pid).holds(self)) return false;
+        const m = mode orelse return true;
+        return (self.writer == pid) == (m == .write);
     }
 
-    /// Give back whatever `pid` holds and forget that it waits. tearDownTask
-    /// calls this on the group's lock for every dying task, so a task killed
-    /// while it held or waited can't wedge the rest of its group. True if
-    /// `pid` held or waited.
-    pub fn dropPid(self: *RwMutex, pid: usize) bool {
-        if (pid >= process.MAX_PROCS) return false;
+    /// Give back whatever `pid` holds and forget that it waits, so a task
+    /// killed while it held or waited can't wedge the others
+    /// (dropRwMutexesOf).
+    fn dropPid(self: *RwMutex, pid: usize) void {
+        const t = rw_tasks.at(pid);
         const f = self.guard.acquireIrqSave();
-        const had = self.readers.has(pid) or self.granted.has(pid) or self.writers_waiting.has(pid) or self.readers_waiting.has(pid) or self.sleepers.has(pid) or self.writer == pid;
-        self.readers.clear(pid);
-        self.writers_waiting.clear(pid);
-        self.readers_waiting.clear(pid);
-        self.granted.clear(pid);
-        self.sleepers.clear(pid);
-        if (self.writer == pid) self.endWriterTurn();
-        // Wake sleepers even when `pid` held nothing: it may have died
-        // between a release's guard drop and that release's wake.
-        const wake = (had or !self.sleepers.isEmpty()) and self.bumpLocked();
+        self.endWait(t);
+        if (t.holds(self)) {
+            t.noteDropped(self);
+            if (self.writer == pid) self.endWriterTurn() else self.readers -= 1;
+        }
+        const wake = self.bumpLocked();
         self.guard.releaseIrqRestore(f);
         if (wake) process.wakeMutexWaiters(self.waitId());
-        return had;
     }
 };
 
@@ -1498,7 +1596,7 @@ pub fn lockName(addr: usize) ?[]const u8 {
 /// current/last holder + holder RA (the critical section on the FAR side of
 /// the contention). dumpAllLocks() below lists only HELD, individually-
 /// REGISTERED locks; a CPU wedged spinning on a momentarily-free or
-/// unregistered lock (per-PID setstate_locks[], per-rq rq.lock) is invisible
+/// unregistered lock (a slot's in sched.zig, per-rq rq.lock) is invisible
 /// there — this is the line that names it. Call after peers are halted.
 pub fn dumpSpinTargets() void {
     serial.print("[spin-targets] lock each CPU is spinning to acquire (the contended lock [lock-dump] can't show):\n", .{});
