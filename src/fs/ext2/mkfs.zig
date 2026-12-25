@@ -193,6 +193,10 @@ pub const Target = struct {
     part_sectors: u32,
 };
 
+/// The block being built. One, not one per step on the kernel stack: format
+/// runs its steps in turn, and formats one volume at a time.
+var block_buf: [BLOCK_SIZE]u8 align(8) = undefined;
+
 fn writeBlockAt(t: Target, write: *const fn (u32, u32, [*]const u8) bool, block_no: u32, buf: *const [BLOCK_SIZE]u8) bool {
     const lba = t.part_lba + block_no * SECTORS_PER_BLOCK;
     if (!write(lba, SECTORS_PER_BLOCK, buf)) {
@@ -342,37 +346,38 @@ pub fn format(t: Target, volume_name: []const u8) bool {
     // --- 2. Bitmaps, one pair per group.
     g = 0;
     while (g < geo.groups) : (g += 1) {
-        var buf: [BLOCK_SIZE]u8 = undefined;
+        const buf = &block_buf;
 
-        buildBlockBitmap(geo, g, &buf);
-        if (!writeBlockAt(t, write, geo.blockBitmap(g), &buf)) return false;
+        buildBlockBitmap(geo, g, buf);
+        if (!writeBlockAt(t, write, geo.blockBitmap(g), buf)) return false;
 
-        buildInodeBitmap(geo, g, &buf);
-        if (!writeBlockAt(t, write, geo.inodeBitmap(g), &buf)) return false;
+        buildInodeBitmap(geo, g, buf);
+        if (!writeBlockAt(t, write, geo.inodeBitmap(g), buf)) return false;
     }
 
     // --- 3. The two directories and their inodes.
     {
-        var buf: [BLOCK_SIZE]u8 = undefined;
-        buildRootDir(&buf);
-        if (!writeBlockAt(t, write, geo.root_dir_block, &buf)) return false;
-        buildLostFoundDir(&buf);
-        if (!writeBlockAt(t, write, geo.lost_found_block, &buf)) return false;
+        const buf = &block_buf;
+        buildRootDir(buf);
+        if (!writeBlockAt(t, write, geo.root_dir_block, buf)) return false;
+        buildLostFoundDir(buf);
+        if (!writeBlockAt(t, write, geo.lost_found_block, buf)) return false;
     }
     {
         // Both live in group 0's inode table: inode 2 at slot 1, inode 11 at
         // slot 10, so a single first table block carries both (32 inodes per
         // 4 KiB block). Read-modify-write is unnecessary — we zeroed it above
         // and nothing else has touched it.
-        var buf: [BLOCK_SIZE]u8 = .{0} ** BLOCK_SIZE;
-        const table: [*]layout.Inode = @ptrCast(@alignCast(&buf));
+        const buf = &block_buf;
+        @memset(buf, 0);
+        const table: [*]layout.Inode = @ptrCast(buf);
 
         // Root's link count is 3: its own ".", its "..", and lost+found's "..".
         table[layout.ROOT_INO - 1] = dirInode(0o755, geo.root_dir_block, 3);
         // lost+found has "." and root's entry for it.
         table[LOST_FOUND_INO - 1] = dirInode(0o700, geo.lost_found_block, 2);
 
-        if (!writeBlockAt(t, write, geo.inodeTable(0), &buf)) return false;
+        if (!writeBlockAt(t, write, geo.inodeTable(0), buf)) return false;
     }
 
     // --- 4. Block group descriptor table, then the superblock. Both are
@@ -393,8 +398,9 @@ fn writeBgdTable(t: Target, write: *const fn (u32, u32, [*]const u8) bool, geo: 
         return false;
     }
 
-    var buf: [BLOCK_SIZE]u8 = .{0} ** BLOCK_SIZE;
-    const bgds: [*]layout.BlockGroupDescriptor = @ptrCast(@alignCast(&buf));
+    const buf = &block_buf;
+    @memset(buf, 0);
+    const bgds: [*]layout.BlockGroupDescriptor = @ptrCast(buf);
 
     var g: u32 = 0;
     while (g < geo.groups) : (g += 1) {
@@ -415,7 +421,7 @@ fn writeBgdTable(t: Target, write: *const fn (u32, u32, [*]const u8) bool, geo: 
     // One identical copy per group, immediately after that group's superblock.
     g = 0;
     while (g < geo.groups) : (g += 1) {
-        if (!writeBlockAt(t, write, geo.groupStart(g) + 1, &buf)) return false;
+        if (!writeBlockAt(t, write, geo.groupStart(g) + 1, buf)) return false;
     }
     return true;
 }
@@ -476,7 +482,8 @@ fn writeSuperblocks(t: Target, write: *const fn (u32, u32, [*]const u8) bool, ge
     // for our block size. Backups sit at byte 0 of their group's first block.
     var g: u32 = 0;
     while (g < geo.groups) : (g += 1) {
-        var buf: [BLOCK_SIZE]u8 = .{0} ** BLOCK_SIZE;
+        const buf = &block_buf;
+        @memset(buf, 0);
         // Each copy records which group it belongs to; fsck uses this to tell
         // a backup apart from the primary.
         sb.block_group_nr = @intCast(g);
@@ -484,7 +491,7 @@ fn writeSuperblocks(t: Target, write: *const fn (u32, u32, [*]const u8) bool, ge
         const off: usize = if (g == 0) layout.SUPERBLOCK_OFFSET else 0;
         @memcpy(buf[off..][0..@sizeOf(layout.Superblock)], std.mem.asBytes(&sb));
 
-        if (!writeBlockAt(t, write, geo.groupStart(g), &buf)) return false;
+        if (!writeBlockAt(t, write, geo.groupStart(g), buf)) return false;
     }
     return true;
 }

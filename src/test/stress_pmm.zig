@@ -830,7 +830,7 @@ fn phase13_smpConcurrent() void {
             "pmmstress-worker",
             c,
             process.Priority.normal,
-            64 * 1024,
+            32 * 1024,
         );
         if (created == null) {
             fail("p13", "createKernelTask failed for cpu{d}", .{c});

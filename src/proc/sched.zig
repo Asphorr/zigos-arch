@@ -1486,7 +1486,7 @@ pub fn enterFirstTask(desktop_entry: usize) noreturn {
     process.createIdleProcess();
     // Desktop needs a 64 KB kstack — its init+render path was sized for
     // the 32 KB boot stack and overflows the 16 KB pool slot.
-    const desktop_pid = process.createKernelTask(desktop_entry, "desktop", 0, .interactive, 64 * 1024) orelse {
+    const desktop_pid = process.createKernelTask(desktop_entry, "desktop", 0, .interactive, 32 * 1024) orelse {
         @panic("enterFirstTask: failed to create desktop kernel task");
     };
     const cpu = smp.myCpu();

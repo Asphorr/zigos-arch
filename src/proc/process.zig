@@ -61,7 +61,7 @@ const INIT_CWD: [256]u8 = blk: {
     break :blk c;
 };
 
-// Per-process kernel stack pool. Each slot is `[guard 4KB | stack 64KB ↑]`,
+// Per-process kernel stack pool. Each slot is `[guard 4KB | stack 32KB ↑]`,
 // 4KB-aligned so paging.installGuardPage can mark slot[0..4096] not-present.
 // PMM-BACKED (was static BSS): one contiguous block allocated at boot in
 // initKstackGuards and accessed through the physmap, so slot i sits at
@@ -113,6 +113,21 @@ var boot_io_scratch: [4096]u8 align(4096) = [_]u8{0} ** 4096;
 pub fn currentIoScratch() *[4096]u8 {
     if (smp.currentPid()) |pid| return &io_scratch_pool[pid];
     return &boot_io_scratch;
+}
+
+/// Per-task buffer for file data on its way to user memory. The data lies in
+/// a pinned page or in the block cache, and neither a pin nor the mount lock
+/// may be held while a user page faults: the fault may need the same file
+/// system, or end the task. So it is copied here first, then out.
+///
+/// Held for one copy at a time and never across another file read. A fault
+/// on the way out reads files into kernel frames, which take no buffer.
+var copy_buf_pool: [MAX_PROCS][4096]u8 align(4096) = @splat(@splat(0));
+var boot_copy_buf: [4096]u8 align(4096) = @splat(0);
+
+pub fn currentCopyBuf() *[4096]u8 {
+    if (smp.currentPid()) |pid| return &copy_buf_pool[pid];
+    return &boot_copy_buf;
 }
 
 pub const State = enum(u8) {
@@ -996,10 +1011,7 @@ pub fn initKstackGuards() void {
 
     // Punch the unmapped guard page at the bottom of every slot so a stack
     // overflow #PFs (a kernel-mode not-present fault → fatal autopsy, since the
-    // demand-pager only services user-mode faults). UEFI carve-out preserved:
-    // the firmware's huge-page split corrupts under PMM-allocated PT pages (see
-    // history) so UEFI runs canary-only, exactly as before — but it still gets
-    // the PMM-backing (and thus the BSS savings) above.
+    // demand-pager only services user-mode faults).
     //
     // PREMISE SHIFT (2026-06-04): the pool used to live in the PML4[511] image
     // window (2 MB pages → a single 2MB→4KB split). It's now in the physmap
@@ -1008,10 +1020,6 @@ pub fn initKstackGuards() void {
     // carve-out blames. splitToPte handles it, but the first guard install is
     // the thing to boot-verify on Multiboot (triple-fault here = the 1GB-split
     // PT page, not firmware).
-    if (@import("../boot/boot_info.zig").is_uefi) {
-        debug.klog("[proc] kstack guards disabled on UEFI (see comment)\n", .{});
-        return;
-    }
     for (0..MAX_PROCS) |i| {
         const slot_base = region_va + i * KSTACK_SLOT_SIZE;
         if (!paging.installGuardPage(slot_base)) {
@@ -1026,8 +1034,8 @@ pub fn initKstackGuards() void {
 //
 // The kesp / iretq / saved-RIP guards all watch the switch + interrupt
 // frames near the TOP of each kernel stack. Nothing watched the BASE. A deep
-// overflow (KSTACK_SIZE's history in config.zig is a list of these — RSA
-// modpow overran 32 KB and wrote modulus bytes over a saved RIP) or a runaway
+// overflow (RSA modpow, while TLS was the kernel's, overran 32 KB and wrote
+// modulus bytes over a saved RIP) or a runaway
 // write that walks DOWN the stack clobbers the lowest qword, just above the
 // unmapped guard page. We plant a per-pid magic there at create and verify it
 // at every dispatch: a silent near-overflow becomes a localized panic (which

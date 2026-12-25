@@ -51,7 +51,7 @@ pub fn checkOwnRsp(rsp: u64) void {
 
     // Allow-window matches the C.1 predicate: 4×KSTACK_SIZE below
     // expected_top, covering both pool slots (KSTACK_SIZE body) and
-    // heap kstacks up to 4× that size (desktop's 64 KB at the time of
+    // heap kstacks up to 4× that size (once the desktop's, at the time of
     // writing).
     const allow_lo = expected_top -% (config.KSTACK_SIZE * 4);
 

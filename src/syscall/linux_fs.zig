@@ -22,6 +22,7 @@ const ext2 = @import("../fs/ext2/ext2.zig");
 const ext2_inode = @import("../fs/ext2/inode.zig");
 const common = @import("common.zig");
 const native_fs = @import("fs.zig");
+const heap = @import("../mm/heap.zig");
 const usercopy = @import("../cpu/arch/usercopy.zig");
 const locks = @import("../fs/locks.zig");
 const linux_signal = @import("linux_signal.zig");
@@ -888,8 +889,9 @@ pub fn getdents64(fd: u64, buf_va: u64, count: u64) u64 {
     const cap: usize = @intCast(@min(count, DENTS_CHUNK));
     if (cap < 24) return err(EINVAL);
     const at = fe.offset32() orelse return 0; // past any directory's end
-    var kbuf: [DENTS_CHUNK]u8 = undefined;
-    var sink = DentSink{ .out = &kbuf, .cap = cap };
+    const kbuf = (heap.kmalloc(DENTS_CHUNK) orelse return err(ENOMEM))[0..DENTS_CHUNK];
+    defer heap.kfree(kbuf.ptr);
+    var sink = DentSink{ .out = kbuf, .cap = cap };
     const next = ext2.iterDir(fe.inode, at, &sink) orelse return err(EIO);
     if (sink.used == 0 and next < dirSize(fe.inode)) return err(EINVAL); // the next entry doesn't fit
     if (!usercopy.copyToUser(buf_va, kbuf[0..sink.used])) return err(EFAULT);
@@ -902,7 +904,8 @@ fn procDents(fe: *file.File, dir: lproc.Node, buf_va: u64, count: u64) u64 {
     if (lproc.classOf(dir.kind) != .dir) return err(ENOTDIR);
     const cap: usize = @intCast(@min(count, DENTS_CHUNK));
     if (cap < 24) return err(EINVAL);
-    var kbuf: [DENTS_CHUNK]u8 = undefined;
+    const kbuf = (heap.kmalloc(DENTS_CHUNK) orelse return err(ENOMEM))[0..DENTS_CHUNK];
+    defer heap.kfree(kbuf.ptr);
     var used: usize = 0;
     var pos = fe.offset;
     var name_buf: [16]u8 = undefined;

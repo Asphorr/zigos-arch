@@ -707,7 +707,9 @@ pub fn readThroughCache(inum: u32, offset: u64, buf: [*]u8, count: u32) u32 {
     const want: u64 = @min(@as(u64, count), info.size - offset);
 
     const file_id = page_cache.ext2FileId(inum);
-    var scratch: [0x1000]u8 align(8) = undefined;
+    // User memory is written after the page's reference is dropped, through
+    // the task's copy buffer: a fault there may end the task.
+    const bounce: ?*[4096]u8 = if (memmap.userDataRangeOk(@intFromPtr(buf), count)) process.currentCopyBuf() else null;
     var done: u64 = 0;
     while (done < want) {
         const cur = offset + done;
@@ -730,15 +732,16 @@ pub fn readThroughCache(inum: u32, offset: u64, buf: [*]u8, count: u32) u32 {
             break :blk fillAndPublishCachePage(inum, page_off, pf).frame;
         };
 
-        // frame -> kstack scratch, under the reference (cannot fault-kill).
+        // Out of the frame under the reference (kernel memory: cannot fault).
         const src = frame.toVirt().ptr([*]const u8);
-        @memcpy(scratch[0..ck], src[ip .. ip + ck]);
+        const out = (buf + dst_off)[0..ck];
+        const to = if (bounce) |b| b[0..ck] else out;
+        @memcpy(to, src[ip .. ip + ck]);
         pmm.releaseFrame(frame); // drop the pin / insertFilled ref BEFORE the user copy
 
-        // scratch -> user (no cache ref held; a faulting user page is safe now).
         // Like the existing readInodeBytes path this user write isn't SMAP-
         // bracketed — it rides the syscall-context AC discipline, same as before.
-        @memcpy((buf + dst_off)[0..ck], scratch[0..ck]);
+        if (bounce != null) @memcpy(out, to);
         done += chunk;
     }
     return @intCast(done);

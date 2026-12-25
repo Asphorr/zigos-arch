@@ -13,6 +13,8 @@ const std = @import("std");
 const layout = @import("layout.zig");
 const block = @import("block.zig");
 const page_cache = @import("../../mm/page_cache.zig");
+const memmap = @import("../../mm/memmap.zig");
+const process = @import("../../proc/process.zig");
 
 // =============================================================================
 // Inode cache
@@ -343,7 +345,8 @@ pub fn readInodeBlockOn(m: *block.Mount, inode: *const layout.Inode, logical: u3
 
 /// Read up to `dst.len` bytes from the file-data stream of `inum` starting
 /// at byte `offset`. Returns the number of bytes actually read (clipped to
-/// EOF). Returns 0 on offset >= size or on errors.
+/// EOF). Returns 0 on offset >= size or on errors. `dst` may be user memory:
+/// that goes through the task's copy buffer (process.currentCopyBuf).
 pub fn readInodeBytes(inum: u32, offset: u64, dst: []u8) usize {
     const m = block.getMount() orelse return 0;
     const ino = readInode(inum) orelse return 0;
@@ -351,7 +354,7 @@ pub fn readInodeBytes(inum: u32, offset: u64, dst: []u8) usize {
     if (offset >= fsize) return 0;
     const want: u64 = @min(@as(u64, dst.len), fsize - offset);
 
-    var block_buf: [4096]u8 align(8) = undefined;
+    const bounce: ?*[4096]u8 = if (memmap.userDataRangeOk(@intFromPtr(dst.ptr), dst.len)) process.currentCopyBuf() else null;
     const bs = m.block_size;
     var done: usize = 0;
     var off = offset;
@@ -363,8 +366,14 @@ pub fn readInodeBytes(inum: u32, offset: u64, dst: []u8) usize {
         const can: u32 = bs - in_block_off;
         const remain: u64 = want - done;
         const take: u32 = if (remain < can) @intCast(remain) else can;
-        if (!readInodeBlock(&ino, logical, block_buf[0..bs])) return done;
-        @memcpy(dst[done .. done + take], block_buf[in_block_off .. in_block_off + take]);
+        const out = dst[done..][0..take];
+        const to = if (bounce) |b| b[0..take] else out;
+        if (blockMapLookupOn(m, &ino, logical)) |phys| {
+            if (!block.readBlockBytes(m, phys, in_block_off, to)) return done;
+        } else {
+            @memset(to, 0); // a hole
+        }
+        if (bounce != null) @memcpy(out, to);
         done += take;
         off += take;
     }
