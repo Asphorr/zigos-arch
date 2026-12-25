@@ -48,6 +48,7 @@ DENYLIST: set[str] = {
     "gdb_stub.zig",
     "lbr.zig",
     "perf.zig",
+    "race_delay.zig",
     "abi_check.zig",
 
     # Memory subsystem — runs before kcsan.init().

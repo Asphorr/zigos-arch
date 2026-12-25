@@ -41,6 +41,7 @@ DENYLIST: set[str] = {
     "gdb_stub.zig",
     "lbr.zig",
     "perf.zig",
+    "race_delay.zig",
     "abi_check.zig",
     # Shadow allocation + identity map (run before kasan.init())
     "pmm.zig",
