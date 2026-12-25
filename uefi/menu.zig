@@ -604,6 +604,12 @@ fn showImpl(
     var seconds_left: u32 = TIMEOUT_SEC;
     var auto_boot_active: bool = auto_boot;
 
+    // The logo, "boot manager" and the version line, with the gap to the panel.
+    const logo_scale: u32 = 4;
+    const logo_h: u32 = LOGO_BASE_H * logo_scale;
+    const line_h: u32 = aa.default_16.line_height;
+    const splash_h: u32 = logo_h + 12 + line_h + 4 + line_h + 20;
+
     const panel_w: u32 = 760;
     // Bumped from 420 → 480 once the AA atlas swap landed: SF Pro Text's
     // line_height (~20 px) is larger than the bitmap's 16, so the crash
@@ -634,7 +640,9 @@ fn showImpl(
     // Saturating subtract: if panel_h still exceeds fb.h (pathologically small
     // mode), top-anchor at +40 rather than underflow. This is the line that
     // panicked before the compression above bounded panel_h.
-    const panel_y = (fb.h -| panel_h) / 2 + 40;
+    // Lower than the middle, for the logo; on a low screen as low as leaves a
+    // margin, or the panel covers the version line.
+    const panel_y = @max((fb.h -| panel_h) / 2 + 40, @min(splash_h, fb.h -| (panel_h + 16)));
     // Crash on previous boot disables auto-boot — the user clearly needs to
     // pick something deliberately, and freeing the countdown-bar strip lets
     // the crash banner sit cleanly above the entries.
@@ -676,11 +684,7 @@ fn showImpl(
             // and version line. Anchored upwards from `panel_y` so the
             // version line always lands exactly `panel_gap` px above the
             // panel regardless of the atlas's `line_height`.
-            const logo_scale: u32 = 4;
-            const logo_h: u32 = LOGO_BASE_H * logo_scale;
-            const line_h: u32 = aa.default_16.line_height;
-            const splash_h = logo_h + 12 + line_h + 4 + line_h;
-            const splash_y = panel_y -| (splash_h + 20);
+            const splash_y = panel_y -| splash_h;
 
             const logo_w = textWidthScaled("ZIGOS", logo_scale);
             const logo_x = (fb.w - logo_w) / 2;
