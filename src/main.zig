@@ -663,30 +663,6 @@ fn kernelMain(boot_info: *const boot_info_mod.BootInfo) noreturn {
     @import("driver.zig").sound.init();
     blog.ok("Sound");
 
-    // TLS step-1 spike: confirm std.crypto.{Sha256, ChaCha20Poly1305, X25519}
-    // compile and execute freestanding in the kernel. If this fails to
-    // build, the "hand-roll TLS on std.crypto primitives" plan is dead and
-    // we'd pivot to vendoring BearSSL. Output goes through klog → serial,
-    // not the boot panel — it's a one-shot diagnostic, not a routine boot
-    // step. Remove this call once TLS infrastructure is wired in for real.
-    @import("crypto/spike.zig").run();
-
-    // Mozilla NSS root CA bundle — decode all 150-ish trust anchors at
-    // boot so the TLS chain walker can resolve issuer DNs at handshake
-    // time. Done once; idempotent if called again.
-    @import("crypto/tls/trust_store.zig").init();
-
-    // TLS smoke test against the dev server (crypto/tls/probe.zig), in its
-    // own task: with nothing listening it waits out the 5 s TCP connect
-    // deadline, and boot used to wait with it. Full kstack: the handshake's
-    // RSA verification needs it.
-    if (nic.isReady()) {
-        if (@import("proc/lifecycle.zig").createKernelTask(@intFromPtr(&tlsProbeEntry), "tlsprobe", 0, .normal, @import("config.zig").KSTACK_SIZE) == null)
-            @import("debug/debug.zig").klog("[tls] probe task spawn failed\n", .{});
-    } else {
-        @import("debug/debug.zig").klog("[tls] skipping probe — no NIC\n", .{});
-    }
-
     blog.done("Boot complete -- {d} MB RAM free, {d} CPUs online", .{
         pmm.freeFrameCount() * 4 / 1024,
         @import("cpu/smp.zig").aliveCpuCount(),
@@ -1073,16 +1049,6 @@ fn netdEntry() callconv(.c) noreturn {
         net.poll();
         net.trimRings(net.TCP_RING_SPARE);
     }
-}
-
-/// One-shot task for the TLS dev-server probe; exits when done. A new
-/// kernel task starts with IRQs off (it leaves schedule() straight into
-/// its entry), and the net stack won't allocate its TCP table that way.
-fn tlsProbeEntry() callconv(.c) noreturn {
-    asm volatile ("sti");
-    @import("crypto/tls/probe.zig").run();
-    @import("proc/lifecycle.zig").destroyCurrent();
-    unreachable;
 }
 
 /// dhcpd kernel-thread entry. Runs the DHCP DISCOVER→OFFER→REQUEST→ACK exchange

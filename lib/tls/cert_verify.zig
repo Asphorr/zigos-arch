@@ -16,9 +16,9 @@
 // wire tells us which scheme to use.
 
 const std = @import("std");
-const asn1 = @import("../asn1.zig");
-const x509 = @import("../x509.zig");
-const time = @import("../../time/time.zig");
+const libc = @import("../libc.zig");
+const asn1 = @import("asn1.zig");
+const x509 = @import("x509.zig");
 
 const EcdsaP256Sha256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 const EcdsaP384Sha384 = std.crypto.sign.ecdsa.EcdsaP384Sha384;
@@ -250,11 +250,11 @@ fn dnsNameMatches(cert_name: []const u8, hostname: []const u8) bool {
 
 /// Reject the cert if the current wall-clock isn't inside its
 /// [notBefore, notAfter] window. Returns true on OK, false on expired
-/// or not-yet-valid. If the RTC hasn't initialized (time.now() returns
+/// or not-yet-valid. If the RTC hasn't initialized (gettimeofday says
 /// {0,0}), we skip the check — better to let TLS proceed than to fail
 /// every connection on a system without a battery-backed clock.
 pub fn checkValidity(cert: x509.Certificate) bool {
-    const now = time.now();
+    const now = libc.gettimeofday();
     if (now.sec == 0) return true;
     const not_before_epoch = timeToUnix(cert.not_before);
     const not_after_epoch = timeToUnix(cert.not_after);
@@ -265,8 +265,7 @@ pub fn checkValidity(cert: x509.Certificate) bool {
 
 /// Convert x509.Time (UTC calendar) → Unix epoch seconds. Uses the
 /// same days-from-civil algorithm as src/time/time.zig (Howard
-/// Hinnant), inlined here to avoid a kernel-internal time-module
-/// dependency cycle.
+/// Hinnant).
 fn timeToUnix(t: x509.Time) u64 {
     const days = daysFromCivil(t.year, t.month, t.day);
     if (days < 0) return 0;

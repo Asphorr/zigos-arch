@@ -1686,37 +1686,19 @@ pub fn tcpAccept(listener_fd: u32) ?u32 {
     return result;
 }
 
-// ---- TLS 1.3 syscalls (107-110) -----------------------------------------
-// Kernel does the entire TLS handshake (X25519, ChaCha20-Poly1305, RSA-PSS
-// or ECDSA CertificateVerify) plus Mozilla NSS trust anchor lookup. From
-// userspace this looks just like the tcp* API but with handshake-blocking
-// connect and encrypted application data.
+// ---- TLS 1.3 ------------------------------------------------------------
+// The client is in lib/tls: X25519 or P-256, ChaCha20-Poly1305 or AES-128-GCM,
+// RSA or ECDSA certificates, Mozilla's roots from /etc/ssl/cert.pem. It looks
+// just like the tcp* API but with handshake-blocking connect and encrypted
+// application data. A program that uses none of it carries none of it.
 
-const TlsConnectArgs = extern struct {
-    ip: [4]u8,
-    port: u16,
-    _pad: u16,
-    sni_ptr: u32,
-    sni_len: u32,
-};
+pub const tls = @import("tls/conn.zig");
 
 /// Open a TLS 1.3 connection to `ip:port` with the given SNI hostname.
-/// Returns a slot id (0..3) or null on any failure. Blocks for the
-/// full handshake (typically < 2 s on the local network).
+/// Returns a slot id (0..3) or null on any failure; the reason is in the
+/// kernel log. Blocks for the full handshake.
 pub fn tlsConnect(ip: [4]u8, port: u16, sni: []const u8) ?u8 {
-    var args: TlsConnectArgs = .{
-        .ip = ip,
-        .port = port,
-        ._pad = 0,
-        .sni_ptr = @truncate(@intFromPtr(sni.ptr)),
-        .sni_len = @intCast(sni.len),
-    };
-    const result = syscall(107, @truncate(@intFromPtr(&args)), 0);
-    // Treat any errno-band value as failure — without this, an
-    // E_NOSYS (0xFFFFFFF3) silently passes through @truncate as
-    // slot 0xF3 = 243, and the app marches on with a bogus slot.
-    if (isErr(result)) return null;
-    return @truncate(result);
+    return tls.tlsConnect(ip, port, sni, .{});
 }
 
 /// Encrypt `data` and send it over the TLS conn. Returns bytes sent (=
@@ -1724,9 +1706,8 @@ pub fn tlsConnect(ip: [4]u8, port: u16, sni: []const u8) ?u8 {
 pub fn tlsSend(slot: u8, data: []const u8) ?usize {
     if (data.len == 0) return 0;
     if (data.len > 16 * 1024) return null;
-    const result = syscall3(108, @as(u32, slot), @truncate(@intFromPtr(data.ptr)), @intCast(data.len));
-    if (isErr(result)) return null;
-    return @intCast(result);
+    const sent = tls.tlsSend(slot, data);
+    return if (sent < 0) null else @intCast(sent);
 }
 
 /// Decrypt and drain up to `buf.len` bytes of plaintext from the
@@ -1737,14 +1718,13 @@ pub fn tlsSend(slot: u8, data: []const u8) ?usize {
 ///   null error (corrupt record, AEAD tag mismatch, etc.)
 pub fn tlsRecv(slot: u8, buf: []u8) ?usize {
     if (buf.len == 0) return 0;
-    const result = syscall3(109, @as(u32, slot), @truncate(@intFromPtr(buf.ptr)), @intCast(buf.len));
-    if (isErr(result)) return null;
-    return @intCast(result);
+    const got = tls.tlsRecv(slot, buf);
+    return if (got < 0) null else @intCast(got);
 }
 
 /// Send TLS close_notify alert + tear down TCP. Idempotent.
 pub fn tlsClose(slot: u8) void {
-    _ = syscall(110, @as(u32, slot), 0);
+    tls.tlsClose(slot);
 }
 
 // --- Process inspection ---

@@ -123,7 +123,7 @@ pub const ClientHelloParams = struct {
     /// Cryptographically random 32-byte client_random. Server echoes its
     /// own random; both feed into the key schedule. RFC 8446 §4.1.2
     /// requires this to be unguessable per session — feed it from
-    /// `crypto/random.fillRandom`.
+    /// `libc.getRandom`.
     client_random: [32]u8,
     /// Our ephemeral X25519 public key for the key_share extension.
     /// Server multiplies its private key by this to derive the shared

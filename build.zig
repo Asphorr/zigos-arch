@@ -1285,7 +1285,7 @@ pub fn build(b: *std.Build) void {
         \\# Skip rebuild if every input file is older than the image and the
         \\# image has the size asked for.
         \\if [ -f $IMG ] && [ "$(stat -c %s $IMG)" = "$((MB * 1048576))" ]; then
-        \\  newest=$( { ls -t zig-out/bin/*.elf zig-out/bin/*.so zig-out/bin/KERNEL.SYM zig-out/bin/BUILD.ID zig-out/bin/BOOTX64.efi doom1.wad www/* linux-bin/* 2>/dev/null; find share -type f -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2; } | head -1 || true)
+        \\  newest=$( { ls -t zig-out/bin/*.elf zig-out/bin/*.so zig-out/bin/KERNEL.SYM zig-out/bin/BUILD.ID zig-out/bin/BOOTX64.efi doom1.wad www/* linux-bin/* lib/tls/ca-bundle.pem 2>/dev/null; find share -type f -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2; } | head -1 || true)
         \\  if [ -n "$newest" ] && [ "$newest" -ot $IMG ]; then
         \\    echo "[ext2] up-to-date $(($(date +%s%3N)-T0))ms"
         \\    exit 0
@@ -1328,6 +1328,9 @@ pub fn build(b: *std.Build) void {
         \\  cp -r share/. $STAGE/share/
         \\fi
         \\printf "ext2 read test, hello from /etc/motd\n" > $STAGE/etc/motd
+        \\# Root certificates: lib/tls reads them here, and so do musl programs.
+        \\mkdir -p $STAGE/etc/ssl
+        \\cp lib/tls/ca-bundle.pem $STAGE/etc/ssl/cert.pem
         \\# Pre-touch /var/log/messages so logd can O_APPEND it (ext2 driver
         \\# has no createFile yet, so files must exist before first open).
         \\: > $STAGE/var/log/messages

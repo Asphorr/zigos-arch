@@ -1,17 +1,17 @@
 // httpsget — minimal TLS 1.3 + HTTP/1.1 GET demo.
 //
 // Usage:
-//   httpsget <host> [port] [path]
+//   httpsget [-k] <host> [port] [path]
 //
 // Example:
 //   httpsget example.com
+//   httpsget -k 10.0.2.2 4433       a self-signed dev server on the QEMU host
+//                                   (openssl s_server -www)
 //
-// Drives the full handshake through the kernel's TlsConn API
-// (syscalls 107-110): X25519 ECDH, ChaCha20-Poly1305 AEAD, RSA-PSS or
-// ECDSA CertificateVerify, chain walking + Mozilla NSS trust anchor
-// lookup, then HTTP/1.1 GET over the encrypted channel. No URL parser,
-// no redirects, no chunked decoding — the point is to prove that
-// userspace can hand the kernel an SNI and a path and get bytes back.
+// Drives the full handshake through lib/tls: X25519 ECDH, ChaCha20-Poly1305
+// AEAD, RSA-PSS or ECDSA CertificateVerify, chain walking + Mozilla NSS
+// trust anchor lookup, then HTTP/1.1 GET over the encrypted channel. No URL
+// parser, no redirects, no chunked decoding: the least that shows TLS works.
 
 const libc = @import("libc");
 
@@ -33,9 +33,14 @@ fn copyArg(idx: u32, buf: []u8) ?[]u8 {
 }
 
 export fn _start() linksection(".text.entry") callconv(.c) void {
-    if (libc.getArgc() < 2) {
+    // -k: accept a self-signed certificate nobody vouches for.
+    var flag_buf: [8]u8 = undefined;
+    const flag = copyArg(1, &flag_buf) orelse "";
+    const insecure = flag.len == 2 and flag[0] == '-' and flag[1] == 'k';
+    const first: u32 = if (insecure) 2 else 1;
+    if (libc.getArgc() < first + 1) {
         libc.print("\x1b[31mhttpsget: missing arguments\x1b[0m\n");
-        libc.print("usage: httpsget <host> [port] [path]\n");
+        libc.print("usage: httpsget [-k] <host> [port] [path]\n");
         libc.print("  host: hostname (DNS-resolved) OR IPv4 literal\n");
         libc.print("  port: default 443\n");
         libc.print("  path: default /\n");
@@ -45,7 +50,7 @@ export fn _start() linksection(".text.entry") callconv(.c) void {
     }
 
     var host_buf: [256]u8 = undefined;
-    const host = copyArg(1, &host_buf) orelse libc.exit();
+    const host = copyArg(first, &host_buf) orelse libc.exit();
 
     // Try IP literal first; if that fails, treat as hostname and DNS-resolve.
     // The SNI is always the textual host argument — that's the identity the
@@ -58,9 +63,9 @@ export fn _start() linksection(".text.entry") callconv(.c) void {
     };
 
     var port: u16 = 443;
-    if (libc.getArgc() >= 3) {
+    if (libc.getArgc() >= first + 2) {
         var port_buf: [16]u8 = undefined;
-        const port_arg = copyArg(2, &port_buf) orelse libc.exit();
+        const port_arg = copyArg(first + 1, &port_buf) orelse libc.exit();
         port = parseU16(port_arg) orelse {
             libc.print("\x1b[31mhttpsget: bad port\x1b[0m\n");
             libc.exit();
@@ -70,8 +75,8 @@ export fn _start() linksection(".text.entry") callconv(.c) void {
     const sni = host;
 
     var path_buf: [512]u8 = undefined;
-    const path: []u8 = if (libc.getArgc() >= 4)
-        copyArg(3, &path_buf) orelse libc.exit()
+    const path: []u8 = if (libc.getArgc() >= first + 3)
+        copyArg(first + 2, &path_buf) orelse libc.exit()
     else blk: {
         path_buf[0] = '/';
         break :blk path_buf[0..1];
@@ -89,7 +94,7 @@ export fn _start() linksection(".text.entry") callconv(.c) void {
     libc.printChar('\n');
 
     libc.print("Connecting + handshaking...\n");
-    const slot = libc.tlsConnect(ip, port, sni) orelse {
+    const slot = libc.tls.tlsConnect(ip, port, sni, .{ .insecure_self_signed = insecure }) orelse {
         libc.print("\x1b[31mhttpsget: TLS connect failed\x1b[0m\n");
         libc.exit();
     };

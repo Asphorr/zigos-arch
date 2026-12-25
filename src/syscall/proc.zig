@@ -1086,11 +1086,3 @@ pub fn sysUsleep(usec: u32) u32 {
     @atomicStore(u64, &pcb.hires_wake_tsc, 0, .release);
     return 0;
 }
-
-// === TLS 1.3 syscalls (107-110) ======================================
-//
-// Userspace wrappers around the kernel TlsConn pool. The kernel does
-// the full handshake (X25519, HKDF, AEAD record framing) + cert
-// verification + Mozilla NSS trust anchor lookup. Apps only push and
-// pull plaintext.
-

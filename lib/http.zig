@@ -12,7 +12,7 @@
 //
 // What's supported:
 //   - GET / POST / PUT / DELETE / HEAD
-//   - http:// and https:// (TLS routed through kernel TlsConn API)
+//   - http:// and https:// (TLS 1.3, lib/tls)
 //   - Content-Length AND chunked transfer-encoding bodies
 //   - Read-until-EOF body when the server omits both (HTTP/1.0 style)
 //   - 30x redirect chasing (up to MAX_REDIRECTS hops, absolute URLs only;
@@ -172,8 +172,8 @@ pub fn parseUrl(url: []const u8) Error!Url {
 
 // ---------------------------------------------------------------------
 // Transport: TCP for http, TLS for https. TCP is an fd post the
-// sockets-as-fds migration (2026-05-26); TLS is still a u8 slot from
-// the kernel TLS pool. Both fit in a u32 handle; is_tls picks the route.
+// sockets-as-fds migration (2026-05-26); TLS is a u8 slot of
+// lib/tls's pool. Both fit in a u32 handle; is_tls picks the route.
 
 const Conn = struct {
     is_tls: bool,
@@ -192,7 +192,7 @@ const Conn = struct {
 
     fn send(self: Conn, data: []const u8) Error!void {
         if (self.is_tls) {
-            // Kernel tlsSend caps payload at 16 KiB; chunk if needed.
+            // One record carries at most 16 KiB; chunk if needed.
             var off: usize = 0;
             while (off < data.len) {
                 const want = @min(data.len - off, 16 * 1024);

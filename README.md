@@ -13,7 +13,7 @@ Zig compiler, which builds the ZigOS kernel inside ZigOS. Boots on real
 hardware.
 
 The screenshot above is a real boot: a shell with `fastfetch`, `wx Moscow`
-(HTTPS + JSON over the kernel's TLS stack), the photo viewer (`stb_image`
+(HTTPS + JSON over the native TLS stack), the photo viewer (`stb_image`
 PNG decode), and the file manager — all userspace ELFs on top of a fresh
 kernel.
 
@@ -104,8 +104,8 @@ Boot mode 19 runs whichever of these checks the image carries.
   survives a suspend cycle.
 - **Networking:** TCP/IP, DHCP client, DNS, 127.0.0.0/8 loopback,
   sockets for native and Linux programs, `/proc/net/{info,sock,arp}`,
-  TLS 1.3 with 146 Mozilla NSS roots — outbound HTTPS from a userspace
-  app works, and the Telegram client speaks MTProto against a real
+  TLS 1.3 in a userspace library with 146 Mozilla NSS roots — outbound
+  HTTPS works, and the Telegram client speaks MTProto against a real
   account.
 - **Desktop and compositor:** window manager with a dock, a launcher
   and window snapping; only the regions that changed are repainted.
@@ -143,7 +143,7 @@ src/
   mm/       pmm vmm vma heap tlsf slab page_cache swap shm pmem
   fs/       vfs ext2 fat32 tarfs devfs procfs lproc gpt
   net/      tcp ip dhcp dns socket unix
-  crypto/   tls x509 asn1 random
+  crypto/   random
   acpi/     aml s3 ec sci
   bpf/      vm verifier jit
   virt/     kvm hyperv vmx
@@ -153,7 +153,7 @@ src/
   util/     typed addresses, lock-guarded data, state graphs, deadlines
   test/     boot-mode selftests and stress tasks
 app/        native userspace ELFs
-lib/        libc, app skeleton + widgets, http/json/html, venus + virgl wire encoders
+lib/        libc, app skeleton + widgets, tls, http/json/html, venus + virgl wire encoders
 linux-tests/ checks of the Linux layer: C tests, busybox, Alpine, Node.js
 uefi/       custom UEFI bootloader
 tools/      host-side test harnesses, lints, image helpers

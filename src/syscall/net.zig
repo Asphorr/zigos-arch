@@ -123,8 +123,7 @@ pub fn sysNetHttpGet(url_ptr: u32, url_len: u32, req_ptr: u32) u32 {
     // the check, the validate, AND the slice is a TOCTOU: a sibling thread that
     // grows buf_len between validateUserPtrWrite and buf[0..buf_len] would turn
     // a validated small buffer into an OOB kernel write. Capturing the pair here
-    // means we validate exactly the (buf_ptr, buf_len) we then use. sysTlsConnect
-    // copies its whole args struct for the same reason.
+    // means we validate exactly the (buf_ptr, buf_len) we then use.
     const buf_ptr = req.buf_ptr;
     const buf_len = req.buf_len;
     if (buf_len == 0 or buf_len > 1024 * 1024) return E_INVAL;
@@ -256,77 +255,4 @@ pub fn sysNetTcpAccept(listener_fd: u32) u32 {
         net.tcpClose(conn_slot);
         return E_NOMEM;
     };
-}
-
-const tls_conn = @import("../crypto/tls/conn.zig");
-
-/// On-wire layout of the tls_connect args struct (kernel & userspace
-/// agree). Packed into a single user pointer because syscalls have a
-/// 3-arg limit and we need ip + port + variable-length SNI.
-const TlsConnectArgs = extern struct {
-    ip: [4]u8,
-    port: u16,
-    _pad: u16,
-    sni_ptr: u32,
-    sni_len: u32,
-};
-
-/// tls_connect(args_ptr) — open a TLS 1.3 connection. Performs the
-/// TCP handshake, full TLS 1.3 handshake (X25519/ChaCha20-Poly1305),
-/// certificate validation against Mozilla NSS, and CertificateVerify
-/// check. Returns the kernel-side TLS slot id on success, or
-/// 0xFFFFFFFF on any failure. Blocks for the duration of the
-/// handshake (typically <2s on local network, longer on real
-/// internet).
-pub fn sysTlsConnect(args_ptr: u32) u32 {
-    if (!validateUserPtrAligned(args_ptr, @sizeOf(TlsConnectArgs), @alignOf(TlsConnectArgs))) return E_FAULT;
-    var args: TlsConnectArgs = undefined;
-    const args_src: [*]const u8 = @ptrFromInt(@as(usize, args_ptr));
-    @memcpy(@as([*]u8, @ptrCast(&args))[0..@sizeOf(TlsConnectArgs)], args_src[0..@sizeOf(TlsConnectArgs)]);
-
-    if (args.port == 0 or args.sni_len > 255) return E_INVAL;
-    if (!validateUserPtr(args.sni_ptr, args.sni_len)) return E_FAULT;
-
-    var sni_buf: [256]u8 = undefined;
-    const sni_src: [*]const u8 = @ptrFromInt(@as(usize, args.sni_ptr));
-    @memcpy(sni_buf[0..args.sni_len], sni_src[0..args.sni_len]);
-
-    const slot = tls_conn.tlsConnect(args.ip, args.port, sni_buf[0..args.sni_len], .{}) orelse return E_INVAL;
-    return @as(u32, slot);
-}
-
-/// tls_send(slot, buf, len) — encrypt `len` bytes as one TLS 1.3
-/// application_data record and send it. Returns bytes sent (= len on
-/// success), or 0xFFFFFFFF on failure.
-pub fn sysTlsSend(slot: u32, buf_ptr: u32, buf_len: u32) u32 {
-    if (slot > 255) return E_INVAL;
-    if (buf_len == 0) return 0;
-    if (buf_len > 16 * 1024) return E_INVAL;
-    if (!validateUserPtr(buf_ptr, buf_len)) return E_FAULT;
-    const buf: [*]const u8 = @ptrFromInt(@as(usize, buf_ptr));
-    const sent = tls_conn.tlsSend(@intCast(slot), buf[0..buf_len]);
-    if (sent < 0) return E_INVAL;
-    return @intCast(sent);
-}
-
-/// tls_recv(slot, buf, len) — drain up to `len` bytes of plaintext
-/// from the conn. Blocks until at least one record arrives or the
-/// peer closes. Returns bytes read (>0), 0 on graceful close, or
-/// 0xFFFFFFFF on error. Use tls_status (TODO) to disambiguate.
-pub fn sysTlsRecv(slot: u32, buf_ptr: u32, buf_len: u32) u32 {
-    if (slot > 255) return E_INVAL;
-    if (buf_len == 0) return 0;
-    if (!validateUserPtrWrite(buf_ptr, buf_len)) return E_FAULT;
-    const buf: [*]u8 = @ptrFromInt(@as(usize, buf_ptr));
-    const got = tls_conn.tlsRecv(@intCast(slot), buf[0..buf_len]);
-    if (got < 0) return E_INVAL;
-    return @intCast(got);
-}
-
-/// tls_close(slot) — send TLS close_notify alert, tear down TCP,
-/// release the slot. Idempotent.
-pub fn sysTlsClose(slot: u32) u32 {
-    if (slot > 255) return 0;
-    tls_conn.tlsClose(@intCast(slot));
-    return 0;
 }

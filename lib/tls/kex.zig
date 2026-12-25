@@ -13,7 +13,7 @@
 // simply fail — so the baby browser silently couldn't reach them.
 
 const std = @import("std");
-const random = @import("../random.zig");
+const libc = @import("../libc.zig");
 
 const P256 = std.crypto.ecc.P256;
 
@@ -30,7 +30,7 @@ pub const P256KeyPair = struct {
 ///
 /// std.crypto's `P256.scalar.random()` pulls from `std.crypto.random`
 /// (OS getrandom), which is unavailable in our freestanding build — so we
-/// rejection-sample a canonical scalar in [1, n-1] from `random.fillRandom`
+/// rejection-sample a canonical scalar in [1, n-1] from `libc.getRandom`
 /// instead. P-256's order n is just under 2^256, so a uniformly random
 /// 32-byte value lands >= n only ~2^-32 of the time; the loop is a
 /// formality that also rejects the (astronomically unlikely) zero scalar.
@@ -38,7 +38,7 @@ pub fn genP256() ?P256KeyPair {
     var sk: [32]u8 = undefined;
     var tries: u8 = 0;
     while (tries < 16) : (tries += 1) {
-        if (!random.fillRandom(&sk)) return null;
+        if (!libc.getRandom(&sk)) return null;
         P256.scalar.rejectNonCanonical(sk, .big) catch continue; // reject s >= n
         if (isZero(&sk)) continue;
         const point = P256.basePoint.mul(sk, .big) catch continue;
