@@ -628,7 +628,26 @@ pub fn killTask(slot: u8, signo: u32, info: Info) bool {
 /// A bit for `signo` was just set where task `target` will find it: what a
 /// stopped or sleeping target needs to see it.
 fn afterPost(pcb: *process.PCB, target: u8, signo: u32) void {
-    // The pending bit is set FIRST. Besides the wake handshake (see wake() below),
+    // Make sure parked — or PARKING — processes notice. The old conditional
+    // (`if .sleeping or wait_kind != .none`) raced with a target between its
+    // caller-side condition check and blockOn's setWait/setState: we observed
+    // .running + wait_kind==.none, skipped the wake, and the target parked
+    // having missed the signal. For waits with no second waker (sigsuspend,
+    // pause: wake_tick=maxInt) that's park-forever — wakeExpired only logs
+    // [wake-skip], it never re-delivers. Unconditional wake() closes it:
+    // wake_pending is latched even for .running targets, and every
+    // blockOn-family parker re-checks wake_pending after its setState
+    // (Dekker: the seq_cst OR above + wake's store vs the parker's setState).
+    // State-wise wake() is still a no-op for .running/.ready, and a stale
+    // latched wake_pending costs one spurious early-return at the target's
+    // next blockOn — which re-checks its condition by contract.
+    //
+    // Before the continue below, not after it: a target that has been let go
+    // may be back in the wait it was stopped in by the time a later wake()
+    // comes, and FUTEX_WAIT would return with nobody having woken it.
+    process.wake(target);
+
+    // The pending bit was set FIRST. Besides the wake handshake (see wake() above),
     // this ordering is load-bearing for job control: it is the SEND-side write
     // of a seq_cst store-load (Dekker) handshake with stopForJobControl. A
     // target mid-delivering a SIGSTOP on another CPU stores job_stopped=true and
@@ -666,21 +685,6 @@ fn afterPost(pcb: *process.PCB, target: u8, signo: u32) void {
             if (resumeFromStop(pcb)) process.kickReschedule(target);
         }
     }
-
-    // Make sure parked — or PARKING — processes notice. The old conditional
-    // (`if .sleeping or wait_kind != .none`) raced with a target between its
-    // caller-side condition check and blockOn's setWait/setState: we observed
-    // .running + wait_kind==.none, skipped the wake, and the target parked
-    // having missed the signal. For waits with no second waker (sigsuspend,
-    // pause: wake_tick=maxInt) that's park-forever — wakeExpired only logs
-    // [wake-skip], it never re-delivers. Unconditional wake() closes it:
-    // wake_pending is latched even for .running targets, and every
-    // blockOn-family parker re-checks wake_pending after its setState
-    // (Dekker: the seq_cst OR above + wake's store vs the parker's setState).
-    // State-wise wake() is still a no-op for .running/.ready, and a stale
-    // latched wake_pending costs one spurious early-return at the target's
-    // next blockOn — which re-checks its condition by contract.
-    process.wake(target);
 }
 
 /// The signals pending for `pcb` — its own and, for a Linux task, its
