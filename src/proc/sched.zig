@@ -1069,7 +1069,8 @@ fn transition(pid: usize, from: ?State, new_state: State, ra: usize) bool {
     // A queued task never keeps a wait: the pickers skip one that has it.
     // Those who claim one (futex, deadlines) have ended it before.
     if (from_sleep and is_ready) {
-        pcb.futex_cut = inFutexWait(pcb);
+        // A claim, not a look: a FUTEX_WAKE may be claiming this very wait.
+        pcb.futex_cut = claimFutexWait(pcb);
         clearWait(pcb);
     }
     if (!was_ready and is_ready) {
