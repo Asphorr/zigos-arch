@@ -4,6 +4,7 @@
 // the launcher, which take the pointer while they are open.
 
 const std = @import("std");
+const logfmt = @import("../../util/logfmt.zig");
 const gfx = @import("../gfx.zig");
 const mouse = @import("../../driver.zig").mouse;
 const process = @import("../../proc/process.zig");
@@ -209,7 +210,7 @@ pub fn runLauncherResult(res: launcher.Result) void {
         .app => |i| launchShortcut(i),
         .command => |name| {
             var path: [32]u8 = undefined;
-            const p = std.fmt.bufPrint(&path, "/bin/{s}.elf", .{name}) catch return;
+            const p = logfmt.bufPrint(&path, "/bin/{s}.elf", .{name}) catch return;
             launchPath(p);
         },
     }

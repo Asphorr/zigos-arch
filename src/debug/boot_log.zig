@@ -13,6 +13,7 @@
 // into the phase row's status and last-detail.
 
 const std = @import("std");
+const logfmt = @import("../util/logfmt.zig");
 const serial = @import("serial.zig");
 const boot_screen = @import("../ui/boot_screen.zig");
 const apic = @import("../irq/apic.zig");
@@ -45,7 +46,7 @@ var current_phase_detail: [32]u8 = undefined;
 var current_phase_detail_len: u8 = 0;
 
 inline fn captureDetail(comptime fmt: []const u8, args: anytype) void {
-    if (std.fmt.bufPrint(&current_phase_detail, fmt, args)) |out| {
+    if (logfmt.bufPrint(&current_phase_detail, fmt, args)) |out| {
         current_phase_detail_len = @intCast(out.len);
     } else |_| {
         current_phase_detail_len = 0;

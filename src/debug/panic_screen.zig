@@ -16,6 +16,7 @@
 // user-visible screen.
 
 const std = @import("std");
+const logfmt = @import("../util/logfmt.zig");
 const vga = @import("../driver.zig").vga;
 const gfx = @import("../ui/gfx.zig");
 const aa_font = @import("../ui/aa_font.zig");
@@ -204,9 +205,9 @@ fn badgeName(int_no: u64) []const u8 {
 fn formatRip(buf: []u8, crash_rip: ?u64) []const u8 {
     const rip = crash_rip orelse return "(unknown)";
     if (symbols.resolveKernel(rip)) |r| {
-        return std.fmt.bufPrint(buf, "{s}+0x{X}  (0x{X:0>16})", .{ r.name, r.offset, rip }) catch "(fmt)";
+        return logfmt.bufPrint(buf, "{s}+0x{X}  (0x{X:0>16})", .{ r.name, r.offset, rip }) catch "(fmt)";
     }
-    return std.fmt.bufPrint(buf, "0x{X:0>16}", .{rip}) catch "(fmt)";
+    return logfmt.bufPrint(buf, "0x{X:0>16}", .{rip}) catch "(fmt)";
 }
 
 fn formatCr2(buf: []u8, cr2: u64) []const u8 {
@@ -220,14 +221,14 @@ fn formatCr2(buf: []u8, cr2: u64) []const u8 {
         "user range"
     else
         "kernel range";
-    return std.fmt.bufPrint(buf, "0x{X:0>16}  ({s})", .{ cr2, decode }) catch "(fmt)";
+    return logfmt.bufPrint(buf, "0x{X:0>16}  ({s})", .{ cr2, decode }) catch "(fmt)";
 }
 
 fn formatMeta(buf: []u8, cpu_id_opt: ?u32) []const u8 {
     const apic = @import("../irq/apic.zig");
     const cid = cpu_id_opt orelse @as(u32, @intCast(apic.getLapicId()));
     const build_id = @import("build_options").build_id;
-    return std.fmt.bufPrint(buf, "cpu{d}    Build: 0x{X:0>16}", .{ cid, build_id }) catch "(fmt)";
+    return logfmt.bufPrint(buf, "cpu{d}    Build: 0x{X:0>16}", .{ cid, build_id }) catch "(fmt)";
 }
 
 fn classifierHint(buf: []u8, info: PanicInfo) []const u8 {
@@ -239,7 +240,7 @@ fn classifierHint(buf: []u8, info: PanicInfo) []const u8 {
         h[prefix.len..]
     else
         h;
-    return std.fmt.bufPrint(buf, "{s}", .{body}) catch body;
+    return logfmt.bufPrint(buf, "{s}", .{body}) catch body;
 }
 
 fn whatToDo(int_no: u64) []const []const u8 {

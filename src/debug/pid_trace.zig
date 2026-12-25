@@ -19,6 +19,7 @@
 // per cpu).
 
 const std = @import("std");
+const logfmt = @import("../util/logfmt.zig");
 const smp = @import("../cpu/smp.zig");
 const config = @import("../config.zig");
 const process = @import("../proc/process.zig");
@@ -120,7 +121,7 @@ inline fn isIdle(p: ?usize) bool {
 fn fmtPid(buf: []u8, p: u8) []const u8 {
     if (p == 0xFF) return "null";
     if (p == 0xFE) return "OOB";
-    return std.fmt.bufPrint(buf, "{d}", .{p}) catch "?";
+    return logfmt.bufPrint(buf, "{d}", .{p}) catch "?";
 }
 
 /// Dump every CPU's pid-transition ring oldest-first. Output is

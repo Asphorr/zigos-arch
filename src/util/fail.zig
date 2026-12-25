@@ -16,6 +16,7 @@
 //! the half a StackTrace can't: the formatted detail.
 
 const std = @import("std");
+const logfmt = @import("logfmt.zig");
 
 // Core deps.
 const perf = @import("../debug/perf.zig");
@@ -98,7 +99,7 @@ fn record(e: anyerror, comptime fmt: []const u8, args: anytype) void {
     // onto stale bytes from the record 32 entries ago and print a
     // confident, WRONG reading.
     @memset(&slot.msg, 0);
-    if (std.fmt.bufPrint(&slot.msg, fmt, args)) |written| {
+    if (logfmt.bufPrint(&slot.msg, fmt, args)) |written| {
         slot.msg_len = @intCast(written.len);
     } else |_| {
         slot.msg_len = @intCast(std.mem.indexOfScalar(u8, &slot.msg, 0) orelse MSG_BYTES);

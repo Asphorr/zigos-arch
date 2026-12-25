@@ -10,6 +10,7 @@
 //! Verdict line: "[linuxtest] PASS" or "[linuxtest] FAIL".
 
 const std = @import("std");
+const logfmt = @import("../util/logfmt.zig");
 const process = @import("../proc/process.zig");
 const elf_loader = @import("../proc/elf_loader.zig");
 const vfs = @import("../fs/vfs.zig");
@@ -231,7 +232,7 @@ fn runOnce(c: Case) Outcome {
     const raw = if (c.args.len == 0)
         c.path
     else
-        std.fmt.bufPrint(&raw_buf, "{s} {s}", .{ c.path, c.args }) catch return .spawn_failed;
+        logfmt.bufPrint(&raw_buf, "{s} {s}", .{ c.path, c.args }) catch return .spawn_failed;
     const launch = elf_loader.LaunchInfo{
         .name = progName(c.path),
         .raw = raw,

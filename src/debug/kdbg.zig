@@ -21,6 +21,7 @@
 //     crashing PID.)
 
 const std = @import("std");
+const logfmt = @import("../util/logfmt.zig");
 const serial = @import("serial.zig");
 const symbols = @import("symbols.zig");
 const addrinfo = @import("addrinfo.zig");
@@ -1493,21 +1494,21 @@ pub fn crashSummary(opts: AutopsyOpts) void {
     if (opts.crash_rip) |rip| {
         if (looksLikeKernelText(rip)) {
             if (symbols.resolveKernel(rip)) |r| {
-                rip_sym_slice = std.fmt.bufPrint(&rip_sym_buf, "{s}+0x{X}", .{ r.name, r.offset }) catch "(fmt-fail)";
+                rip_sym_slice = logfmt.bufPrint(&rip_sym_buf, "{s}+0x{X}", .{ r.name, r.offset }) catch "(fmt-fail)";
             } else if (symbols.resolveKernelNearest(rip)) |r| {
                 // Bound by 16 KB — anything farther is more likely a wild RIP
                 // than a real "near sysFoo" hit, and a misleading annotation
                 // is worse than a bare hex address.
                 if (r.offset < 0x4000) {
-                    rip_sym_slice = std.fmt.bufPrint(&rip_sym_buf, "(near {s}+0x{X})", .{ r.name, r.offset }) catch "(fmt-fail)";
+                    rip_sym_slice = logfmt.bufPrint(&rip_sym_buf, "(near {s}+0x{X})", .{ r.name, r.offset }) catch "(fmt-fail)";
                 } else {
-                    rip_sym_slice = std.fmt.bufPrint(&rip_sym_buf, "0x{X:0>16}", .{rip}) catch "(fmt-fail)";
+                    rip_sym_slice = logfmt.bufPrint(&rip_sym_buf, "0x{X:0>16}", .{rip}) catch "(fmt-fail)";
                 }
             } else {
-                rip_sym_slice = std.fmt.bufPrint(&rip_sym_buf, "0x{X:0>16}", .{rip}) catch "(fmt-fail)";
+                rip_sym_slice = logfmt.bufPrint(&rip_sym_buf, "0x{X:0>16}", .{rip}) catch "(fmt-fail)";
             }
         } else {
-            rip_sym_slice = std.fmt.bufPrint(&rip_sym_buf, "wild=0x{X:0>16}", .{rip}) catch "(fmt-fail)";
+            rip_sym_slice = logfmt.bufPrint(&rip_sym_buf, "wild=0x{X:0>16}", .{rip}) catch "(fmt-fail)";
         }
         serial.print("[kdbg] RIP:      {s}\n", .{rip_sym_slice});
         // DWARF source-line annotation. Cheap binary search; harmless if

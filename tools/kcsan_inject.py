@@ -43,6 +43,7 @@ DENYLIST: set[str] = {
     "watch.zig",
     "kernel_builtins.zig",
     "serial.zig",
+    "logfmt.zig",
     "disasm.zig",
     "gdb_stub.zig",
     "lbr.zig",

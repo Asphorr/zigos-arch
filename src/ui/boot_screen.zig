@@ -21,6 +21,7 @@
 //      before its own virtio-gpu setup; restores vga.redirect_fn.
 
 const std = @import("std");
+const logfmt = @import("../util/logfmt.zig");
 const vga = @import("../driver.zig").vga;
 const gfx = @import("gfx.zig");
 const apic = @import("../irq/apic.zig");
@@ -424,7 +425,7 @@ fn drawPhaseRowGfx(layout: GfxLayout, idx: usize) void {
 
     if (row.ms > 0) {
         var buf: [16]u8 = undefined;
-        if (std.fmt.bufPrint(&buf, "{d:>5} ms", .{row.ms})) |ms_str| {
+        if (logfmt.bufPrint(&buf, "{d:>5} ms", .{row.ms})) |ms_str| {
             gfx.drawString(layout.ms_x, r + 3, ms_str, FG_TIMING, 0);
         } else |_| {}
     }
@@ -454,7 +455,7 @@ fn drawKlogRingGfx(layout: GfxLayout) void {
 fn drawElapsedGfx(layout: GfxLayout) void {
     const elapsed_ms = apic.tscToMs(apic.readTsc() -% boot_start_tsc);
     var buf: [32]u8 = undefined;
-    if (std.fmt.bufPrint(&buf, "boot {d}.{d:0>3}s", .{ elapsed_ms / 1000, elapsed_ms % 1000 })) |s| {
+    if (logfmt.bufPrint(&buf, "boot {d}.{d:0>3}s", .{ elapsed_ms / 1000, elapsed_ms % 1000 })) |s| {
         // Right-aligned in upper-right corner.
         const x: i32 = @as(i32, @intCast(layout.sw)) - @as(i32, @intCast(s.len)) * 9 - 24;
         // Wipe behind it first.
@@ -561,7 +562,7 @@ fn drawPhaseRowVga(idx: usize) void {
     }
     if (row.ms > 0) {
         var buf: [12]u8 = undefined;
-        if (std.fmt.bufPrint(&buf, "{d:>4} ms", .{row.ms})) |ms_str| {
+        if (logfmt.bufPrint(&buf, "{d:>4} ms", .{row.ms})) |ms_str| {
             writeAt(r, 80 - ms_str.len - 1, ms_str, .DarkGray, .Black);
         } else |_| {}
     }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const logfmt = @import("../util/logfmt.zig");
 const vga = @import("../driver.zig").vga;
 const nic = @import("../driver.zig").nic;
 const debug = @import("../debug/debug.zig");
@@ -3082,7 +3083,7 @@ fn maskPrefixLen(mask: [4]u8) u8 {
 }
 
 fn fmtBuf(buf: []u8, pos: *usize, comptime f: []const u8, args: anytype) void {
-    const out = std.fmt.bufPrint(buf[pos.*..], f, args) catch return;
+    const out = logfmt.bufPrint(buf[pos.*..], f, args) catch return;
     pos.* += out.len;
 }
 

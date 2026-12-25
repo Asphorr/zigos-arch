@@ -16,6 +16,7 @@
 //! the trampoline's, or the loader's and the boot entry's.
 
 const std = @import("std");
+const logfmt = @import("../util/logfmt.zig");
 const serial = @import("../debug/serial.zig");
 const apic = @import("../irq/apic.zig");
 const s3 = @import("../acpi/s3.zig");
@@ -108,7 +109,7 @@ fn run(comptime step: Step, path: Path) void {
             syscall_entry.verifyMsrs(switch (path) {
                 .bsp_boot => "BSP",
                 .bsp_resume => "S3-BSP",
-                .ap_boot, .ap_resume => std.fmt.bufPrint(&buf, "AP{d}", .{smp.myCpu().cpu_id}) catch "AP?",
+                .ap_boot, .ap_resume => logfmt.bufPrint(&buf, "AP{d}", .{smp.myCpu().cpu_id}) catch "AP?",
             });
         },
         .branch_record => lbr.enable(),

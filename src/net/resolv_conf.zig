@@ -3,6 +3,7 @@
 //! lease, as udhcpc's script does; a file that isn't ours is left alone.
 
 const std = @import("std");
+const logfmt = @import("../util/logfmt.zig");
 const ext2 = @import("../fs/ext2/ext2.zig");
 const debug = @import("../debug/debug.zig");
 
@@ -13,7 +14,7 @@ const MARK = "# zigos: from the DHCP lease\n";
 pub fn publish(dns: [4]u8) void {
     if (!ext2.isInitialized() or std.mem.eql(u8, &dns, &.{ 0, 0, 0, 0 })) return;
     var text_buf: [96]u8 = undefined;
-    const text = std.fmt.bufPrint(&text_buf, MARK ++ "nameserver {d}.{d}.{d}.{d}\n", .{ dns[0], dns[1], dns[2], dns[3] }) catch return;
+    const text = logfmt.bufPrint(&text_buf, MARK ++ "nameserver {d}.{d}.{d}.{d}\n", .{ dns[0], dns[1], dns[2], dns[3] }) catch return;
     var h = if (ext2.openFile(PATH)) |old| blk: {
         if (!ours(old)) return;
         if (!ext2.truncate(old.inum)) return;

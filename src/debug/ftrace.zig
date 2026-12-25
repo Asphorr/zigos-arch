@@ -4,6 +4,7 @@
 //! two stores, safe from any context.
 
 const std = @import("std");
+const logfmt = @import("../util/logfmt.zig");
 const perf = @import("perf.zig");
 const apic = @import("../irq/apic.zig");
 const debug = @import("debug.zig");
@@ -73,9 +74,9 @@ pub fn dump(count: u32) void {
         const letter: u8 = @truncate(snap_infos[k]);
         const arg = snap_infos[k] >> 8;
         const piece = (if (arg != 0)
-            std.fmt.bufPrint(line[len..], " {d}{c}{d}", .{ us, letter, arg })
+            logfmt.bufPrint(line[len..], " {d}{c}{d}", .{ us, letter, arg })
         else
-            std.fmt.bufPrint(line[len..], " {d}{c}", .{ us, letter })) catch break;
+            logfmt.bufPrint(line[len..], " {d}{c}", .{ us, letter })) catch break;
         len += piece.len;
         if (len > line.len - 40 or k == n - 1) {
             debug.klog("[ftrace]{s}\n", .{line[0..len]});

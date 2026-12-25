@@ -21,6 +21,7 @@
 // uses page-mask + magic check, never walks unmapped memory).
 
 const std = @import("std");
+const logfmt = @import("../util/logfmt.zig");
 const memmap = @import("../mm/memmap.zig");
 const symbols = @import("symbols.zig");
 const heap = @import("../mm/heap.zig");
@@ -37,38 +38,38 @@ pub fn describe(addr: usize) []const u8 {
 }
 
 fn render(addr: usize) ![]const u8 {
-    if (addr == 0) return std.fmt.bufPrint(&buf, "null", .{});
+    if (addr == 0) return logfmt.bufPrint(&buf, "null", .{});
 
     // 1. Kernel image — top 2 GB of canonical address space (KERNEL_VIRT_BASE
     // is HIGHER than PHYSMAP_BASE numerically, so it must come first; checking
     // physmap before this would mis-claim kernel-image addresses).
     if (addr >= memmap.KERNEL_VIRT_BASE) {
         if (symbols.resolveKernel(addr)) |r| {
-            return std.fmt.bufPrint(&buf, "kernel:{s}+0x{x}", .{ r.name, r.offset });
+            return logfmt.bufPrint(&buf, "kernel:{s}+0x{x}", .{ r.name, r.offset });
         }
-        return std.fmt.bufPrint(&buf, "kernel-image @0x{x}", .{addr});
+        return logfmt.bufPrint(&buf, "kernel-image @0x{x}", .{addr});
     }
 
     // 2. Physmap window — kernel's view of any phys frame.
     if (addr >= memmap.PHYSMAP_BASE and addr < memmap.PHYSMAP_BASE + memmap.PHYSMAP_SIZE) {
         const phys = addr - memmap.PHYSMAP_BASE;
         if (heap.poolForDiag(addr)) |p| {
-            return std.fmt.bufPrint(&buf, "heap pool 0x{x}[+0x{x}/0x{x}] phys=0x{x}", .{
+            return logfmt.bufPrint(&buf, "heap pool 0x{x}[+0x{x}/0x{x}] phys=0x{x}", .{
                 p.start, addr - p.start, p.size, phys,
             });
         }
         if (slab.querySlabAddr(addr)) |info| {
             if (info.is_header) {
-                return std.fmt.bufPrint(&buf, "slab '{s}' header phys=0x{x}", .{ info.cache_name, phys });
+                return logfmt.bufPrint(&buf, "slab '{s}' header phys=0x{x}", .{ info.cache_name, phys });
             }
-            return std.fmt.bufPrint(&buf, "slab '{s}' obj#{d}/+0x{x} phys=0x{x}", .{
+            return logfmt.bufPrint(&buf, "slab '{s}' obj#{d}/+0x{x} phys=0x{x}", .{
                 info.cache_name, info.obj_index, info.obj_byte_off, phys,
             });
         }
         if (kasan.isShadowAddr(addr)) {
-            return std.fmt.bufPrint(&buf, "kasan-shadow phys=0x{x}", .{phys});
+            return logfmt.bufPrint(&buf, "kasan-shadow phys=0x{x}", .{phys});
         }
-        return std.fmt.bufPrint(&buf, "physmap phys=0x{x}", .{phys});
+        return logfmt.bufPrint(&buf, "physmap phys=0x{x}", .{phys});
     }
 
     // 3. Kstack — walk expected_kstack_tops[] for any pid that owns this VA.
@@ -77,7 +78,7 @@ fn render(addr: usize) ![]const u8 {
         if (top == 0) continue;
         const lo = top - config.KSTACK_SIZE;
         if (addr >= lo and addr < top) {
-            return std.fmt.bufPrint(&buf, "kstack pid={d} '{s}' top-0x{x}", .{
+            return logfmt.bufPrint(&buf, "kstack pid={d} '{s}' top-0x{x}", .{
                 pid, procName(@intCast(pid)), top - addr,
             });
         }
@@ -90,22 +91,22 @@ fn render(addr: usize) ![]const u8 {
     const USER_TEXT_HI: usize = memmap.USER_VA_FLOOR + 0x200000;
     if (addr >= memmap.USER_VA_FLOOR and addr < memmap.USER_SPACE_END) {
         if (addr < USER_TEXT_HI) {
-            return std.fmt.bufPrint(&buf, "user-text @0x{x}", .{addr});
+            return logfmt.bufPrint(&buf, "user-text @0x{x}", .{addr});
         }
-        return std.fmt.bufPrint(&buf, "user-va @0x{x}", .{addr});
+        return logfmt.bufPrint(&buf, "user-va @0x{x}", .{addr});
     }
     if (addr >= memmap.USER_SPACE_START and addr < memmap.USER_VA_FLOOR) {
-        return std.fmt.bufPrint(&buf, "user-stack-reserve @0x{x}", .{addr});
+        return logfmt.bufPrint(&buf, "user-stack-reserve @0x{x}", .{addr});
     }
 
     // 5. Physical memory the kernel holds (memmap.zig), as a low address.
     for (memmap.held()) |h| {
         if (h.range.contains(addr)) {
-            return std.fmt.bufPrint(&buf, "{s} +0x{x}", .{ h.name, addr - h.range.base });
+            return logfmt.bufPrint(&buf, "{s} +0x{x}", .{ h.name, addr - h.range.base });
         }
     }
 
-    return std.fmt.bufPrint(&buf, "unmapped/unknown 0x{x}", .{addr});
+    return logfmt.bufPrint(&buf, "unmapped/unknown 0x{x}", .{addr});
 }
 
 fn procName(pid: u8) []const u8 {

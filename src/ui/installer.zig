@@ -24,6 +24,7 @@
 // Run: zig build -Dboot-mode=17 && ./run-installer.sh
 
 const std = @import("std");
+const logfmt = @import("../util/logfmt.zig");
 
 const gfx = @import("gfx.zig");
 const aa = @import("aa_font.zig");
@@ -266,7 +267,7 @@ fn logLine(comptime f: []const u8, args: anytype) void {
     const slot = log_total % LOG_LINES;
     // Truncating is fine and deliberate — this is a display buffer, and a
     // too-long line is a formatting bug, not a reason to lose the message.
-    const written = std.fmt.bufPrint(&log_buf[slot], f, args) catch blk: {
+    const written = logfmt.bufPrint(&log_buf[slot], f, args) catch blk: {
         const tail = "...";
         @memcpy(log_buf[slot][LOG_COLS - tail.len ..], tail);
         break :blk log_buf[slot][0..LOG_COLS];
@@ -295,7 +296,7 @@ fn logVisible(i: usize) ?[]const u8 {
 var fmt_buf: [160]u8 = undefined;
 
 fn fmt(comptime f: []const u8, args: anytype) []const u8 {
-    return std.fmt.bufPrint(&fmt_buf, f, args) catch fmt_buf[0..0];
+    return logfmt.bufPrint(&fmt_buf, f, args) catch fmt_buf[0..0];
 }
 
 fn text(x: i32, y: i32, s: []const u8, color: u32) void {

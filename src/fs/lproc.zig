@@ -5,6 +5,7 @@
 //! snapshot, as a seq_file's do. Native programs keep procfs.zig.
 
 const std = @import("std");
+const logfmt = @import("../util/logfmt.zig");
 const process = @import("../proc/process.zig");
 const pid_nr = @import("../proc/pid_nr.zig");
 const signals = @import("../proc/signals.zig");
@@ -326,11 +327,11 @@ pub fn linkTarget(n: Node, out: *[256]u8) ?[]const u8 {
     switch (n.kind) {
         .self_link => {
             const pcb = process.currentPCB() orelse return null;
-            return std.fmt.bufPrint(out, "{d}", .{process.leader(pcb).pid_nr}) catch null;
+            return logfmt.bufPrint(out, "{d}", .{process.leader(pcb).pid_nr}) catch null;
         },
         .thread_self_link => {
             const pcb = process.currentPCB() orelse return null;
-            return std.fmt.bufPrint(out, "{d}/task/{d}", .{ process.leader(pcb).pid_nr, pcb.pid_nr }) catch null;
+            return logfmt.bufPrint(out, "{d}/task/{d}", .{ process.leader(pcb).pid_nr, pcb.pid_nr }) catch null;
         },
         .mounts_link => return copyOut(out, "self/mounts"),
         .root_link => return copyOut(out, "/"),
@@ -385,13 +386,13 @@ fn fileOf(n: Node, fd: u32) ?*file.File {
 pub fn fileName(f: *file.File, out: *[256]u8) ?[]const u8 {
     return switch (f.kind) {
         .ext2 => ext2Name(f, out),
-        .pipe => std.fmt.bufPrint(out, "pipe:[{d}]", .{f.pipe_id}) catch null,
-        .socket, .tcp_sock, .tcp_listener => std.fmt.bufPrint(out, "socket:[{d}]", .{@intFromPtr(f) & 0xFFFFFF}) catch null,
+        .pipe => logfmt.bufPrint(out, "pipe:[{d}]", .{f.pipe_id}) catch null,
+        .socket, .tcp_sock, .tcp_listener => logfmt.bufPrint(out, "socket:[{d}]", .{@intFromPtr(f) & 0xFFFFFF}) catch null,
         .epoll => copyOut(out, "anon_inode:[eventpoll]"),
         .eventfd => copyOut(out, "anon_inode:[eventfd]"),
         .console => copyOut(out, "/dev/console"),
-        .tty => if (pty.number(f)) |_| copyOut(out, "/dev/ptmx") else if (ptsOf(f.tty)) |p| std.fmt.bufPrint(out, "/dev/pts/{d}", .{p}) catch null else copyOut(out, "/dev/tty"),
-        .devfs => std.fmt.bufPrint(out, "/dev/{s}", .{devfs.nameOf(f.inode) orelse "null"}) catch null,
+        .tty => if (pty.number(f)) |_| copyOut(out, "/dev/ptmx") else if (ptsOf(f.tty)) |p| logfmt.bufPrint(out, "/dev/pts/{d}", .{p}) catch null else copyOut(out, "/dev/tty"),
+        .devfs => logfmt.bufPrint(out, "/dev/{s}", .{devfs.nameOf(f.inode) orelse "null"}) catch null,
         .lproc => if (openOf(f)) |o| pathOf(o.node, out) else null,
         .procfs => copyOut(out, "/proc"),
         .fat32 => copyOut(out, "/fat"),
@@ -407,9 +408,9 @@ fn ext2Name(f: *file.File, out: *[256]u8) ?[]const u8 {
         if (ext2.pathIn(f.dir_inode, f.inode, out)) |p| return p;
         var was: [256]u8 = undefined;
         const old = noted(f.inode, &was) orelse "/";
-        return std.fmt.bufPrint(out, "{s} (deleted)", .{old}) catch null;
+        return logfmt.bufPrint(out, "{s} (deleted)", .{old}) catch null;
     }
-    return nameOf(f.inode, out) orelse std.fmt.bufPrint(out, "/ (inode {d})", .{f.inode}) catch null;
+    return nameOf(f.inode, out) orelse logfmt.bufPrint(out, "/ (inode {d})", .{f.inode}) catch null;
 }
 
 /// The pts number of terminal `id`, if it is a pty's.
@@ -441,13 +442,13 @@ fn homeOf(n: Node) ?struct { dir: Node, name: []const u8 } {
 pub fn pathOf(n: Node, out: *[256]u8) ?[]const u8 {
     return switch (n.kind) {
         .root => copyOut(out, "/proc"),
-        .pid_dir => std.fmt.bufPrint(out, "/proc/{d}", .{n.pid}) catch null,
-        .task_dir => std.fmt.bufPrint(out, "/proc/{d}/task", .{n.tgid}) catch null,
-        .tid_dir => std.fmt.bufPrint(out, "/proc/{d}/task/{d}", .{ n.tgid, n.pid }) catch null,
+        .pid_dir => logfmt.bufPrint(out, "/proc/{d}", .{n.pid}) catch null,
+        .task_dir => logfmt.bufPrint(out, "/proc/{d}/task", .{n.tgid}) catch null,
+        .tid_dir => logfmt.bufPrint(out, "/proc/{d}/task/{d}", .{ n.tgid, n.pid }) catch null,
         .fd_dir => if (n.in_task)
-            std.fmt.bufPrint(out, "/proc/{d}/task/{d}/fd", .{ n.tgid, n.pid }) catch null
+            logfmt.bufPrint(out, "/proc/{d}/task/{d}/fd", .{ n.tgid, n.pid }) catch null
         else
-            std.fmt.bufPrint(out, "/proc/{d}/fd", .{n.pid}) catch null,
+            logfmt.bufPrint(out, "/proc/{d}/fd", .{n.pid}) catch null,
         .sys => copyOut(out, "/proc/sys"),
         .sys_kernel => copyOut(out, "/proc/sys/kernel"),
         .sys_kernel_random => copyOut(out, "/proc/sys/kernel/random"),
@@ -460,7 +461,7 @@ pub fn pathOf(n: Node, out: *[256]u8) ?[]const u8 {
             const home = homeOf(n) orelse return copyOut(out, "/proc");
             var dir_buf: [256]u8 = undefined;
             const dir = pathOf(home.dir, &dir_buf) orelse return null;
-            return std.fmt.bufPrint(out, "{s}/{s}", .{ dir, home.name }) catch null;
+            return logfmt.bufPrint(out, "{s}/{s}", .{ dir, home.name }) catch null;
         },
     };
 }
@@ -560,14 +561,14 @@ pub fn entryAt(dir: Node, pos: u64, name_buf: *[16]u8) ?Dent {
             const lead_slot = p.tgid;
             if (dir.kind == .root and lead_slot != k) continue;
             if (dir.kind == .task_dir and process.procs[lead_slot].pid_nr != dir.tgid) continue;
-            const name = std.fmt.bufPrint(name_buf, "{d}", .{p.pid_nr}) catch return null;
+            const name = logfmt.bufPrint(name_buf, "{d}", .{p.pid_nr}) catch return null;
             const kind: Kind = if (dir.kind == .root) .pid_dir else .tid_dir;
             return .{ .name = name, .ino = inoOf(.{ .kind = kind, .pid = p.pid_nr }), .dtype = DT_DIR, .next = 2 + fixed.len + k + 1 };
         },
         .fd_dir => while (k < config.MAX_FDS) : (k += 1) {
             const f = fileOf(dir, @intCast(k)) orelse continue;
             file.put(f);
-            const name = std.fmt.bufPrint(name_buf, "{d}", .{k}) catch return null;
+            const name = logfmt.bufPrint(name_buf, "{d}", .{k}) catch return null;
             const n = Node{ .kind = .fd_link, .pid = dir.pid, .tgid = dir.tgid, .fd = @intCast(k), .in_task = dir.in_task };
             return .{ .name = name, .ino = inoOf(n), .dtype = DT_LNK, .next = 2 + fixed.len + k + 1 };
         },
@@ -695,7 +696,7 @@ const Out = struct {
     len: usize = 0,
 
     fn print(o: *Out, comptime f: []const u8, args: anytype) void {
-        const s = std.fmt.bufPrint(o.buf[o.len..], f, args) catch {
+        const s = logfmt.bufPrint(o.buf[o.len..], f, args) catch {
             o.len = o.buf.len;
             return;
         };

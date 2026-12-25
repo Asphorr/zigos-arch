@@ -27,6 +27,7 @@
 // §20.2.5 (named objects), §20.3 (opcode encoding).
 
 const std = @import("std");
+const logfmt = @import("../util/logfmt.zig");
 const acpi = @import("acpi.zig");
 const debug = @import("../debug/debug.zig");
 const io = @import("../io.zig"); // SystemIO field access (B2c)
@@ -6632,7 +6633,7 @@ pub fn drainNotifyReevals() u32 {
 /// truncation). Local to the /proc/acpi renderer.
 fn pfmt(buf: []u8, off: usize, comptime f: []const u8, args: anytype) usize {
     if (off >= buf.len) return 0;
-    const out = std.fmt.bufPrint(buf[off..], f, args) catch return 0;
+    const out = logfmt.bufPrint(buf[off..], f, args) catch return 0;
     return out.len;
 }
 

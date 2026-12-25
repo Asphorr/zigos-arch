@@ -21,6 +21,7 @@
 // and adding a render function in `read`.
 
 const std = @import("std");
+const logfmt = @import("../util/logfmt.zig");
 const process = @import("../proc/process.zig");
 const pid_nr = @import("../proc/pid_nr.zig");
 const session = @import("../proc/session.zig");
@@ -169,7 +170,7 @@ pub fn read(inode: u32, offset: u32, buf: [*]u8, count: u32) u32 {
 /// Helper: format with std.fmt.bufPrint, fall back to truncated buf on
 /// overflow. Returning a usize keeps render functions branchless.
 fn fmt(buf: []u8, comptime f: []const u8, args: anytype) usize {
-    const out = std.fmt.bufPrint(buf, f, args) catch buf;
+    const out = logfmt.bufPrint(buf, f, args) catch buf;
     return out.len;
 }
 
@@ -537,7 +538,7 @@ fn listRoot(entries: [*]FileEntry, max: u32) u32 {
 }
 
 fn formatPid(pid: u8, buf: *[4]u8) usize {
-    const out = std.fmt.bufPrint(buf, "{d}", .{pid}) catch return 0;
+    const out = logfmt.bufPrint(buf, "{d}", .{pid}) catch return 0;
     return out.len;
 }
 

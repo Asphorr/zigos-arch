@@ -30,6 +30,7 @@
 // notification) and HWP P-state *control* are the natural follow-ups.
 
 const std = @import("std");
+const logfmt = @import("../../util/logfmt.zig");
 const debug = @import("../../debug/debug.zig");
 const apic = @import("../../irq/apic.zig");
 const msr = @import("msr.zig");
@@ -343,6 +344,6 @@ fn throttleSummary(t: Throttle) []const u8 {
 }
 
 fn fmt(buf: []u8, comptime f: []const u8, args: anytype) usize {
-    const out = std.fmt.bufPrint(buf, f, args) catch buf;
+    const out = logfmt.bufPrint(buf, f, args) catch buf;
     return out.len;
 }

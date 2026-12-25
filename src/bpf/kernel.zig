@@ -31,6 +31,7 @@
 //! atomic adds — two CPUs in syscalls concurrently both land counts.
 
 const std = @import("std");
+const logfmt = @import("../util/logfmt.zig");
 const insn = @import("insn.zig");
 const vm = @import("vm.zig");
 const verifier = @import("verifier.zig");
@@ -463,6 +464,6 @@ pub fn renderProc(buf: []u8) usize {
 }
 
 fn fmt(buf: []u8, comptime f: []const u8, args: anytype) usize {
-    const out = std.fmt.bufPrint(buf, f, args) catch buf;
+    const out = logfmt.bufPrint(buf, f, args) catch buf;
     return out.len;
 }

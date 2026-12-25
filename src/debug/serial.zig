@@ -1,4 +1,5 @@
 const std = @import("std");
+const logfmt = @import("../util/logfmt.zig");
 const io = @import("../io.zig");
 const virtio_console = @import("../driver.zig").virtio_console;
 
@@ -474,15 +475,20 @@ const PRINT_NUM_BUFS: usize = 8;
 const PRINT_BUF_LEN: usize = 1024;
 var print_bufs: [PRINT_NUM_BUFS][PRINT_BUF_LEN]u8 align(16) = undefined;
 
-pub fn print(comptime format: []const u8, args: anytype) void {
+pub inline fn print(comptime format: []const u8, args: anytype) void {
+    logfmt.to(printv, format, args);
+}
+
+/// `print` with its arguments packed: the one body behind every call.
+pub noinline fn printv(table: []const logfmt.Piece, vals: []const logfmt.Val) void {
     // myCpuId is one rdtscp; the LAPIC ID register it falls back to is a VM
     // exit (14–31k cycles nested), once per log line. 0 before SMP init,
     // which is the BSP.
     const cpu_id = @import("../cpu/smp.zig").myCpuId();
     const cpu_idx: usize = if (cpu_id < PRINT_NUM_BUFS) cpu_id else 0;
     const buf = &print_bufs[cpu_idx];
-    const out = std.fmt.bufPrint(buf, format, args) catch "[print: buf overflow]\n";
-    write(out);
+    const r = logfmt.renderInto(buf, table, vals);
+    write(if (r.whole) r.text else "[print: buf overflow]\n");
 }
 
 // Dedicated emergency format buffers — separate from print_bufs so that a
@@ -498,9 +504,13 @@ var emerg_bufs: [PRINT_NUM_BUFS][PRINT_BUF_LEN]u8 align(16) = undefined;
 /// this directly because they run in NMI context, possibly before
 /// emergency_mode is even set; once it IS set, plain `print`/`write` also
 /// route through the lock-free path automatically (no call-site changes).
-pub fn emergencyPrint(comptime format: []const u8, args: anytype) void {
+pub inline fn emergencyPrint(comptime format: []const u8, args: anytype) void {
+    logfmt.to(emergencyPrintv, format, args);
+}
+
+pub noinline fn emergencyPrintv(table: []const logfmt.Piece, vals: []const logfmt.Val) void {
     const lapic_id = @import("../irq/apic.zig").getLapicId();
     const idx: usize = if (lapic_id < PRINT_NUM_BUFS) @intCast(lapic_id) else 0;
-    const out = std.fmt.bufPrint(&emerg_bufs[idx], format, args) catch "[emerg: buf overflow]\n";
-    emergencyWrite(out);
+    const r = logfmt.renderInto(&emerg_bufs[idx], table, vals);
+    emergencyWrite(if (r.whole) r.text else "[emerg: buf overflow]\n");
 }

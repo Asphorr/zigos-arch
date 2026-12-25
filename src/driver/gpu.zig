@@ -24,6 +24,7 @@
 //! rather than re-walking config space.
 
 const std = @import("std");
+const logfmt = @import("../util/logfmt.zig");
 const pci = @import("bus/pci.zig");
 const debug = @import("../debug/debug.zig");
 
@@ -466,12 +467,12 @@ fn humanSize(bytes: u64) []const u8 {
     const mib: u64 = 1024 * 1024;
     if (bytes == 0) return "size n/a";
     if (bytes >= gib and bytes % gib == 0)
-        return std.fmt.bufPrint(&size_buf, "{d} GiB", .{bytes / gib}) catch "?";
+        return logfmt.bufPrint(&size_buf, "{d} GiB", .{bytes / gib}) catch "?";
     if (bytes >= mib)
-        return std.fmt.bufPrint(&size_buf, "{d} MiB", .{bytes / mib}) catch "?";
+        return logfmt.bufPrint(&size_buf, "{d} MiB", .{bytes / mib}) catch "?";
     if (bytes >= 1024)
-        return std.fmt.bufPrint(&size_buf, "{d} KiB", .{bytes / 1024}) catch "?";
-    return std.fmt.bufPrint(&size_buf, "{d} B", .{bytes}) catch "?";
+        return logfmt.bufPrint(&size_buf, "{d} KiB", .{bytes / 1024}) catch "?";
+    return logfmt.bufPrint(&size_buf, "{d} B", .{bytes}) catch "?";
 }
 
 // --- Pure-logic sanity checks ----------------------------------------------

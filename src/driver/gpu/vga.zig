@@ -1,4 +1,5 @@
 const std = @import("std");
+const logfmt = @import("../../util/logfmt.zig");
 const io = @import("../../io.zig");
 const memmap = @import("../../mm/memmap.zig");
 
@@ -82,9 +83,13 @@ fn writeFn(_: void, bytes: []const u8) error{}!usize {
 }
 pub const writer = WriterType{ .context = {} };
 
-pub fn print(comptime format: []const u8, args: anytype) void {
+pub inline fn print(comptime format: []const u8, args: anytype) void {
+    logfmt.to(printv, format, args);
+}
+
+/// `print` with its arguments packed. A text too long is cut short.
+pub noinline fn printv(table: []const logfmt.Piece, vals: []const logfmt.Val) void {
     var buf: [512]u8 = undefined;
-    const out = std.fmt.bufPrint(&buf, format, args) catch buf[0..buf.len];
-    for (out) |b| putChar(b);
+    for (logfmt.renderInto(&buf, table, vals).text) |b| putChar(b);
     if (available and redirect_fn == null) updateCursor();
 }

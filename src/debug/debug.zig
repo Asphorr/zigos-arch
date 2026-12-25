@@ -1,4 +1,5 @@
 const std = @import("std");
+const logfmt = @import("../util/logfmt.zig");
 const vga = @import("../driver.zig").vga;
 const serial = @import("serial.zig");
 const cr = @import("../cpu/arch/cr.zig");
@@ -34,9 +35,13 @@ pub const CpuState = packed struct {
 };
 
 /// Print to both VGA and serial simultaneously.
-pub fn klog(comptime format: []const u8, args: anytype) void {
-    serial.print(format, args);
-    vga.print(format, args);
+pub inline fn klog(comptime format: []const u8, args: anytype) void {
+    logfmt.to(klogv, format, args);
+}
+
+pub noinline fn klogv(table: []const logfmt.Piece, vals: []const logfmt.Val) void {
+    serial.printv(table, vals);
+    vga.printv(table, vals);
 }
 
 /// Recoverable-warning facade. Use for "this shouldn't happen, but we

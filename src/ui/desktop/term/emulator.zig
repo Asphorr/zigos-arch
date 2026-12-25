@@ -4,6 +4,7 @@
 // byte goes through putCharOnWindow, in ring 0.
 
 const std = @import("std");
+const logfmt = @import("../../../util/logfmt.zig");
 const heap = @import("../../../mm/heap.zig");
 const process = @import("../../../proc/process.zig");
 const cfg = @import("../../../config.zig");
@@ -603,7 +604,7 @@ fn dispatchCsi(w: *Window, t: *TerminalData, final: u8, n_args: u8) void {
         // Device status and attributes: a program that asks waits for it.
         'n' => if (n_args >= 1 and t.csi_args[0] == 6) {
             var buf: [16]u8 = undefined;
-            termReply(w, std.fmt.bufPrint(&buf, "\x1b[{d};{d}R", .{ row + 1, col + 1 }) catch return);
+            termReply(w, logfmt.bufPrint(&buf, "\x1b[{d};{d}R", .{ row + 1, col + 1 }) catch return);
         } else if (n_args >= 1 and t.csi_args[0] == 5) termReply(w, "\x1b[0n"),
         'c' => termReply(w, "\x1b[?1;2c"),
         'm' => sgr(t, n_args),
