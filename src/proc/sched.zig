@@ -2718,10 +2718,10 @@ pub fn rqHasDispatchable(cpu_id: u8) bool {
 /// waker stamps wake_tick = now from IRQ context (SCI → .acpid, the IRQ0
 /// due-check → .desktop), the deadline is the park's liveness backstop
 /// (.gpu_io, .desktop, .compositor, .acpid), or it is the wait's timeout
-/// (.futex, .poll, .win_event; 0 is stored for an untimed wait). Every other
+/// (.futex, .poll, .win_event, .mutex; 0 is stored for an untimed wait). Every other
 /// non-.none kind is woken by its explicit path alone.
 inline fn deadlineParked(kind: WaitKind) bool {
-    return kind == .gpu_io or kind == .desktop or kind == .compositor or kind == .acpid or kind == .futex or kind == .poll or kind == .win_event;
+    return kind == .gpu_io or kind == .desktop or kind == .compositor or kind == .acpid or kind == .futex or kind == .poll or kind == .win_event or kind == .mutex;
 }
 
 /// Wake sleeping processes whose `sleep()` deadline has expired. Only
@@ -3461,6 +3461,7 @@ pub fn blockOnMutex(target_id: u32, owner_pid_ptr: *const u16) void {
     // store(false) here would stomp it. If we see true, return — caller
     // retries the CAS, which will see the (now-released) mutex.
     if (@atomicRmw(bool, &pcb.wake_pending, .Xchg, false, .acq_rel)) return;
+    @atomicStore(u64, &pcb.wake_tick, 0, .release); // an earlier wait's deadline is not this one's
     setWait(pcb, .mutex, target_id);
     setState(cur, .sleeping);
     // Race A: mutex got released between our caller's CAS-fail and our
@@ -3482,18 +3483,22 @@ pub fn blockOnMutex(target_id: u32, owner_pid_ptr: *const u16) void {
 
 /// Compare-and-sleep for RwMutex: sleep as a .mutex waiter on `target_id`
 /// until `*seq` moves off `seen` (every release bumps it, then wakes the
-/// target's waiters). Same enroll-then-recheck as blockOnMutex: setState's
+/// target's waiters) or, if `deadline` is not 0, until that tick. Same enroll-then-recheck as blockOnMutex: setState's
 /// locked CAS orders the enrollment before the reload, the releaser's
 /// locked bump orders its store before its waiter scan, so either we see
 /// the new seq or the releaser sees us asleep.
-pub fn blockOnLockSeq(target_id: u32, seq: *const u32, seen: u32) void {
+pub fn blockOnLockSeq(target_id: u32, seq: *const u32, seen: u32, deadline: u64) void {
     const cur = smp.currentPid() orelse return;
     const pcb = &process.procs[cur];
     spinlock.mightSleep(@src());
     if (@atomicRmw(bool, &pcb.wake_pending, .Xchg, false, .acq_rel)) return;
+    @atomicStore(u64, &pcb.wake_tick, deadline, .release);
+    if (deadline != 0) registerWakeDeadline(deadline);
     setWait(pcb, .mutex, target_id);
     setState(cur, .sleeping);
-    if (@atomicLoad(u32, seq, .acquire) != seen or @atomicLoad(bool, &pcb.wake_pending, .acquire)) {
+    if (@atomicLoad(u32, seq, .acquire) != seen or @atomicLoad(bool, &pcb.wake_pending, .acquire) or
+        (deadline != 0 and process.tick_count >= deadline))
+    {
         clearWait(pcb);
         setState(cur, .running);
         return;

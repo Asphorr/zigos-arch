@@ -1089,9 +1089,11 @@ pub const Mutex = struct {
 // munmap and mprotect edit.
 //
 // Turns: a waiting writer holds new readers off, so a stream of faults can't
-// starve an munmap; a writer that lets go hands the lock to every reader that
-// waits by then, before the next writer, so threads that map and unmap all the
-// time can't starve a fault. A holder therefore must not take the lock
+// starve an munmap; a writer that lets go lets in every reader that waits by
+// then, before the next writer, so threads that map and unmap all the time
+// can't starve a fault. A reader let in that gets no CPU for a tick or two (a
+// busier band above it, a stopped process) loses its turn, or the writers
+// would wait for the scheduler. A holder therefore must not take the lock
 // again in either mode (a writer queued between a reader's two acquires
 // would deadlock both); every acquire panics on that. The one reader that
 // passes waiting writers is acquireReadPassingWriters.
@@ -1114,9 +1116,13 @@ pub const RwMutex = struct {
     /// (p:guard) Pids waiting for the write side. Any of them holds new
     /// readers off.
     writers_waiting: PidSet = .{},
-    /// (p:guard) Pids waiting for the read side. The writer's release makes
-    /// holders of them all, asleep as they are.
+    /// (p:guard) Pids waiting for the read side.
     readers_waiting: PidSet = .{},
+    /// (p:guard) Pids a writer's release has let in that have not run since:
+    /// each makes itself a reader when it does. Writers wait for them until
+    /// tick `granted_until`.
+    granted: PidSet = .{},
+    granted_until: u64 = 0,
     /// (p:guard) Pids asleep in an acquire. A release with none skips the
     /// wake walk.
     sleepers: PidSet = .{},
@@ -1158,7 +1164,9 @@ pub const RwMutex = struct {
     /// who wait to read.
     fn endWriterTurn(self: *RwMutex) void {
         self.writer = NO_OWNER;
-        self.readers.take(&self.readers_waiting);
+        if (self.readers_waiting.isEmpty()) return;
+        self.granted.take(&self.readers_waiting);
+        self.granted_until = process.nowTick() + 2;
     }
 
     /// Take the read side, sleeping while a writer holds or waits for the
@@ -1179,12 +1187,12 @@ pub const RwMutex = struct {
     fn acquireReadImpl(self: *RwMutex, comptime pass_writers: bool) void {
         const pid = currentPid("acquireRead");
         mightSleep(@src());
-        var waited = false;
         while (true) {
             const f = self.guard.acquireIrqSave();
             self.sleepers.clear(pid);
-            if (waited and self.readers.has(pid)) {
-                // A writer's release has let this task in.
+            if (self.granted.has(pid)) {
+                self.granted.clear(pid);
+                self.readers.set(pid);
                 self.guard.releaseIrqRestore(f);
                 process.sleepLockTaken(pid);
                 return;
@@ -1197,12 +1205,11 @@ pub const RwMutex = struct {
                 process.sleepLockTaken(pid);
                 return;
             }
-            waited = true;
             self.readers_waiting.set(pid);
             self.sleepers.set(pid);
             const seen = self.seq;
             self.guard.releaseIrqRestore(f);
-            process.blockOnLockSeq(self.waitId(), &self.seq, seen);
+            process.blockOnLockSeq(self.waitId(), &self.seq, seen, 0);
         }
     }
 
@@ -1213,7 +1220,7 @@ pub const RwMutex = struct {
         const pid = currentPid("tryAcquireRead");
         const f = self.guard.acquireIrqSave();
         defer self.guard.releaseIrqRestore(f);
-        if (self.readers.has(pid) or self.writer == pid) return false;
+        if (self.readers.has(pid) or self.granted.has(pid) or self.writer == pid) return false;
         if (self.writer != NO_OWNER or !self.writers_waiting.isEmpty()) return false;
         self.readers.set(pid);
         process.sleepLockTaken(pid);
@@ -1236,7 +1243,9 @@ pub const RwMutex = struct {
             const f = self.guard.acquireIrqSave();
             self.sleepers.clear(pid);
             self.checkNotHeld(pid, f);
-            if (self.writer == NO_OWNER and self.readers.isEmpty()) {
+            const free = self.writer == NO_OWNER and self.readers.isEmpty();
+            if (free and (self.granted.isEmpty() or process.nowTick() >= self.granted_until)) {
+                self.readers_waiting.take(&self.granted); // too late, they wait again
                 self.writer = @intCast(pid);
                 self.writers_waiting.clear(pid);
                 self.holder_ra = ra;
@@ -1247,8 +1256,9 @@ pub const RwMutex = struct {
             self.writers_waiting.set(pid);
             self.sleepers.set(pid);
             const seen = self.seq;
+            const deadline = if (free) self.granted_until else 0;
             self.guard.releaseIrqRestore(f);
-            process.blockOnLockSeq(self.waitId(), &self.seq, seen);
+            process.blockOnLockSeq(self.waitId(), &self.seq, seen, deadline);
         }
     }
 
@@ -1301,10 +1311,11 @@ pub const RwMutex = struct {
     pub fn dropPid(self: *RwMutex, pid: usize) bool {
         if (pid >= process.MAX_PROCS) return false;
         const f = self.guard.acquireIrqSave();
-        const had = self.readers.has(pid) or self.writers_waiting.has(pid) or self.readers_waiting.has(pid) or self.sleepers.has(pid) or self.writer == pid;
+        const had = self.readers.has(pid) or self.granted.has(pid) or self.writers_waiting.has(pid) or self.readers_waiting.has(pid) or self.sleepers.has(pid) or self.writer == pid;
         self.readers.clear(pid);
         self.writers_waiting.clear(pid);
         self.readers_waiting.clear(pid);
+        self.granted.clear(pid);
         self.sleepers.clear(pid);
         if (self.writer == pid) self.endWriterTurn();
         // Wake sleepers even when `pid` held nothing: it may have died
