@@ -1189,12 +1189,15 @@ export fn qsort(base: ?[*]u8, nmemb: usize, size: usize, compar: *const fn (?*co
 }
 
 // ============================================================
-// DOOM Sound Module — 8-channel software mixer → AC97
+// DOOM Sound Module — 8-channel software mixer → audio_write
 // ============================================================
 
 const NUM_CHANNELS = 8;
 const MIX_RATE = 22050;
-const MIX_BUF_SAMPLES = MIX_RATE / 35 + 1; // ~630 samples per game tick
+/// Sound sent ahead of the clock: a frame of the game may take this long.
+const MIX_LEAD = MIX_RATE / 20;
+/// The most mixed at once, 100 ms. After a longer stop the rest is let go.
+const MIX_BUF_SAMPLES = MIX_RATE / 10;
 
 const Channel = struct {
     data: ?[*]const u8 = null, // WAD sound data (8-bit unsigned, after 8-byte header)
@@ -1208,6 +1211,8 @@ const Channel = struct {
 
 var channels: [NUM_CHANNELS]Channel = [_]Channel{.{}} ** NUM_CHANNELS;
 var mix_buf: [MIX_BUF_SAMPLES * 2]i16 = undefined; // stereo interleaved
+var mix_start_ms: u32 = 0;
+var mix_sent: u64 = 0; // frames since mix_start_ms
 
 // C externs for WAD lump access
 extern fn W_CheckNumForName(name: [*:0]const u8) c_int; // returns -1 if not found (safe)
@@ -1232,6 +1237,7 @@ const SfxInfo = extern struct {
 };
 
 fn sndInit(_: c_int) callconv(.c) c_int {
+    mix_start_ms = DG_GetTicksMs();
     return 1; // success
 }
 
@@ -1250,14 +1256,23 @@ fn sndGetSfxLumpNum(sfx: *SfxInfo) callconv(.c) c_int {
 }
 
 fn sndUpdate() callconv(.c) void {
+    // As much as the time since the last call takes to play: the game calls
+    // this once a frame, however long that was.
+    const now = DG_GetTicksMs();
+    const due = @as(u64, now -% mix_start_ms) * MIX_RATE / 1000 + MIX_LEAD;
+    if (due > mix_sent + MIX_BUF_SAMPLES) mix_sent = due - MIX_BUF_SAMPLES;
+    if (due <= mix_sent) return;
+    const frames: u32 = @intCast(due - mix_sent);
+    mix_sent = due;
+
     // Mix all active channels into mix_buf
-    @memset(@as([*]u8, @ptrCast(&mix_buf))[0 .. MIX_BUF_SAMPLES * 4], 0);
+    @memset(mix_buf[0 .. frames * 2], 0);
 
     for (&channels) |*ch| {
         if (!ch.active) continue;
         const data = ch.data orelse continue;
 
-        for (0..MIX_BUF_SAMPLES) |i| {
+        for (0..frames) |i| {
             const sample_idx = ch.pos >> 16;
             if (sample_idx >= ch.length) {
                 ch.active = false;
@@ -1277,8 +1292,7 @@ fn sndUpdate() callconv(.c) void {
         }
     }
 
-    // TODO: audio output disabled for debugging — mixer runs but no output
-    //_ = libc.audioWrite(&mix_buf, MIX_BUF_SAMPLES);
+    _ = libc.audioWrite(&mix_buf, frames);
 }
 
 fn sndUpdateParams(channel: c_int, vol: c_int, sep: c_int) callconv(.c) void {
