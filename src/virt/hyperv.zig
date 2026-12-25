@@ -21,10 +21,11 @@
 //      overlays the VMCALL/VMMCALL thunk into the page. Callers invoke it
 //      with the RCX/RDX/R8 ABI from TLFS § 3.10.
 //
-//   4. HvCallFlushVirtualAddressSpace (call code 0x0002, requires #3)
-//      Single hypercall flushes all VPs' TLBs for a given address space —
-//      replaces our IPI fan-out in tlb.shootdownAll. Falls back to the IPI
-//      path when the hypercall isn't installed.
+//   4. HvCallFlushVirtualAddressSpace / List (0x0002 / 0x0003, need #3)
+//      One hypercall flushes an address space, whole or a run of pages,
+//      on the VPs named in a mask (by VP index, when the VP index MSR is
+//      there) or on all of them — in place of tlb's xcall. tlb falls back
+//      to the xcall when a call fails.
 //
 //   5. Reset MSR (CPUID 0x40000003.EAX bit 7)
 //      HV_X64_MSR_RESET = 1 triggers a clean hypervisor-mediated reboot —
@@ -37,6 +38,8 @@
 const std = @import("std");
 const debug = @import("../debug/debug.zig");
 const msr = @import("../cpu/arch/msr.zig");
+const smp = @import("../cpu/smp.zig");
+const CpuSet = @import("../cpu/cpuset.zig").CpuSet;
 
 const HV_CPUID_VENDOR_AND_MAX = 0x40000000;
 const HV_CPUID_FEATURES = 0x40000003;
@@ -44,6 +47,7 @@ const HV_CPUID_FEATURES = 0x40000003;
 // Synthetic MSRs (TLFS § 3.4 & 12.7)
 const HV_MSR_GUEST_OS_ID = 0x40000000;
 const HV_MSR_HYPERCALL = 0x40000001;
+const HV_MSR_VP_INDEX = 0x40000002;
 const HV_MSR_RESET = 0x40000003;
 const HV_MSR_TSC_FREQUENCY = 0x40000022;
 const HV_MSR_APIC_FREQUENCY = 0x40000023;
@@ -67,14 +71,18 @@ const GUEST_OS_ID: u64 = (@as(u64, 1) << 48) | (@as(u64, 0x5A) << 40) | 0x1;
 
 // Partition-privilege bits in CPUID 0x40000003.EAX (TLFS § 7.4).
 const HV_FEATURE_HYPERCALL_MSR: u32 = 1 << 5;
+const HV_FEATURE_VP_INDEX_MSR: u32 = 1 << 6;
 const HV_FEATURE_RESET_MSR: u32 = 1 << 7;
 const HV_FEATURE_FREQUENCY_MSRS: u32 = 1 << 11;
 
 // Misc features in CPUID 0x40000003.EDX.
 const HV_FEATURE_CRASH_MSRS_EDX: u32 = 1 << 10;
 
-// Hypercall call codes (TLFS § 8.1).
+// Hypercall call codes (TLFS § 8.1). The list call is a rep call: the
+// count of list entries goes in bits 43:32 of the control word.
 const HV_CALL_FLUSH_VIRTUAL_ADDRESS_SPACE: u64 = 0x0002;
+const HV_CALL_FLUSH_VIRTUAL_ADDRESS_LIST: u64 = 0x0003;
+const HV_REP_COUNT_SHIFT: u6 = 32;
 
 // HV_INPUT_FLUSH_VIRTUAL_ADDRESS_SPACE flags (TLFS § 8.4).
 pub const HV_FLUSH_ALL_PROCESSORS: u64 = 1 << 0;
@@ -84,23 +92,36 @@ pub const HV_FLUSH_NON_GLOBAL_MAPPINGS_ONLY: u64 = 1 << 2;
 var available: bool = false;
 var has_frequency_msrs: bool = false;
 var has_hypercall_msrs: bool = false;
+var has_vp_index: bool = false;
 var has_reset_msr: bool = false;
 var has_crash_msrs: bool = false;
 
 // Hypercall plumbing. `hypercall_page` is a kernel VA aliased onto the
 // hypercall-thunk frame; calling into it issues VMCALL/VMMCALL with the
-// RCX/RDX/R8 ABI. `flush_input_*` is a per-shootdown input struct;
-// serialized externally by tlb.shootdown_lock so one shared page works.
+// RCX/RDX/R8 ABI. The flush input lives in one frame cut into a slot per
+// CPU: a flush runs with interrupts off on its CPU, so a slot has one user.
 var hypercall_page: usize = 0;
 var hypercall_page_pa: u64 = 0;
 var flush_input_va: usize = 0;
 var flush_input_pa: u64 = 0;
 
+/// HV_INPUT_FLUSH_VIRTUAL_ADDRESS_SPACE / _LIST: the list call appends its
+/// entries, each a page-aligned address with the count of further pages in
+/// bits 11:0.
 const FlushInput = extern struct {
     address_space: u64,
     flags: u64,
     processor_mask: u64,
+    gva: [1]u64,
 };
+const INPUT_SLOT: usize = 64;
+comptime {
+    if (@sizeOf(FlushInput) > INPUT_SLOT or smp.MAX_CPUS * INPUT_SLOT > 4096) @compileError("hyperv: flush input slots must fit one frame");
+}
+
+/// Each CPU's VP index, from its own HV_MSR_VP_INDEX; NO_VP until read.
+const NO_VP: u32 = 0xFFFF_FFFF;
+var vp_index: [smp.MAX_CPUS]u32 = [_]u32{NO_VP} ** smp.MAX_CPUS;
 
 // Named return type — the anonymous-struct-in-call-graph LLVM bitcode trap.
 const CpuidRegs = struct { eax: u32, ebx: u32, ecx: u32, edx: u32 };
@@ -163,14 +184,16 @@ pub fn detect() void {
     const feat = cpuid(HV_CPUID_FEATURES, 0);
     has_frequency_msrs = (feat.eax & HV_FEATURE_FREQUENCY_MSRS) != 0;
     has_hypercall_msrs = (feat.eax & HV_FEATURE_HYPERCALL_MSR) != 0;
+    has_vp_index = (feat.eax & HV_FEATURE_VP_INDEX_MSR) != 0;
     has_reset_msr = (feat.eax & HV_FEATURE_RESET_MSR) != 0;
     has_crash_msrs = (feat.edx & HV_FEATURE_CRASH_MSRS_EDX) != 0;
     debug.klog(
-        "[hyperv] features.eax=0x{X} edx=0x{X} freq={s} hcall={s} reset={s} crash={s}\n",
+        "[hyperv] features.eax=0x{X} edx=0x{X} freq={s} hcall={s} vp_index={s} reset={s} crash={s}\n",
         .{
             feat.eax, feat.edx,
             if (has_frequency_msrs) "yes" else "no",
             if (has_hypercall_msrs) "yes" else "no",
+            if (has_vp_index) "yes" else "no",
             if (has_reset_msr) "yes" else "no",
             if (has_crash_msrs) "yes" else "no",
         },
@@ -234,13 +257,18 @@ pub fn packMsg(msg: []const u8, offset: usize) u64 {
 /// Install the hypercall page + flush-input scratch frame. Call once
 /// from BSP after PMM is up. Idempotent: subsequent calls are no-ops.
 /// Quiet no-op if Hyper-V isn't present or doesn't expose hypercalls.
+/// Off: Hyper-V's calls stay unused and KVM's own work (an A/B switch for
+/// tlb.zig's paths; under KVM the two cannot both be had, see ownsVmcall).
+pub const want_hypercalls = true;
+
 pub fn enableHypercalls() void {
-    if (!available or !has_hypercall_msrs or hypercall_page != 0) return;
+    if (!want_hypercalls or !available or !has_hypercall_msrs or hypercall_page != 0) return;
 
     const pmm = @import("../mm/pmm.zig");
 
     // GUEST_OS_ID — required write before HYPERCALL MSR (TLFS § 3.6).
     msr.write(HV_MSR_GUEST_OS_ID, GUEST_OS_ID);
+    @atomicStore(bool, &guest_os_id_set, true, .release);
 
     // Allocate the thunk page. Physmap pages are mapped with NX clear
     // (boot.asm uses 0x183 = G|RW|PS|P, no bit 63) so calling into it
@@ -258,10 +286,7 @@ pub fn enableHypercalls() void {
     hypercall_page_pa = phys_call.raw();
     hypercall_page = call_va;
 
-    // Pre-allocate the flush input struct page (24-byte struct lives in
-    // it; the rest of the page is wasted but a frame is the smallest
-    // unit we can pin). Single shared instance is fine because the TLB
-    // shootdown caller already holds tlb.shootdown_lock.
+    // The flush input frame, a slot per CPU (see FlushInput).
     const phys_in = pmm.allocFrame() orelse {
         debug.klog("[hyperv] enableHypercalls: PMM exhausted for input page\n", .{});
         return;
@@ -275,6 +300,14 @@ pub fn enableHypercalls() void {
 
 pub fn hasHypercalls() bool {
     return hypercall_page != 0;
+}
+
+/// GUEST_OS_ID is written: under KVM every VMCALL is a Hyper-V call from
+/// then on, KVM's own included (kvm.zig).
+var guest_os_id_set: bool = false;
+
+pub fn ownsVmcall() bool {
+    return @atomicLoad(bool, &guest_os_id_set, .acquire);
 }
 
 /// After S3. The wake is a reset of the partition with its RAM kept:
@@ -330,23 +363,60 @@ inline fn hypercall(call_code: u64, input_gpa: u64, output_gpa: u64) u64 {
     return status;
 }
 
-/// Flush ALL entries (global included — NON_GLOBAL_MAPPINGS_ONLY is not
-/// set) for `address_space_cr3` on every VP in the partition via a single
-/// hypercall — replaces the per-CPU IPI fan-out in tlb.shootdownAll.
-/// Caller must hold tlb.shootdown_lock (we share one input page).
-///
-/// Returns true on success; false means caller should fall back to IPI.
-/// Possible failure modes: hypercall page not installed, host returned
-/// non-zero HV_STATUS.
-pub fn flushAllProcessors(address_space_cr3: u64) bool {
-    if (hypercall_page == 0 or flush_input_va == 0) return false;
-    const inp: *FlushInput = @ptrFromInt(flush_input_va);
-    // The address space is the CR3 base with the PCID bits stripped (TLFS;
-    // Linux masks the same way).
-    inp.address_space = address_space_cr3 & ~@as(u64, 0xFFF);
-    inp.flags = HV_FLUSH_ALL_PROCESSORS;
-    inp.processor_mask = 0;
-    const status = hypercall(HV_CALL_FLUSH_VIRTUAL_ADDRESS_SPACE, flush_input_pa, 0);
+/// cpu_state's `paravirt`, on each CPU: its VP index, which a flush's
+/// processor mask is made of.
+pub fn noteVpIndex(cpu: u8) void {
+    if (!has_vp_index or cpu >= smp.MAX_CPUS) return;
+    vp_index[cpu] = @truncate(msr.read(HV_MSR_VP_INDEX));
+}
+
+/// The processor mask for `cpus`; null when a VP index is unknown or past
+/// the 64 one mask holds (the sparse "Ex" calls would take those).
+fn vpMask(cpus: CpuSet) ?u64 {
+    var mask: u64 = 0;
+    var it = cpus.iterator();
+    while (it.next()) |c| {
+        const vp = vp_index[c];
+        if (vp >= 64) return null;
+        mask |= @as(u64, 1) << @intCast(vp);
+    }
+    return mask;
+}
+
+/// Flush the non-global entries of the address space rooted at `root` (CR3
+/// without PCID bits; the PCIDs do not matter to the call) on `cpus`:
+/// `pages` pages from `start`, or all of it (pages 0). `me` is the calling
+/// CPU, interrupts off. False when the call is not there or failed: the
+/// caller flushes by IPI.
+pub fn flushSpace(me: u8, root: u64, cpus: CpuSet, start: u64, pages: u32) bool {
+    if (hypercall_page == 0 or flush_input_va == 0 or me >= smp.MAX_CPUS) return false;
+    if (pages > 4096) return false; // one list entry holds 4096 pages
+    const off = @as(usize, me) * INPUT_SLOT;
+    const inp: *FlushInput = @ptrFromInt(flush_input_va + off);
+    inp.address_space = root & ~@as(u64, 0xFFF);
+    if (vpMask(cpus)) |mask| {
+        inp.flags = 0;
+        inp.processor_mask = mask;
+    } else {
+        inp.flags = HV_FLUSH_ALL_PROCESSORS;
+        inp.processor_mask = 0;
+    }
+    var status: u64 = undefined;
+    if (pages == 0) {
+        inp.flags |= HV_FLUSH_NON_GLOBAL_MAPPINGS_ONLY;
+        status = hypercall(HV_CALL_FLUSH_VIRTUAL_ADDRESS_SPACE, flush_input_pa + off, 0);
+    } else {
+        inp.gva[0] = (start & ~@as(u64, 0xFFF)) | (pages - 1);
+        const control = HV_CALL_FLUSH_VIRTUAL_ADDRESS_LIST | (@as(u64, 1) << HV_REP_COUNT_SHIFT);
+        // A rep call may come back early, successful with fewer reps done
+        // (bits 43:32); the one rep is then issued again.
+        var tries: u32 = 0;
+        while (true) : (tries += 1) {
+            status = hypercall(control, flush_input_pa + off, 0);
+            if (status & 0xFFFF != 0 or (status >> HV_REP_COUNT_SHIFT) & 0xFFF == 1) break;
+            if (tries == 8) return false;
+        }
+    }
     return (status & 0xFFFF) == 0;
 }
 

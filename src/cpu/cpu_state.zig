@@ -29,6 +29,8 @@ const syscall_entry = @import("../syscall/entry.zig");
 const lbr = @import("../debug/lbr.zig");
 const watch = @import("../debug/watch.zig");
 const kvm = @import("../virt/kvm.zig");
+const hyperv = @import("../virt/hyperv.zig");
+const xcall = @import("xcall.zig");
 const paging = @import("../mm/paging.zig");
 
 /// Which reset this CPU is coming out of. The entries are the same for all
@@ -99,7 +101,11 @@ fn run(comptime step: Step, path: Path) void {
     switch (step) {
         .time_stamp => s3.restoreTsc(path),
         .lapic_mode => apic.setMode(path.isBsp()),
-        .identity => smp.claimSlot(path),
+        .identity => {
+            smp.claimSlot(path);
+            xcall.cpuOnline(smp.myCpuId());
+            @import("mmu/pcid.zig").cpuReset(smp.myCpuId());
+        },
         .descriptor_tables => smp.loadDescriptorTables(path),
         .syscall => {
             syscall_entry.init();
@@ -119,7 +125,10 @@ fn run(comptime step: Step, path: Path) void {
         .machine_check => mce.perCpuInit(),
         .lapic => apic.enableLocal(path.isBsp()),
         .pmu => pmu.perCpuInit(),
-        .paravirt => kvm.enablePerCpuPv(smp.myCpu().cpu_id),
+        .paravirt => {
+            kvm.enablePerCpuPv(smp.myCpu().cpu_id);
+            hyperv.noteVpIndex(smp.myCpuId());
+        },
         .write_protect => paging.enableCR0WriteProtect(),
         .pat => paging.setupPat(),
         .debug_registers => watch.invalidateLocalCache(),

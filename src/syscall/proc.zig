@@ -352,8 +352,8 @@ fn execCommon(name_ptr: u32, name_len: u32, hold_for_caller: bool) u32 {
 
     // Switch to kernel PD -- user PD doesn't map all kernel memory
     const caller_pd = if (process.currentPCB()) |pcb| pcb.page_dir_phys else 0;
-    const caller_pcid = if (process.currentPCB()) |pcb| pcb.pcid else 0;
-    @import("../cpu/mmu/pcid.zig").loadCr3(paging.getKernelPageDirPhys(), 0, @import("../cpu/smp.zig").myCpu().cpu_id);
+    const caller_space: @import("../cpu/mmu/pcid.zig").Space = if (process.currentPCB()) |pcb| pcb.space else .none;
+    @import("../cpu/mmu/pcid.zig").loadKernel(paging.getKernelPageDirPhys());
 
     var pid: u32 = 0xFFFFFFFF;
     {
@@ -440,9 +440,9 @@ fn execCommon(name_ptr: u32, name_len: u32, hold_for_caller: bool) u32 {
         }
     }
 
-    // Switch back to caller's PD (PCID-aware so caller's TLB is preserved).
+    // Switch back to caller's PD (its TLB entries kept if still good).
     if (caller_pd != 0) {
-        @import("../cpu/mmu/pcid.zig").loadCr3(caller_pd, caller_pcid, @import("../cpu/smp.zig").myCpu().cpu_id);
+        @import("../cpu/mmu/pcid.zig").load(caller_pd, caller_space);
     }
 
     return pid;

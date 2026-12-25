@@ -1455,7 +1455,7 @@ pub fn printStats() void {
 
 pub const ReclaimFn = *const fn (needed: u32) u32;
 
-const MAX_RECLAIMERS: usize = 4;
+const MAX_RECLAIMERS: usize = 8;
 var reclaim_fns: [MAX_RECLAIMERS]?ReclaimFn = [_]?ReclaimFn{null} ** MAX_RECLAIMERS;
 var reclaim_count: u8 = 0;
 

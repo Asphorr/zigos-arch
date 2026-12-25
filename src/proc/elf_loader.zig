@@ -1062,7 +1062,7 @@ fn startImage(img: Image, header: Header, launch: ?LaunchInfo) ?usize {
     const pcb = process.getPCB(pid);
     pcb.page_directory = pd;
     pcb.page_dir_phys = pd_phys.raw();
-    pcb.pcid = @import("../cpu/mmu/pcid.zig").alloc();
+    pcb.space = @import("../cpu/mmu/pcid.zig").alloc();
     switch (img) {
         .buffer => |b| {
             pcb.elf_buf = b.buf;
@@ -1226,7 +1226,7 @@ pub fn loadAndExecute(elf_buf: [*]align(4) u8, file_size: usize, elf_buf_pages: 
     const pcb = process.getPCB(pid);
     pcb.page_directory = pd;
     pcb.page_dir_phys = pd_phys.raw();
-    pcb.pcid = @import("../cpu/mmu/pcid.zig").alloc();
+    pcb.space = @import("../cpu/mmu/pcid.zig").alloc();
     pcb.elf_buf = elf_buf;
     pcb.elf_buf_pages = elf_buf_pages;
     pcb.stack_base = lay.stack_base;
@@ -1293,9 +1293,8 @@ pub fn loadAndExecute(elf_buf: [*]align(4) u8, file_size: usize, elf_buf_pages: 
     const proc_info = process.getProcessInfo(pid);
     gdt.setTssRsp0(pid, proc_info.kernel_stack_top);
 
-    // Switch to the new address space (PCID-tagged so subsequent reloads
-    // can preserve this process's TLB across context switches).
-    @import("../cpu/mmu/pcid.zig").loadCr3(pd_phys.raw(), pcb.pcid, @import("../cpu/smp.zig").myCpu().cpu_id);
+    // Switch to the new address space.
+    @import("../cpu/mmu/pcid.zig").load(pd_phys.raw(), pcb.space);
 
     debug.klog("[elf] Entering Ring 3\n", .{});
     // Synchronously wait for the loaded process to exit. schedule() may pick

@@ -88,20 +88,17 @@ fn lead() ?*process.PCB {
 
 /// What munmap and MAP_FIXED do to every piece they take out of the set:
 /// unmap its pages and release what backs it. The pages' frames wait in
-/// `rc` for the caller's shootdown; writeback of MAP_SHARED file pieces is
+/// `rc` for the caller's flush; writeback of MAP_SHARED file pieces is
 /// left to the caller, outside the lock.
 const Release = struct {
     pd: [*]align(4096) u64,
     owner: *process.PCB,
     rc: vmm.Reclaim,
-    /// Start of the range being taken out. Pieces come in ascending order,
-    /// so everything in `rc` lies in [lo, the current piece's end).
-    lo: u64,
     flush: [MAX_FLUSH_INODES]u32 = undefined,
     n_flush: usize = 0,
 
-    fn init(owner: *process.PCB, lo: u64) Release {
-        return .{ .pd = owner.page_directory.?, .owner = owner, .rc = .{ .pcid = owner.pcid }, .lo = lo };
+    fn init(owner: *process.PCB) Release {
+        return .{ .pd = owner.page_directory.?, .owner = owner, .rc = .{ .space = owner.space } };
     }
 
     pub fn removed(self: *Release, r: LazyRegion) void {
@@ -109,8 +106,7 @@ const Release = struct {
         if (r.buf_owned or r.shm_id != shm.SHM_INVALID) {
             // Its buffer or shm pages may go with this reference: no CPU
             // may still reach them, nor anything collected before them.
-            tlb.shootdownRange(self.owner.pcid, self.lo, (r.end - self.lo) / PAGE);
-            self.rc.release();
+            self.rc.flush();
             if (r.shm_id != shm.SHM_INVALID) shm.release(r.shm_id);
             if (r.buf_owned) {
                 if (r.source) |src| pmm.releaseContiguous(Phys.of(paging.virtToPhys(@intFromPtr(src)).?), r.buf_pages);
@@ -146,10 +142,11 @@ fn splitsUnsplittable(owner: *process.PCB, start: u64, end: u64) bool {
 /// Take [start, end) out of the address space. Under the write side.
 fn unmapLocked(owner: *process.PCB, rel: *Release, start: u64, end: u64) error{ OutOfMemory, Unsplittable }!void {
     if (splitsUnsplittable(owner, start, end)) return error.Unsplittable;
-    // Also when remove fails part way: what it unmapped is in rel.rc.
+    // Also when remove fails part way: what it unmapped is in rel.rc. The
+    // whole range is flushed, as a region split may have changed PTEs too.
     defer {
-        tlb.shootdownRange(owner.pcid, start, (end - start) / PAGE);
-        rel.rc.release();
+        rel.rc.cover(start, end);
+        rel.rc.flush();
     }
     try owner.regions.remove(start, end, rel);
 }
@@ -205,7 +202,7 @@ pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) u64 {
     }
 
     owner.as_lock.acquire();
-    var rel = Release.init(owner, addr);
+    var rel = Release.init(owner);
     const res = mapLocked(owner, &rel, &region, addr, len_pg, flags);
     owner.as_lock.release();
     rel.writeBack();
@@ -260,7 +257,7 @@ pub fn munmap(addr: u64, len: u64) u64 {
     const owner = lead() orelse return err(EINVAL);
 
     owner.as_lock.acquire();
-    var rel = Release.init(owner, addr);
+    var rel = Release.init(owner);
     const res = unmapLocked(owner, &rel, addr, addr + len_pg);
     owner.as_lock.release();
     rel.writeBack();
@@ -313,7 +310,7 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) u64 {
         }
     }
     owner.regions.update(addr, end, Reprotect{ .pd = owner.page_directory.?, .prot = @truncate(prot & PROT_MASK) }) catch return err(ENOMEM);
-    tlb.shootdownRange(owner.pcid, addr, len_pg / PAGE);
+    tlb.flushRange(.{ .space = owner.space }, addr, len_pg / PAGE);
     return 0;
 }
 
@@ -332,10 +329,9 @@ pub fn madvise(addr: u64, len: u64, advice: u64) u64 {
     // copy goes) or the same shared frame again (shm, MAP_SHARED file).
     owner.as_lock.acquire();
     defer owner.as_lock.release();
-    var rc: vmm.Reclaim = .{ .pcid = owner.pcid };
+    var rc: vmm.Reclaim = .{ .space = owner.space };
     _ = vmm.unmapUserRange(owner.page_directory.?, addr, addr + len_pg, &rc);
-    tlb.shootdownRange(owner.pcid, addr, len_pg / PAGE);
-    rc.release();
+    rc.flush();
     return 0;
 }
 
@@ -370,10 +366,9 @@ pub fn brk(addr: u64) u64 {
         const lo = @max(new_pg, r.start);
         const hi = r.end;
         if (lo < hi) {
-            var rc: vmm.Reclaim = .{ .pcid = owner.pcid };
+            var rc: vmm.Reclaim = .{ .space = owner.space };
             _ = vmm.unmapUserRange(owner.page_directory.?, lo, hi, &rc);
-            tlb.shootdownRange(owner.pcid, lo, (hi - lo) / PAGE);
-            rc.release();
+            rc.flush();
             if (lo == r.start) {
                 const Drop = struct {
                     pub fn removed(_: @This(), _: LazyRegion) void {}
@@ -447,7 +442,7 @@ pub fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64) u64 {
     const old_end = old + old_pg;
 
     owner.as_lock.acquire();
-    var rel = Release.init(owner, old + @min(old_pg, new_pg));
+    var rel = Release.init(owner);
     const res = remapLocked(owner, &rel, old, old_end, new_pg);
     owner.as_lock.release();
     rel.writeBack();

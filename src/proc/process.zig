@@ -553,13 +553,10 @@ pub const PCB = struct {
     // thread's sysret pops the right user RSP.
     user_rsp_save: u64 = 0, // (p:rq.lock) switchTo saves on switch-out
 
-    // PCID for this address space (CR4.PCIDE). 0 = no tagging (kernel
-    // tasks or PCID feature unavailable). User PCBs get a non-zero PCID
-    // from `pcid.alloc` when their page_dir_phys is assigned and free it
-    // on destroyAddressSpace. The schedule path uses pcid + the per-CPU
-    // generation tracker to set CR3 bit 63 (preserve-TLB) on reloads.
-    // Threads carry their lead's PCID: shootdowns name the lead's.
-    pcid: u16 = 0, // (c) pcid.alloc in createAddressSpace, copied by cloneCurrent; RO after
+    // The address space as the TLB knows it (cpu/mmu/pcid.zig): CR3 loads
+    // and flushes name it. .none for kernel tasks. Allocated with
+    // page_dir_phys, freed with it; threads carry their lead's.
+    space: @import("../cpu/mmu/pcid.zig").Space = .none, // (c) pcid.alloc in createAddressSpace, copied by cloneCurrent; RO after
 
     // iretq-frame snapshot tripwire (task #230). Captured by
     // debug.iretq_canary.capture() at IRQ/exception entry; checked at

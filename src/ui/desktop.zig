@@ -640,5 +640,5 @@ fn yieldToScheduler() void {
     // legitimate post-mouse-init reEnable call still happens at desktop
     // startup (see line ~2765).
     asm volatile ("sti");
-    @import("../cpu/mmu/pcid.zig").loadCr3(paging.getKernelPageDirPhys(), 0, @import("../cpu/smp.zig").myCpu().cpu_id);
+    @import("../cpu/mmu/pcid.zig").loadKernel(paging.getKernelPageDirPhys());
 }

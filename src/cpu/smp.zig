@@ -772,7 +772,20 @@ fn apBringUp(comptime path: cpu_state.Path) u8 {
     // .release publishes everything above; the BSP reads `alive` with
     // .acquire before it counts this CPU online.
     @atomicStore(bool, &cpus[my_id].alive, true, .release);
+    // Kernel flushes go to CPUs online: one sent before the store above
+    // skipped this CPU, which may hold entries from its bring-up. And a
+    // request left in its inbox before the INIT is answered now.
+    @import("arch/cr.zig").flushTlbGlobal();
+    @import("xcall.zig").poll(my_id);
     return my_id;
+}
+
+/// An AP that cannot go on: offline first, so cross-CPU calls (TLB flushes)
+/// stop waiting for it, then halted with interrupts off for good.
+fn haltOffline(my_id: u8) noreturn {
+    asm volatile ("cli");
+    @atomicStore(bool, &cpus[my_id].alive, false, .release);
+    while (true) asm volatile ("hlt");
 }
 
 /// Each AP's counter at the end of its bring-up, for checkApCounter.
@@ -842,7 +855,7 @@ export fn apEntry() callconv(.c) noreturn {
     // user tasks when ready, falls back to this CPU's own idle when not.
     const idle_pid = process.createKernelIdle(my_id) orelse {
         serial.print("[smp] FATAL: AP {d} could not create idle PCB\n", .{my_id});
-        while (true) asm volatile ("hlt");
+        haltOffline(my_id);
     };
     cpus[my_id].idle_pid = idle_pid;
 
@@ -873,19 +886,16 @@ export fn apEntryS3Resume() callconv(.c) noreturn {
     // idle on (page_dir_phys=0 idles resolve to getKernelPageDirPhys in schedule).
     // A process CR3 could be freed underneath us if that process later exits;
     // the bring-up touched only kernel-high memory, so nothing here depended on
-    // the process low mappings. Use the same loadCr3 helper schedule() uses so
-    // the per-CPU PCID bookkeeping stays consistent.
-    {
-        const pcid_mod = @import("mmu/pcid.zig");
-        pcid_mod.loadCr3(paging.getKernelPageDirPhys(), 0, my_id);
-    }
+    // the process low mappings. Through pcid.zig like every CR3 load, so its
+    // per-CPU bookkeeping stays true.
+    @import("mmu/pcid.zig").loadKernel(paging.getKernelPageDirPhys());
 
     const idle_pid = if (cpus[my_id].idle_pid) |pid| reuse: {
         process.resetKernelIdleForResume(pid);
         break :reuse pid;
     } else (process.createKernelIdle(my_id) orelse {
         serial.print("[smp] FATAL: AP {d} could not create idle PCB on resume\n", .{my_id});
-        while (true) asm volatile ("hlt");
+        haltOffline(my_id);
     });
     cpus[my_id].idle_pid = idle_pid;
 
@@ -919,6 +929,10 @@ pub fn offlineApsForS3Resume() void {
     var i: usize = 1;
     while (i < MAX_CPUS) : (i += 1) {
         @atomicStore(bool, &cpus[i].alive, false, .release);
+        // Powered down, so it holds no address space: one that did not park
+        // may still be in a space's active set, and must not be when that
+        // space is freed.
+        @import("mmu/pcid.zig").cpuReset(@intCast(i));
     }
     cpu_count = 1;
 }
@@ -1023,9 +1037,9 @@ pub fn reonlineApsForS3Resume(resume_cr3: u64) void {
 // and kernelIdle parks it. The park is `cli; hlt`, NOT `sti; hlt`: once parked the
 // AP runs no further code (no timer tick → no schedule() → no sched_lock), so it
 // is guaranteed to be powered off holding nothing. A parked AP also marks itself
-// `alive=false` so it drops out of every cross-CPU IPI broadcast — crucially TLB
-// shootdowns (doShootdown skips !alive CPUs and otherwise spins forever on a
-// cli;hlt AP that can never ack the shootdown IPI), and the watchdog. An AP leaves
+// `alive=false` so it drops out of every cross-CPU call — crucially TLB flushes
+// (xcall picks online CPUs and stops waiting for one that goes offline; a
+// cli;hlt AP never answers) — and the watchdog. An AP leaves
 // the park only via INIT/SIPI (reonlineApsForS3Resume, on real resume OR an aborted
 // suspend), which resets it into apEntryS3Resume — the park frame is abandoned, so
 // there is no flag for it to re-test.
@@ -1051,12 +1065,11 @@ pub fn parkForQuiesceIfRequested() void {
     if (isBSP()) return; // BSP drives the suspend; never parks itself
     const id = myCpu().lapic_id;
     asm volatile ("cli"); // no further IRQ/schedule on this CPU before power-off
-    // Mark offline BEFORE acking. A parked cli;hlt AP can't service an inbound
-    // IPI, so it MUST NOT remain a TLB-shootdown target: doShootdown skips
-    // !alive CPUs (tlb.zig — `if (!cpus[i].alive) continue`), so any shootdown
-    // the BSP issues between here and SLP_EN (e.g. a kernel-master page-table
-    // mutation while it finishes staging/printing) would otherwise spin forever
-    // on this CPU's missing ack. Publishing alive=false before quiesce_acked
+    // Mark offline BEFORE acking. A parked cli;hlt AP can't answer a
+    // cross-CPU call, so it MUST NOT remain a TLB-flush target: xcall waits
+    // only for online CPUs, so a flush the BSP issues between here and SLP_EN
+    // (e.g. a kernel-master page-table mutation while it finishes
+    // staging/printing) does not wait for this one. Publishing alive=false before quiesce_acked
     // (release/acquire) guarantees the BSP sees us offline the moment it sees us
     // parked. Also makes the watchdog skip our now-frozen tick. reonline resets it.
     @atomicStore(bool, &cpus[id].alive, false, .release);
@@ -1294,8 +1307,8 @@ pub fn pollAppLoad() ?u32 {
     // restore.
     const pcid_mod = @import("mmu/pcid.zig");
     const caller_pd = if (process.currentPCB()) |pcb| pcb.page_dir_phys else 0;
-    const caller_pcid: u16 = if (process.currentPCB()) |pcb| pcb.pcid else 0;
-    pcid_mod.loadCr3(paging.getKernelPageDirPhys(), 0, myCpu().cpu_id);
+    const caller_space: pcid_mod.Space = if (process.currentPCB()) |pcb| pcb.space else .none;
+    pcid_mod.loadKernel(paging.getKernelPageDirPhys());
 
     const fsize = load_req.file_size;
     var pid: u32 = 0xFFFFFFFF;
@@ -1339,9 +1352,9 @@ pub fn pollAppLoad() ?u32 {
     load_req.file_inode = 0;
 
     // Restore caller's CR3 before returning so the desktop's main loop continues
-    // executing in whatever address space it expected (PCID-aware so caller's
-    // TLB survives the excursion).
-    if (caller_pd != 0) pcid_mod.loadCr3(caller_pd, caller_pcid, myCpu().cpu_id);
+    // executing in whatever address space it expected (its TLB entries
+    // survive the excursion unless something flushed them meanwhile).
+    if (caller_pd != 0) pcid_mod.load(caller_pd, caller_space);
 
     load_req.result_pid = pid;
     @atomicStore(LoadState, &load_req.state, .idle, .release);
@@ -1368,12 +1381,11 @@ pub fn apProcessLoadQueue() void {
     const t_start = perf.rdtsc();
     serial.print("[smp] AP reading: {s}\n", .{name});
 
-    // Save caller's CR3 (including PCID bits 11:0), switch to kernel PML4
-    // for I/O, restore at end via pcid.restoreSaved so the caller's TLB
-    // is preserved if it had a tagged address space loaded.
+    // Off to the kernel PML4 for the I/O, back to the caller's tables and
+    // space after it.
     const pcid_mod = @import("mmu/pcid.zig");
-    const caller_pd: u64 = @import("arch/cr.zig").cr3.read();
-    pcid_mod.loadCr3(paging.getKernelPML4Phys(), 0, myCpu().cpu_id);
+    const caller = pcid_mod.save();
+    pcid_mod.loadKernel(paging.getKernelPML4Phys());
     const t_after_cr3 = perf.rdtsc();
 
     // PMM-allocate, read into the new buffer, hand the pointer to BSP via
@@ -1412,9 +1424,8 @@ pub fn apProcessLoadQueue() void {
     );
 
     // Restore caller's CR3 before signaling BSP — keeps the caller's
-    // address space intact across this excursion (PCID-aware: TLB
-    // preserved if generation matches).
-    pcid_mod.restoreSaved(caller_pd, myCpu().cpu_id);
+    // address space intact across this excursion.
+    pcid_mod.restoreSaved(caller);
 
     // Signal BSP that disk I/O is done — BSP will create the process
     @atomicStore(LoadState, &load_req.state, .loaded, .release);

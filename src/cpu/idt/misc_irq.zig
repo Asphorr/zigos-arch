@@ -2,12 +2,12 @@
 //!   - keyboard (vec 0x21 / IRQ1)
 //!   - mouse    (vec 0x2C / IRQ12)
 //!   - spurious (vec 0xFF — no EOI on spurious deliveries)
-//!   - TLB-shootdown IPI (vec from mmu/tlb.zig)
+//!   - cross-CPU call IPI (vec from xcall.zig)
 //!   - PMI (vec from arch/pmu.zig)
 //!
 //! The four that call a handler share one frame, `frames.entry.device`: the
 //! registers a C handler may clobber and the FXSAVE image. The handlers are
-//! tiny — the work is in the keyboard/mouse/tlb/pmu modules; this file owns
+//! tiny — the work is in the keyboard/mouse/xcall/pmu modules; this file owns
 //! the stubs and the EOI bookkeeping.
 
 const io = @import("../../io.zig");
@@ -117,10 +117,10 @@ pub fn isr_pic15_spurious() callconv(.naked) void {
     );
 }
 
-// TLB-shootdown IPI (vector from mmu/tlb.zig): the handler reloads CR3,
-// acks and EOIs.
-pub fn isr_tlb_shootdown() callconv(.naked) void {
-    asm volatile (stub.handler(device, "handleTlbShootdown", .none));
+// Cross-CPU call IPI (vector from xcall.zig): the handler runs what this
+// CPU's inbox holds and EOIs.
+pub fn isr_xcall() callconv(.naked) void {
+    asm volatile (stub.handler(device, "handleXcall", .none));
 }
 
 // PMI (vector from arch/pmu.zig): LVT.PMI delivers here when PMC0

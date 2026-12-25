@@ -37,7 +37,6 @@ const shm = @import("../mm/shm.zig");
 const paging = @import("../mm/paging.zig");
 const vfs = @import("../fs/vfs.zig");
 const debug = @import("../debug/debug.zig");
-const smp = @import("../cpu/smp.zig");
 const pcid_mod = @import("../cpu/mmu/pcid.zig");
 const fault = @import("../proc/fault.zig");
 const protect = @import("../cpu/arch/protect.zig");
@@ -404,9 +403,8 @@ fn copyWithOwner(owner_pcb: *process.PCB, addr: usize, buf: []u8, dir: CopyDir) 
 
     const pin = spinlock.pinPreemption();
     defer spinlock.unpinPreemption(pin);
-    const my_cpu_id = smp.myCpu().cpu_id;
-    pcid_mod.loadCr3(owner_pcb.page_dir_phys, owner_pcb.pcid, my_cpu_id);
-    defer pcid_mod.loadCr3(paging.getKernelPageDirPhys(), 0, my_cpu_id);
+    pcid_mod.load(owner_pcb.page_dir_phys, owner_pcb.space);
+    defer pcid_mod.loadKernel(paging.getKernelPageDirPhys());
 
     const ok = switch (dir) {
         .to_owner => fault.ensureUserRangeWritableFor(owner_pcb, addr, buf.len),

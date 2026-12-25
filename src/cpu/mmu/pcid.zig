@@ -1,29 +1,23 @@
-// Per-process address-space tagging via CR4.PCIDE.
+// Address spaces as the TLB sees them: the PCID one has on each CPU, the
+// CPUs that have it loaded, and the CR3 load itself.
 //
-// CR4.PCIDE is flipped in `protect.applyEarlyCr4`; this module owns the
-// per-process PCID allocator + the CR3-write helper that preserves TLB
-// entries across context switches.
+// PCIDs are per CPU (Linux's model). Each CPU keeps SLOTS address spaces it
+// loaded recently, slot k under PCID k + 1; PCID 0 is the kernel tables'.
+// A `Space` names an address space for its life. Its generation counts the
+// flushes asked for it, and a slot remembers which space it holds (by an id
+// never reused) and the generation its entries are good for. Loading a
+// space whose slot is current keeps the entries (CR3 NOFLUSH); a stale or
+// new slot is flushed by the load itself.
 //
-// Layout:
-//   PCID 0 is reserved for kernel-only CR3 loads (boot, idle, kernel
-//   tasks, and any CR3 write that doesn't go through `loadCr3` here).
-//   User processes get a PCID in [1, MAX_PCID-1] from `alloc`, freed via
-//   `free` at destroyAddressSpace time. CR3 writes for PCID > 0 set bit
-//   63 (the "do-not-flush" hint) when the loaded PCID's TLB is known
-//   coherent on this CPU; the generation-counter dance below tracks
-//   that.
+// So a flush has to reach only the CPUs that have the space loaded now
+// (`active`). The others hold its entries under a PCID they are not using,
+// where nothing reads them, and the generation the flush bumped makes their
+// next load flush. The order is a Dekker pair: a loader joins `active`, then
+// reads the generation; a flusher bumps the generation, then reads
+// `active` (all seq_cst). One of the two sees the other.
 //
-// Generation counters: a freed PCID can be reused by a new process,
-// and that new process must not inherit the previous owner's TLB
-// entries. We bump `global_gen[pcid]` on every alloc/free and compare
-// against `local_gen[cpu_id][pcid]` on every CR3 load. A mismatch
-// forces bit-63=0 (flush) once; matching values let subsequent loads
-// preserve the TLB. Cross-CPU TLB shootdowns also bump the generation
-// (see `bumpGen`) so peers flush before their next load.
-//
-// Sizing: MAX_PCID = 256 covers MAX_PROCS=128 with headroom
-// even under heavy fork/exec churn. Memory cost: 256 × 4 = 1 KB
-// global generation + 32 × 256 × 4 = 32 KB per-CPU generation. Cheap.
+// Without CR4.PCIDE every CR3 load flushes and the slots go unused; the
+// active sets still tell a flush who runs what.
 
 const std = @import("std");
 const protect = @import("../arch/protect.zig");
@@ -32,82 +26,321 @@ const smp = @import("../smp.zig");
 const debug = @import("../../debug/debug.zig");
 const spinlock = @import("../../proc/spinlock.zig");
 const config = @import("../../config.zig");
+const cpuset = @import("../cpuset.zig");
 
-pub const MAX_PCID: u16 = 256;
+/// Address spaces each CPU keeps tagged. The TLB holds a few spaces' worth
+/// of entries at most, and every load scans the slots.
+pub const SLOTS: u8 = 8;
+/// Outside the slots, for the boot self-test (tlb.selfTest).
+pub const TEST_PCID: u16 = 0xFFF;
+/// exec holds two address spaces for one process slot while it swaps images.
+pub const MAX_SPACES: u16 = 2 * config.MAX_PROCS;
 
 comptime {
-    if (MAX_PCID < 2 * config.MAX_PROCS) @compileError("MAX_PCID wants twice MAX_PROCS: exec holds two address spaces for one slot while it swaps images");
+    if (SLOTS == 0 or @as(u16, SLOTS) + 1 > TEST_PCID) @compileError("pcid: slots must fit below TEST_PCID");
 }
 
+pub const Space = enum(u16) {
+    /// Untracked: loaded under PCID 0 and flushed by every load, like the
+    /// kernel tables. Only when the table has run dry; a flush of it goes to
+    /// every CPU.
+    none = 0,
+    _,
+};
+
+const Entry = struct {
+    /// Never reused; 0 while the entry is free. (p:alloc_lock) to change.
+    id: std.atomic.Value(u64) align(64) = std.atomic.Value(u64).init(0),
+    /// Flushes asked for this space. Never goes back, also when the entry
+    /// passes to a new space: a late flush of the old one then carries a
+    /// generation no slot of the new one is behind.
+    gen: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// CPUs with it in CR3.
+    active: cpuset.AtomicCpuSet = .{},
+    /// Its PML4, for Hyper-V's flush hypercalls. Set by every load.
+    root: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+};
+/// [0] stands for .none and is never handed out.
+var entries: [@as(usize, MAX_SPACES) + 1]Entry = [_]Entry{.{}} ** (@as(usize, MAX_SPACES) + 1);
 var alloc_lock: spinlock.SpinLock = .{};
-var in_use: [MAX_PCID]bool = [_]bool{false} ** MAX_PCID;
-var next_hint: u16 = 1; // round-robin; PCID 0 reserved
+var next_id: u64 = 1; // (p:alloc_lock)
+var next_hint: u16 = 1; // (p:alloc_lock)
 
-var global_gen: [MAX_PCID]std.atomic.Value(u32) = blk: {
-    var arr: [MAX_PCID]std.atomic.Value(u32) = undefined;
-    var i: usize = 0;
-    while (i < MAX_PCID) : (i += 1) {
-        arr[i] = std.atomic.Value(u32).init(0);
-    }
-    break :blk arr;
-};
+const Slot = struct { id: u64 = 0, gen: u64 = 0 };
 
-var local_gen: [smp.MAX_CPUS][MAX_PCID]u32 =
-    [_][MAX_PCID]u32{[_]u32{0} ** MAX_PCID} ** smp.MAX_CPUS;
-
-/// Per-PCID bitmask of CPUs that have loaded this PCID's CR3 at least once
-/// since the PCID was allocated. A bit at position `cpu_id` means "this CPU
-/// may have cached (PCID, *) TLB entries" — used by `tlb.doShootdown` to
-/// narrow IPI fan-out to only the CPUs that could possibly need flushing.
-/// Other CPUs are guaranteed to have no entries for this PCID (they never
-/// loaded it, or they switched away from it and eager-cleared their bit),
-/// so their TLB needs no shootdown.
-///
-/// Sized as `u32` because MAX_CPUS == 32. SET in `loadCr3` BEFORE the CR3
-/// write so a concurrent sender that reads the mask after our `or` sees us;
-/// a sender that reads before our set still wins because our PT walks haven't
-/// started yet (TLB for this PCID still empty on us). A switch to kernel
-/// tables leaves the bit (the PCID stays lazily loaded, see CpuTlb). CLEARED
-/// in `loadCr3` when a different user PCID loads, AFTER the CR3 write and an
-/// `invpcid(.single_context, old_pcid)` that flushes the entries we're
-/// abandoning (eager clear, gated on INVPCID support). Also cleared wholesale
-/// in `free` when the PCID is recycled.
-///
-/// Race with a concurrent shootdown sender during eager clear: if the sender
-/// reads the mask BEFORE our `fetchAnd`, we may be included in the IPI
-/// fan-out and our handler runs a no-op flush (TLB was already drained by our
-/// INVPCID) and acks. If the sender reads AFTER our `fetchAnd`, we're
-/// skipped — also fine because our TLB has no entries for that PCID. The
-/// sender's wait loop uses `inflight_mask` (the snapshot at increment time,
-/// see tlb.zig:doShootdown) rather than re-reading this mask, so a
-/// clear-during-shootdown cannot cause a missed ack.
-var pcid_cpumask: [MAX_PCID]std.atomic.Value(u32) = blk: {
-    var arr: [MAX_PCID]std.atomic.Value(u32) = undefined;
-    var i: usize = 0;
-    while (i < MAX_PCID) : (i += 1) {
-        arr[i] = std.atomic.Value(u32).init(0);
-    }
-    break :blk arr;
-};
-
-/// Per CPU, one cache line each (written on every context switch):
-///   loaded — the PCID in CR3 right now (0 = kernel tables). Shootdown
-///            senders IPI only CPUs running the affected PCID; the rest
-///            flush through the generation the sender bumps first.
-///   lazy   — the last user PCID loaded here. A switch to kernel tables
-///            (idle, kernel tasks, kernel-CR3 round trips) keeps its
-///            entries and cpumask bit, so a task that blocks and comes
-///            back to this CPU finds its TLB warm; the eager clear waits
-///            for the next different user PCID.
+/// Per CPU, on its own cache lines; changed only by that CPU with
+/// interrupts off (load, flushLoaded).
 const CpuTlb = struct {
+    /// The space in CR3: .none for the kernel tables or an untracked one.
     loaded: std.atomic.Value(u16) align(64) = std.atomic.Value(u16).init(0),
-    lazy: u16 = 0,
+    /// `loaded`'s slot, while it is tracked and PCIDs are on.
+    slot: u8 = 0,
+    /// The slot a space with none here takes next.
+    victim: u8 = 0,
+    /// A load is half done: `loaded` and `slot` may not match CR3. Only an
+    /// NMI can see it set (a poll from a spinlock in its path).
+    loading: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// A flush came in while `loading`; the load redoes it.
+    missed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    slots: [SLOTS]Slot = [_]Slot{.{}} ** SLOTS,
 };
 var cpu_tlb: [smp.MAX_CPUS]CpuTlb = [_]CpuTlb{.{}} ** smp.MAX_CPUS;
 
-/// Per CPU: the PML4 in CR3 and the caller of the loadCr3 that put it there.
+/// Per CPU: the PML4 in CR3 and the caller of the load that put it there.
 var cr3_pml4: [smp.MAX_CPUS]std.atomic.Value(u64) = [_]std.atomic.Value(u64){std.atomic.Value(u64).init(0)} ** smp.MAX_CPUS;
 var cr3_loader: [smp.MAX_CPUS]usize = [_]usize{0} ** smp.MAX_CPUS;
+
+// Stats for /proc/pcid. (a) all.
+pub var alloc_count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+pub var free_count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+/// Loads that kept the slot's entries.
+pub var kept: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+/// Loads that flushed a slot a flush or migration had made stale.
+pub var stale: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+/// Loads that took a slot from another space.
+pub var evictions: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+/// Allocations that found the table full.
+pub var untracked: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+
+fn entryOf(s: Space) *Entry {
+    const i = @intFromEnum(s);
+    std.debug.assert(i != 0 and i <= MAX_SPACES);
+    return &entries[i];
+}
+
+/// A new address space, or .none when the table is full -- which works,
+/// slowly. No CPU's slot has its id yet, so its first load anywhere flushes.
+pub fn alloc() Space {
+    alloc_lock.acquire();
+    defer alloc_lock.release();
+    var i = next_hint;
+    var tries: u16 = 0;
+    while (tries < MAX_SPACES) : (tries += 1) {
+        if (i == 0 or i > MAX_SPACES) i = 1;
+        const e = &entries[i];
+        if (e.id.load(.monotonic) == 0) {
+            e.active.store(.{}, .monotonic);
+            e.root.store(0, .monotonic);
+            e.id.store(next_id, .release);
+            next_id += 1;
+            next_hint = i + 1;
+            _ = alloc_count.fetchAdd(1, .monotonic);
+            return @enumFromInt(i);
+        }
+        i += 1;
+    }
+    if (untracked.fetchAdd(1, .monotonic) == 0)
+        debug.kwarn(@src(), "pcid: all {d} address spaces in use; this one goes untracked", .{MAX_SPACES});
+    return .none;
+}
+
+/// The space is gone. Nothing has to be flushed: no slot will match its id
+/// again. No CPU may have it loaded (destroyAddressSpace's rule): such a
+/// CPU walks freed page tables, and would miss the next owner's flushes.
+pub fn free(s: Space) void {
+    if (s == .none) return;
+    const e = entryOf(s);
+    if (!e.active.load(.acquire).isEmpty()) @panic("pcid: an address space freed while a CPU has it loaded");
+    alloc_lock.acquire();
+    defer alloc_lock.release();
+    e.id.store(0, .release);
+    _ = free_count.fetchAdd(1, .monotonic);
+}
+
+/// Who has `s` loaded. After `bumpGen`, for a flush.
+pub fn activeSet(s: Space) cpuset.CpuSet {
+    if (s == .none) return .{};
+    return entryOf(s).active.load(.seq_cst);
+}
+
+/// A flush of `s` begins, after its page-table writes and before the flusher
+/// reads `activeSet`: every slot holding `s` is now stale. Returns the
+/// generation the flush brings `s` to.
+pub fn bumpGen(s: Space) u64 {
+    if (s == .none) return 0;
+    return entryOf(s).gen.fetchAdd(1, .seq_cst) + 1;
+}
+
+/// Make every CPU flush `s` at its next load, with no flush now. For a
+/// migrating task: the fault paths that flush only locally assume its
+/// address space stays on this CPU.
+pub fn invalidateForMigration(s: Space) void {
+    _ = bumpGen(s);
+}
+
+/// The id a flush of `s` carries (flushLoaded); 0 for .none.
+pub fn idOf(s: Space) u64 {
+    if (s == .none) return 0;
+    return entryOf(s).id.load(.monotonic);
+}
+
+/// cpu_state's `identity`, on a CPU out of reset (boot, S3 resume): its TLB
+/// is empty and CR3 is whatever the bring-up loaded, so it has no space
+/// loaded and its slots hold nothing.
+pub fn cpuReset(me: u8) void {
+    if (me >= smp.MAX_CPUS) return;
+    const c = &cpu_tlb[me];
+    const old: Space = @enumFromInt(c.loaded.load(.monotonic));
+    if (old != .none) entryOf(old).active.remove(me, .release);
+    c.loaded.store(0, .seq_cst);
+    c.slots = [_]Slot{.{}} ** SLOTS;
+    c.victim = 0;
+    c.loading.store(false, .seq_cst);
+    c.missed.store(false, .seq_cst);
+}
+
+/// The PML4 `s` was last loaded with; 0 if never.
+pub fn rootOf(s: Space) u64 {
+    if (s == .none) return 0;
+    return entryOf(s).root.load(.monotonic);
+}
+
+/// CR3 = `root`, tagged for `s` on this CPU. Interrupts off inside: `loaded`
+/// has to name what is in THIS CPU's CR3.
+pub fn load(root: u64, s: Space) void {
+    const flags = saveAndDisable();
+    defer restore(flags);
+    const me = smp.myCpuId();
+    const aligned = root & ~cr.cr3.PCID_MASK;
+    if (me >= smp.MAX_CPUS) return cr.cr3.write(aligned);
+    const c = &cpu_tlb[me];
+    c.loading.store(true, .seq_cst);
+    loadOn(c, me, aligned, s);
+    c.loading.store(false, .seq_cst);
+    if (c.missed.swap(false, .seq_cst)) {
+        // Which slot that flush was for could not be told mid-load: all of
+        // what is loaded now, generation read first.
+        const now: Space = @enumFromInt(c.loaded.load(.monotonic));
+        if (now != .none and protect.pcid_supported) {
+            const gen = entryOf(now).gen.load(.acquire);
+            cr.flushTlb();
+            c.slots[c.slot].gen = gen;
+        } else cr.flushTlb();
+    }
+    // After the CR3 write: until then the old PML4 is still in use.
+    cr3_pml4[me].store(aligned, .seq_cst);
+    cr3_loader[me] = @returnAddress();
+}
+
+fn loadOn(c: *CpuTlb, me: u8, aligned: u64, s: Space) void {
+    const old: Space = @enumFromInt(c.loaded.load(.monotonic));
+    if (s == .none) {
+        cr.cr3.write(aligned);
+        c.loaded.store(0, .seq_cst);
+        // Out of `old`'s set only now: until CR3 left its tables, a flush
+        // of it had to reach this CPU.
+        if (old != .none) entryOf(old).active.remove(me, .release);
+        return;
+    }
+    const e = entryOf(s);
+    const id = e.id.load(.monotonic);
+    if (id == 0) @panic("pcid: loading an address space that was freed");
+    e.root.store(aligned, .monotonic);
+    if (old != s) {
+        e.active.add(me, .seq_cst);
+        c.loaded.store(@intFromEnum(s), .seq_cst);
+    } else std.debug.assert(e.active.load(.monotonic).has(me));
+    const gen = e.gen.load(.seq_cst);
+    if (!protect.pcid_supported) {
+        cr.cr3.write(aligned);
+    } else {
+        const k = slotFor(c, id);
+        const keep = c.slots[k].id == id and c.slots[k].gen == gen;
+        if (c.slots[k].id != id) {
+            _ = evictions.fetchAdd(1, .monotonic);
+        } else if (!keep) {
+            _ = stale.fetchAdd(1, .monotonic);
+        } else {
+            _ = kept.fetchAdd(1, .monotonic);
+        }
+        c.slots[k] = .{ .id = id, .gen = gen };
+        c.slot = k;
+        cr.cr3.write(aligned | (@as(u64, k) + 1) | (if (keep) cr.cr3.NOFLUSH else 0));
+    }
+    if (old != .none and old != s) entryOf(old).active.remove(me, .release);
+}
+
+/// The slot holding `id` here, or the one it takes over.
+fn slotFor(c: *CpuTlb, id: u64) u8 {
+    for (c.slots, 0..) |sl, k| {
+        if (sl.id == id) return @intCast(k);
+    }
+    const k = c.victim;
+    c.victim = if (k + 1 == SLOTS) 0 else k + 1;
+    return k;
+}
+
+/// The kernel tables, PCID 0.
+pub fn loadKernel(kernel_root: u64) void {
+    load(kernel_root, .none);
+}
+
+/// What is loaded here, to go back to after an excursion.
+pub const Saved = struct { root: u64, space: Space };
+
+pub fn save() Saved {
+    const flags = saveAndDisable();
+    defer restore(flags);
+    const me = smp.myCpuId();
+    const s: Space = if (me < smp.MAX_CPUS) @enumFromInt(cpu_tlb[me].loaded.load(.monotonic)) else .none;
+    return .{ .root = cr.cr3.read() & ~cr.cr3.PCID_MASK, .space = s };
+}
+
+pub fn restoreSaved(v: Saved) void {
+    load(v.root, v.space);
+}
+
+/// This CPU's part of a flush of `s` (id `id`) that brought it to generation
+/// `gen`: `pages` pages from `start`, or all of it (pages 0). Interrupts
+/// off. A CPU that does not have `s` loaded does nothing: its next load
+/// flushes.
+///
+/// Answered as "missed" in the middle of a load (an NMI's poll), the flush
+/// is done when the load ends, after the sender has gone on. That is safe
+/// because the rest of the load and the NMI handler touch no user memory.
+pub fn flushLoaded(s: Space, id: u64, gen: u64, start: u64, pages: u32) void {
+    const me = smp.myCpuId();
+    if (me >= smp.MAX_CPUS) return cr.flushTlb();
+    const c = &cpu_tlb[me];
+    if (c.loading.load(.seq_cst)) return c.missed.store(true, .seq_cst);
+    if (c.loaded.load(.monotonic) != @intFromEnum(s)) return;
+    if (s == .none or !protect.pcid_supported) {
+        // Every load flushes: only what is loaded can be stale.
+        if (pages == 0) cr.flushTlb() else invlpgRange(start, pages);
+        return;
+    }
+    const sl = &c.slots[c.slot];
+    // A late flush of a space gone since, its entry passed on: not ours.
+    if (sl.id != id) return;
+    if (gen <= sl.gen) return; // a full flush here since covered it
+    if (pages != 0 and gen == sl.gen + 1) {
+        invlpgRange(start, pages);
+        sl.gen = gen;
+        return;
+    }
+    // Some flush in between did not reach this slot (a migration's bump, a
+    // hypercall): all of it. The generation is read first, so the flush
+    // covers every change made before the read.
+    const now = entryOf(s).gen.load(.acquire);
+    cr.flushTlb();
+    sl.gen = now;
+}
+
+pub fn invlpgRange(start: u64, pages: u32) void {
+    var k: u32 = 0;
+    while (k < pages) : (k += 1) {
+        asm volatile ("invlpg (%[v])"
+            :
+            : [v] "r" (start + @as(u64, k) * 0x1000),
+            : .{ .memory = true });
+    }
+}
+
+/// The space CPU `cpu` has loaded (.none: kernel tables), for diagnostics.
+pub fn loadedOn(cpu: u8) Space {
+    if (cpu >= smp.MAX_CPUS) return .none;
+    return @enumFromInt(cpu_tlb[cpu].loaded.load(.monotonic));
+}
 
 /// pmm tripwire: `frame` is being freed by the caller at `freer_ra`. If it is
 /// some CPU's PML4, the free-frame canary is about to land on that CPU's
@@ -133,234 +366,21 @@ pub fn reportIfLoaded(frame: u64, freer_ra: usize) void {
     }
 }
 
-/// The PCID `cpu` has in CR3 right now (0 = kernel tables or untracked).
-pub inline fn loadedOn(cpu: u8) u16 {
-    if (cpu >= smp.MAX_CPUS) return 0;
-    return cpu_tlb[cpu].loaded.load(.seq_cst);
-}
-
-// Stats — surfaced by procfs/sysmon for visibility.
-pub var alloc_count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
-pub var free_count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
-pub var preserve_hits: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
-pub var flush_misses: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
-/// Count of eager clears: a CPU loaded a CR3 with a different user PCID,
-/// INVPCID-flushed the previous user PCID's entries on this CPU, and
-/// removed its bit from that PCID's cpumask.
-pub var eager_clears: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
-
-/// Read the per-PCID cpumask. Returns 0 for invalid PCIDs (caller treats as
-/// "nobody has loaded this PCID" — sender does its local flush and skips the
-/// IPI block entirely). `tlb.doShootdown` is the sole consumer.
-pub inline fn cpumaskOf(p: u16) u32 {
-    if (p == 0 or p >= MAX_PCID) return 0;
-    return pcid_cpumask[p].load(.acquire);
-}
-
-/// Allocate a fresh PCID. Returns 0 if PCID is unsupported on this CPU
-/// (PCB.pcid stays 0 and loadCr3 falls back to plain CR3 writes).
-pub fn alloc() u16 {
-    if (!protect.pcid_supported) return 0;
-    alloc_lock.acquire();
-    defer alloc_lock.release();
-
-    var attempts: u16 = 0;
-    var p: u16 = next_hint;
-    while (attempts < MAX_PCID) : (attempts += 1) {
-        if (p == 0) p = 1;
-        if (!in_use[p]) {
-            in_use[p] = true;
-            _ = global_gen[p].fetchAdd(1, .acq_rel);
-            next_hint = if (p + 1 >= MAX_PCID) 1 else p + 1;
-            _ = alloc_count.fetchAdd(1, .monotonic);
-            return p;
-        }
-        p = if (p + 1 >= MAX_PCID) 1 else p + 1;
-    }
-    debug.klog("[pcid] alloc exhausted (MAX_PCID={d}); falling back to PCID 0\n", .{MAX_PCID});
-    return 0;
-}
-
-pub fn free(p: u16) void {
-    if (p == 0 or p >= MAX_PCID) return;
-    alloc_lock.acquire();
-    defer alloc_lock.release();
-    if (!in_use[p]) return;
-    in_use[p] = false;
-    _ = global_gen[p].fetchAdd(1, .acq_rel);
-    // Clear the cpumask: any CPU that loaded this PCID will see the gen
-    // mismatch on its next CR3 load of a REUSED slot and full-flush, so the
-    // old entries don't leak into the new owner's working set. Resetting the
-    // mask to 0 lets the new owner's cpumask grow organically from its own
-    // loads.
-    pcid_cpumask[p].store(0, .release);
-    _ = free_count.fetchAdd(1, .monotonic);
-}
-
-/// Write CR3 with PCID tagging + preserve-TLB hint.
-/// `pml4_phys` should be 4 KiB aligned; the low 12 bits are forced to
-/// `pcid` and bit 63 is set when the per-CPU generation says this PCID's
-/// TLB entries are still coherent.
-///
-/// Runs with interrupts off and reads its own CPU id: `loaded` must name
-/// what is in THIS CPU's CR3, and a caller preempted after reading its id
-/// (the third argument, kept for the call sites) could be elsewhere by now.
-pub fn loadCr3(pml4_phys: u64, pcid: u16, _: u8) void {
-    var flags: u64 = undefined;
-    asm volatile ("pushfq; pop %[f]; cli"
-        : [f] "=r" (flags),
-    );
-    defer if (flags & cr.rflags.IF != 0) asm volatile ("sti");
-    const cpu_id = smp.myCpuId();
-    const aligned = pml4_phys & ~cr.cr3.PCID_MASK;
-    const tracked = cpu_id < smp.MAX_CPUS;
-    // After the CR3 write (deferred): until then the old PML4 is still in use.
-    defer if (tracked) {
-        cr3_pml4[cpu_id].store(aligned, .seq_cst);
-        cr3_loader[cpu_id] = @returnAddress();
-    };
-
-    if (!protect.pcid_supported or pcid == 0 or pcid >= MAX_PCID) {
-        // Kernel tables (or no PCIDs). The last user PCID stays lazily
-        // loaded: its entries are unusable under PCID 0, senders skip this
-        // CPU, and the generation they bump flushes them if it comes back.
-        // CR3 first: until it has left the user tables a sender must still
-        // count this CPU (they may be freeing them).
-        cr.cr3.write(aligned);
-        if (tracked) cpu_tlb[cpu_id].loaded.store(0, .seq_cst);
-        return;
-    }
-    if (!tracked) {
-        cr.cr3.write(aligned | @as(u64, pcid));
-        return;
-    }
-    const bit = @as(u32, 1) << @as(u5, @intCast(cpu_id));
-    // Record our presence in this PCID's cpumask BEFORE writing CR3. A
-    // concurrent sender of a shootdown for `pcid` that reads the mask after
-    // our `fetchOr` will include us in its IPI fan-out and flush any TLB
-    // entries we then cache. A sender that reads BEFORE our fetchOr misses
-    // us, but our TLB for this PCID is still empty at that instant (no PT
-    // walks for this AS have happened on this CPU yet), so safe.
-    _ = pcid_cpumask[pcid].fetchOr(bit, .acq_rel);
-    // `loaded` before the generation read; a sender bumps the generation
-    // before reading `loaded`. Either it sees us and IPIs, or we see its
-    // bump and flush here.
-    cpu_tlb[cpu_id].loaded.store(pcid, .seq_cst);
-    var preserve: u64 = cr.cr3.NOFLUSH;
-    const g = global_gen[pcid].load(.seq_cst);
-    if (local_gen[cpu_id][pcid] != g) {
-        local_gen[cpu_id][pcid] = g;
-        preserve = 0;
-        _ = flush_misses.fetchAdd(1, .monotonic);
-    } else {
-        _ = preserve_hits.fetchAdd(1, .monotonic);
-    }
-    cr.cr3.write(aligned | @as(u64, pcid) | preserve);
-
-    // Eager clear of the previous user PCID, now that a different one is
-    // in: INVPCID-flush its entries and drop our cpumask bit, so its
-    // shootdowns stop counting us. After the CR3 write, so nothing on this
-    // CPU can refill it in between. Flush BEFORE clearing the bit: a sender
-    // that snapshots the mask first gets a correct no-op ack. Gated on
-    // INVPCID — without it the flush would have to drop every PCID's
-    // entries, which costs more than it saves.
-    const prev = cpu_tlb[cpu_id].lazy;
-    cpu_tlb[cpu_id].lazy = pcid;
-    if (prev != 0 and prev != pcid and prev < MAX_PCID and protect.invpcid_supported) {
-        invpcid(.single_context, prev, 0);
-        _ = pcid_cpumask[prev].fetchAnd(~bit, .acq_rel);
-        _ = eager_clears.fetchAdd(1, .monotonic);
-    }
-}
-
-/// Restore a saved CR3 value (`mov %cr3, %rax` snapshot). The saved value
-/// already encodes PCID in bits[11:0]; we re-derive bit 63 from the
-/// per-CPU generation tracker since CR3 reads don't return bit 63.
-pub fn restoreSaved(saved_cr3: u64, cpu_id: u8) void {
-    const pml4_phys = saved_cr3 & ~cr.cr3.PCID_MASK;
-    const pcid: u16 = @truncate(saved_cr3 & cr.cr3.PCID_MASK);
-    loadCr3(pml4_phys, pcid, cpu_id);
-}
-
-/// Bump the global generation for `pcid` at the start of a shootdown, before
-/// the sender reads any CPU's `loaded`: every CPU then flushes this PCID on
-/// its next `loadCr3(pcid, ...)`. That is what covers the CPUs the sender
-/// does not IPI (holding the PCID lazily, or loading it concurrently — see
-/// loadCr3's ordering).
-///
-/// For CPUs that are IPI'd it is belt-and-suspenders for .single_context
-/// (INVPCID type 1). For .single_page (INVPCID type 0) it is LOAD-BEARING
-/// under nested virt: type-0 has been observed to under-invalidate on a
-/// peer, and this full-PCID flush on the peer's next CR3 load is what
-/// guarantees a migrated process never reads through the stale (pcid, va)
-/// entry. See doShootdown for the full rationale. Returns the new
-/// generation for markFlushed; 0 when PCIDs are off.
-pub fn bumpGen(pcid: u16) u32 {
-    if (!protect.pcid_supported or pcid == 0 or pcid >= MAX_PCID) return 0;
-    return global_gen[pcid].fetchAdd(1, .seq_cst) +% 1;
-}
-
-/// The sender flushed `pcid` on `cpu_id` while running it (INVLPG on the
-/// loaded tag is reliable): skip the full flush its next reload would do.
-/// A later bump still wins — the stored value then lags the global one.
-pub fn markFlushed(pcid: u16, cpu_id: u8, gen: u32) void {
-    if (!protect.pcid_supported or pcid == 0 or pcid >= MAX_PCID) return;
-    if (cpu_id >= smp.MAX_CPUS) return;
-    local_gen[cpu_id][pcid] = gen;
-}
-
-/// Force EVERY CPU (including the caller's) to drop any cached (pcid, *) TLB
-/// entries before its next use of `pcid`, via the reliable CR3-reload flush:
-/// the next `loadCr3(pcid)` sees the gen mismatch and writes CR3 with bit
-/// 63 = 0 (a hardware non-global flush for the loaded PCID — NOT INVPCID,
-/// so it sidesteps the type-0/type-1 under-invalidation observed under
-/// nested virt; see bumpGen).
-///
-/// Called from sched.migrate when a task moves between CPUs. A task builds
-/// up (pcid, va) TLB entries on its old CPU; the COW / lazy-remap paths
-/// (handleCowFault, the present-no-USER → USER lazy fault-in) flush only
-/// LOCALLY — no shootdown, no gen bump — when the AS is live on no other
-/// CPU (a COW copy shoots down otherwise; permission upgrades never need
-/// to). Migration breaks that: the destination CPU's preserve-on-reload could
-/// otherwise resurrect a stale (pcid, va) entry, and the source CPU keeps its
-/// own stale entries until it next runs a different PCID. One global_gen bump
-/// closes both: no markFlushed follows it, so the migrating (destination)
-/// CPU itself also flushes on the imminent dispatch.
-/// Bumps between successive migrations collapse to one flush per reload.
-pub fn invalidateForMigration(pcid: u16) void {
-    if (!protect.pcid_supported or pcid == 0 or pcid >= MAX_PCID) return;
-    _ = global_gen[pcid].fetchAdd(1, .acq_rel);
-}
-
 // ---------------------------------------------------------------------------
-// INVPCID — selective TLB invalidation
+// INVPCID (SDM Vol 2). The descriptor is 16 bytes: the PCID in bits 11:0 of
+// the first qword (the rest reserved), the linear address in the second.
+// The kernel flushes with INVLPG and CR3 loads; INVPCID serves the global
+// flush (type 2) once tlb.selfTest has seen it work, and the self-test.
 // ---------------------------------------------------------------------------
-//
-// INVPCID gives us per-(PCID, VA) and per-PCID flushes without the
-// blunt-instrument cost of `mov cr3, cr3` (which flushes all non-global
-// entries for the currently-loaded PCID and leaves other PCIDs' entries
-// stale).
-//
-// The descriptor is a 16-byte memory operand: bits[11:0] of the first
-// qword carry the PCID, bits[63:12] are reserved (must be zero); the
-// second qword is the linear address (only used by type 0). The "type"
-// is passed in a register operand (1..3 are the documented values).
-//
-// Spec ref: Intel SDM Vol 2 — INVPCID instruction.
 
 pub const InvpcidType = enum(u64) {
-    /// Type 0: invalidate one (PCID, linear-address) mapping. Cheapest;
-    /// other entries for the same PCID survive.
+    /// One (PCID, address) mapping.
     address = 0,
-    /// Type 1: invalidate all entries for the named PCID (except globals).
-    /// Drop-in replacement for `mov cr3, cr3` that doesn't touch other
-    /// PCIDs' TLB working sets on the target CPU.
+    /// Every entry of the PCID except globals.
     single_context = 1,
-    /// Type 2: invalidate all entries across all PCIDs INCLUDING globals.
-    /// Kernel-mapping changes only.
+    /// Everything, globals included.
     all_with_globals = 2,
-    /// Type 3: invalidate all entries across all PCIDs EXCEPT globals.
-    /// Equivalent to a CR3 toggle that lands back on the same PML4.
+    /// Everything but globals.
     all_except_globals = 3,
 };
 
@@ -369,9 +389,7 @@ const InvpcidDescriptor = extern struct {
     linear_address: u64,
 };
 
-/// Issue an INVPCID. Caller is responsible for checking
-/// `protect.invpcid_supported`; this function does NOT gate on it
-/// (#UD on unsupported CPUs).
+/// #UD without protect.invpcid_supported: the caller checks.
 pub inline fn invpcid(t: InvpcidType, p: u16, va: u64) void {
     var desc: InvpcidDescriptor = .{
         .pcid_and_reserved = @as(u64, p) & 0xFFF,
@@ -383,4 +401,17 @@ pub inline fn invpcid(t: InvpcidType, p: u16, va: u64) void {
         : [d] "r" (&desc),
           [t] "r" (ty),
         : .{ .memory = true });
+}
+
+inline fn saveAndDisable() u64 {
+    var flags: u64 = undefined;
+    asm volatile ("pushfq; pop %[f]; cli"
+        : [f] "=r" (flags),
+        :
+        : .{ .memory = true });
+    return flags;
+}
+
+inline fn restore(flags: u64) void {
+    if (flags & cr.rflags.IF != 0) asm volatile ("sti" ::: .{ .memory = true });
 }

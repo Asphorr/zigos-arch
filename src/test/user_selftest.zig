@@ -141,6 +141,8 @@ fn heapPools() void {
 fn vmallocRounds() void {
     const SIZES = [_]usize{ 16 * 1024, 36 * 1024, 300 * 1024 };
     const ROUNDS: u32 = 200;
+    // What was freed waits for the next purge with its frames: not a leak.
+    _ = vmalloc.purge();
     const pages_before = vmalloc.pagesInUse();
     const regions_before = vmalloc.liveRegions();
     const frames_before = pmm.freeFrameCount();
@@ -164,6 +166,7 @@ fn vmallocRounds() void {
             heap.kfreeAuto(p);
         }
     }
+    _ = vmalloc.purge();
     const pages_after = vmalloc.pagesInUse();
     const regions_after = vmalloc.liveRegions();
     const frames_after = pmm.freeFrameCount();
@@ -193,10 +196,12 @@ pub fn taskEntry() callconv(.c) noreturn {
         // called a failure.
         for (0..2) |round| {
             process.kernelSleepMs(50);
+            _ = vmalloc.purge();
             const before = pmm.freeFrameCount();
             const until = run + c.counted_runs;
             while (run < until) : (run += 1) check(c, run);
             process.kernelSleepMs(50);
+            _ = vmalloc.purge();
             const after = pmm.freeFrameCount();
             const drift: u32 = before -| after;
             serial.print("[usertest] {s}: free frames {d} -> {d} over {d} runs (drift {d}, limit {d})\n", .{ c.path, before, after, c.counted_runs, drift, DRIFT_LIMIT });

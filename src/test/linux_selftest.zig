@@ -564,18 +564,22 @@ pub fn taskEntry() callconv(.c) noreturn {
             continue;
         }
         var run: u32 = 0;
-        // TCP's idle ring blocks are a cache, not a leak: out of both counts.
+        // TCP's idle ring blocks are a cache, not a leak, and vmalloc's
+        // freed regions wait for one TLB flush: out of both counts.
         const net = @import("../net/net.zig");
+        const vmalloc = @import("../mm/vmalloc.zig");
         while (run < WARMUP_RUNS) : (run += 1) check(c, run);
         // Twice before it is a leak, as in mode 18.
         for (0..2) |round| {
             process.kernelSleepMs(50);
             net.trimRings(0);
+            _ = vmalloc.purge();
             const before = pmm.freeFrameCount();
             const until = run + COUNTED_RUNS;
             while (run < until) : (run += 1) check(c, run);
             process.kernelSleepMs(50);
             net.trimRings(0);
+            _ = vmalloc.purge();
             const after = pmm.freeFrameCount();
             const drift: u32 = before -| after;
             const sep: []const u8 = if (c.args.len != 0) " " else "";

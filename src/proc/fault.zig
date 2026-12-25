@@ -18,6 +18,7 @@ const swap = @import("../mm/swap.zig");
 const Phys = @import("../util/addr.zig").Phys;
 const pte_mod = @import("../mm/pte.zig");
 const smp = @import("../cpu/smp.zig");
+const Space = @import("../cpu/mmu/pcid.zig").Space;
 
 const process = @import("process.zig");
 const race_delay = @import("../debug/race_delay.zig");
@@ -131,7 +132,7 @@ fn mapShmPageReclaiming(pd: [*]align(4096) u64, lead: *PCB, r: process.LazyRegio
     if (res == .no_frame and pmm.tryReclaim(1) > 0) res = mapShmPage(pd, r, va_aligned);
     var tries: u8 = 0;
     while (res == .no_frame and tries < 8) : (tries += 1) {
-        if (reclaimViaSwap(pd, lead, va_aligned, lead.pcid, swapWant()) == 0) break;
+        if (reclaimViaSwap(pd, lead, va_aligned, lead.space, swapWant()) == 0) break;
         res = mapShmPage(pd, r, va_aligned);
     }
     return res;
@@ -458,33 +459,13 @@ fn handleCowFault(pml4: [*]align(4096) u64, lead: *PCB, cr2: usize) bool {
 }
 
 /// Drop stale translations of `va` after a COW break pointed it at a new
-/// frame. Threads share the lead's PCID, so a peer CPU running one of them
-/// may still read the old frame; single-threaded, only this CPU can.
+/// frame: here, and on every CPU that has the space loaded (a thread of
+/// it, or an io_uring worker on its owner's tables).
 /// (Permission upgrades need no peer flush: a stale entry makes a user
 /// access fault spuriously, see handleUserPageFault, and kernel writes go
 /// through ensureUserRangeFor, which drops it first.)
 fn flushCowBreak(lead: *PCB, va: usize) void {
-    const tlb = @import("../cpu/mmu/tlb.zig");
-    const spinlock = @import("spinlock.zig");
-    const me = spinlock.pinPreemption();
-    defer spinlock.unpinPreemption(me);
-    if (lead.pcid != 0) {
-        tlb.flushUserPage(lead.pcid, va, me);
-        return;
-    }
-    // PCID 0 (no PCIDs, or the allocator ran dry): no cpumask to consult.
-    // Shared when other threads exist or the caller isn't one of them (an
-    // io_uring worker breaking COW for its owner) — a full broadcast then.
-    const cur_tgid: u8 = if (process.currentPCB()) |p| p.tgid else 0xFF;
-    if (cur_tgid != lead.tgid or process.countThreadsInGroup(lead.tgid) > 1) {
-        tlb.shootdownPage(0, va);
-    } else {
-        asm volatile ("invlpg (%[addr])"
-            :
-            : [addr] "r" (va),
-            : .{ .memory = true }
-        );
-    }
+    @import("../cpu/mmu/tlb.zig").flushPage(.{ .space = lead.space }, va);
 }
 
 /// Fault-in one page of a cache-backed (ext2 file mmap) region `r` at
@@ -507,7 +488,7 @@ fn faultInCachePageReclaiming(pd: [*]align(4096) u64, lead: *PCB, r: process.Laz
     if (res == .no_frame and pmm.tryReclaim(1) > 0) res = faultInCachePage(pd, r, va_aligned);
     var tries: u8 = 0;
     while (res == .no_frame and tries < 8) : (tries += 1) {
-        if (reclaimViaSwap(pd, lead, va_aligned, lead.pcid, swapWant()) == 0) break;
+        if (reclaimViaSwap(pd, lead, va_aligned, lead.space, swapWant()) == 0) break;
         res = faultInCachePage(pd, r, va_aligned);
     }
     return res;
@@ -750,7 +731,7 @@ pub fn handleKernelUserFault(cr2: usize, error_code: u64, saved_rflags: u64, sav
             // once, then this process's cold pages to swap (not under a
             // sleeping lock: that waits for the disk).
             if (attempt == 0 and pmm.tryReclaim(1) > 0) continue;
-            if (!lock_free or reclaimViaSwap(pd, lead, page, lead.pcid, swapWant()) == 0) break;
+            if (!lock_free or reclaimViaSwap(pd, lead, page, lead.space, swapWant()) == 0) break;
         }
         oom = !resolved and cowLacksFrame(pd, lead, page);
     }
@@ -815,7 +796,7 @@ var kernel_user_faults: u64 = 0;
 /// so a linear >RAM workload stays O(n), and ITER_CAP bounds per-call work.
 /// Skips `skip_va` (the page currently being faulted in). Returns frames freed;
 /// no-op if swap is unavailable.
-fn reclaimViaSwap(pml4: [*]align(4096) u64, lead: *PCB, skip_va: usize, pcid: u16, want: usize) usize {
+fn reclaimViaSwap(pml4: [*]align(4096) u64, lead: *PCB, skip_va: usize, space: Space, want: usize) usize {
     if (!swap.available or lead.regions.len == 0) return 0;
     const paging = @import("../mm/paging.zig");
     var freed: usize = 0;
@@ -895,7 +876,7 @@ fn reclaimViaSwap(pml4: [*]align(4096) u64, lead: *PCB, skip_va: usize, pcid: u1
                         }
                     } else if (region_has_source and (pte & paging.DIRTY) == 0) {
                         swap.trace("discard_call va=0x{X}", .{va});
-                        const dok = swap.discardFrame(pte_ptr, va, pcid);
+                        const dok = swap.discardFrame(pte_ptr, va, space);
                         swap.trace("discard_ret ok={any}", .{dok});
                         // Clean file-backed page: drop the PTE, no NVMe write.
                         // handleUserPageFault will reload from `source` on next
@@ -907,13 +888,13 @@ fn reclaimViaSwap(pml4: [*]align(4096) u64, lead: *PCB, skip_va: usize, pcid: u1
                             freed += 1;
                         } else {
                             swap.trace("evict_call va=0x{X}", .{va});
-                            const eok = swap.evictFrame(pte_ptr, va, pcid);
+                            const eok = swap.evictFrame(pte_ptr, va, space);
                             swap.trace("evict_ret ok={any}", .{eok});
                             if (eok) freed += 1;
                         }
                     } else {
                         swap.trace("evict_call va=0x{X}", .{va});
-                        const eok = swap.evictFrame(pte_ptr, va, pcid);
+                        const eok = swap.evictFrame(pte_ptr, va, space);
                         swap.trace("evict_ret ok={any}", .{eok});
                         if (eok) freed += 1;
                     }
@@ -944,7 +925,7 @@ const SwapInOutcome = enum { not_swapped, paged_in, oom };
 /// swapped-out user buffer handed to a syscall is paged in rather than failing
 /// validation with E_FAULT. This is what makes evicting ANY user page (not just
 /// Phase 2's anon-only subset) safe: the kernel can always fault it back in.
-fn trySwapInPage(pd: [*]align(4096) u64, lead: *PCB, va: usize, prot: u8, pcid: u16) SwapInOutcome {
+fn trySwapInPage(pd: [*]align(4096) u64, lead: *PCB, va: usize, prot: u8, space: Space) SwapInOutcome {
     if (!swap.available) return .not_swapped;
     const sp = vmm.userPtePtr(pd, va) orelse return .not_swapped;
     // Traced only for a page that is on swap or on its way there: every
@@ -980,11 +961,11 @@ fn trySwapInPage(pd: [*]align(4096) u64, lead: *PCB, va: usize, prot: u8, pcid: 
     const free_pre = pmm.freeFrameCount();
     if (free_pre < 64) {
         if (trace) swap.trace("reclaim_begin free={d}", .{free_pre});
-        const freed = reclaimViaSwap(pd, lead, va, pcid, 64);
+        const freed = reclaimViaSwap(pd, lead, va, space, 64);
         if (trace) swap.trace("reclaim_end freed={d} free_post={d}", .{ freed, pmm.freeFrameCount() });
     }
     if (trace) swap.trace("swapInFrame_begin", .{});
-    const ok = swap.swapInFrame(sp, va, vmm.protToMapFlags(prot), pcid);
+    const ok = swap.swapInFrame(sp, va, vmm.protToMapFlags(prot), space);
     if (trace) swap.trace("swapInFrame_end ok={any}", .{ok});
     if (ok) return .paged_in;
     return .oom;
@@ -998,12 +979,10 @@ pub fn handleUserPageFault(cr2: usize, error_code: u64) bool {
     // Re-enable IRQs. #PF entered via interrupt gate (IF=0), but cr2 and
     // error_code are already in registers, so we won't lose them on a nested
     // fault. From here on the handler may yield (blockOn in swapInFrame /
-    // writePage) and call tlb.shootdownPage, which IPIs peers and waits for
-    // ACKs. If a peer is ALSO in this handler with IF=0, its IPI never fires
-    // and we deadlock. Linux does exactly this in do_page_fault. The handler
-    // is already preemption-safe — blockOn yields, all PTE mutations are CAS,
-    // and nested #PF (kernel-stack growth) is fine because every #PF gets
-    // a fresh stack frame.
+    // writePage) and flush other CPUs' TLBs. Linux does exactly this in
+    // do_page_fault. The handler is already preemption-safe — blockOn
+    // yields, all PTE mutations are CAS, and nested #PF (kernel-stack
+    // growth) is fine because every #PF gets a fresh stack frame.
     asm volatile ("sti");
     const cur = smp.currentPid() orelse return false;
     const pcb = &process.procs[cur];
@@ -1079,7 +1058,7 @@ fn resolveFault(cur: usize, pcb: *PCB, pd: [*]align(4096) u64, lead: *PCB, cr2: 
             if (pmm.tryReclaim(1) > 0) copied = handleCowFault(pd, lead, cr2);
             var tries: u8 = 0;
             while (!copied and tries < 8) : (tries += 1) {
-                if (reclaimViaSwap(pd, lead, cr2 & ~@as(usize, 0xFFF), lead.pcid, swapWant()) == 0) break;
+                if (reclaimViaSwap(pd, lead, cr2 & ~@as(usize, 0xFFF), lead.space, swapWant()) == 0) break;
                 copied = handleCowFault(pd, lead, cr2);
             }
             if (!copied and cowLacksFrame(pd, lead, cr2)) {
@@ -1218,7 +1197,7 @@ fn resolveFault(cur: usize, pcb: *PCB, pd: [*]align(4096) u64, lead: *PCB, cr2: 
     // frame was reclaimed. swap_failed => genuine OOM swapping in; skip the
     // fresh-alloc and fall through to the OOM-kill.
     var swap_failed = false;
-    switch (trySwapInPage(pd, lead, va_aligned, r.prot, lead.pcid)) {
+    switch (trySwapInPage(pd, lead, va_aligned, r.prot, lead.space)) {
         .paged_in => {
             @import("../debug/kdbg.zig").pfEvent(@intCast(cur), cr2, @truncate(error_code), 0, true);
             return .handled;
@@ -1269,7 +1248,7 @@ fn resolveFault(cur: usize, pcb: *PCB, pd: [*]align(4096) u64, lead: *PCB, cr2: 
                     const reserve = pmm.userReserveFrames();
                     const free_now = pmm.freeFrameCount();
                     const want: usize = if (free_now <= reserve) (reserve - free_now) + 16 else 16;
-                    if (reclaimViaSwap(pd, lead, va_aligned, lead.pcid, want) == 0) break;
+                    if (reclaimViaSwap(pd, lead, va_aligned, lead.space, want) == 0) break;
                     if (vmm.allocFillAndMapUserPage(pd, va_aligned, vmm.protToMapFlags(r.prot), fill)) |f3| {
                         frame_opt = f3;
                     } else |_| {}
@@ -1486,7 +1465,7 @@ fn prefaultPage(pd: [*]align(4096) u64, lead: *PCB, page: usize) bool {
     // syscall handed a large fully-swapped buffer swaps every page in
     // here (evict<->swap-in thrash if it exceeds RAM). Fine for normal
     // syscall buffers; a per-call swap-in cap is the fix if it bites.
-    switch (trySwapInPage(pd, lead, page, r.prot, lead.pcid)) {
+    switch (trySwapInPage(pd, lead, page, r.prot, lead.space)) {
         .paged_in => return true, // resident now (swapInFrame flushed this CPU)
         .oom => return true, // leave unmapped — the range check then fails -> clean E_FAULT
         .not_swapped => {}, // never-faulted page: fall through to fresh alloc + src copy

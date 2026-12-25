@@ -171,8 +171,8 @@ var last_io_calls: u64 = 0;
 var last_io_wait: u64 = 0;
 var last_bc: ext2_block.Stats = .{};
 var last_klog_bytes: u64 = 0;
-var last_shoot: u64 = 0;
-var last_lazy: u64 = 0;
+var last_flushes: u64 = 0;
+var last_xcalls: u64 = 0;
 
 /// Zero everything without printing. One caller at a time.
 pub fn reset() void {
@@ -240,15 +240,14 @@ pub noinline fn dumpAndReset(label: []const u8) void {
     var fe: [futex_ends.len]u64 = undefined;
     for (&fe, &futex_ends) |*d, *s| d.* = @atomicRmw(u64, s, .Xchg, 0, .monotonic);
     out("[lprof]   futex: wait woke {d}, changed {d}, timed out {d}; wake some {d}, none {d}\n", .{ fe[0], fe[1], fe[2], fe[3], fe[4] });
-    const shoot = tlb.n_shootdowns_full +% tlb.n_shootdowns_context +% tlb.n_shootdowns_page +% tlb.n_shootdowns_range;
-    const lazy = tlb.n_shootdowns_lazy_skipped;
-    out("[lprof]   tlb shootdowns: {d} (peers left to their reload: {d})\n", .{ shoot -% last_shoot, lazy -% last_lazy });
-    last_shoot = shoot;
-    last_lazy = lazy;
-    out("[lprof]   tlb by mode since boot: full {d}, context {d}, page {d}, range {d}; hypercall {d}, refused {d}\n", .{
-        tlb.n_shootdowns_full,          tlb.n_shootdowns_context,         tlb.n_shootdowns_page,
-        tlb.n_shootdowns_range,         tlb.n_shootdowns_via_hypercall,   tlb.n_shootdowns_hypercall_failed,
-    });
+    const ts = tlb.stats;
+    const flushes = ts.kernel_pages +% ts.kernel_all +% ts.space_pages +% ts.space_all;
+    const xc = ts.xcalls;
+    out("[lprof]   tlb flushes: {d} ({d} needed an xcall)\n", .{ flushes -% last_flushes, xc -% last_xcalls });
+    last_flushes = flushes;
+    last_xcalls = xc;
+    var line: [512]u8 = undefined;
+    out("[lprof]   {s}", .{tlb.render(&line)});
     const pcs = @import("../mm/page_cache.zig").statsSnapshot();
     out("[lprof]   page cache since boot: {d} inserts, {d} hits, {d} evictions; {d} checksum checks, {d} pages found changed\n", .{
         pcs.inserts, pcs.hits, pcs.evictions, pcs.verified, pcs.corrupt_seen,

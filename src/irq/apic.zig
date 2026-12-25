@@ -9,6 +9,7 @@ const msr = @import("../cpu/arch/msr.zig");
 const cpu_state = @import("../cpu/cpu_state.zig");
 const pit = @import("../time/pit.zig");
 const pic = @import("pic.zig");
+const kvm = @import("../virt/kvm.zig");
 
 // Local APIC + IOAPIC bases — stored as kernel-pointer VAs through the
 // physmap (PHYSMAP_BASE + phys). Phase 3 dropped PML4[0], so the raw
@@ -860,6 +861,10 @@ pub fn getLapicId() u32 {
 /// status bit because the write completes synchronously.
 fn icrSend(target_id: u32, command: u32) void {
     if (x2apic_active) {
+        // WRMSR to the x2APIC ICR does not wait for earlier stores: without
+        // the fence the IPI can arrive before the data it announces (SDM
+        // 3A 11.12.3; Linux's weak_wrmsr_fence).
+        asm volatile ("mfence; lfence" ::: .{ .memory = true });
         msr.write(lapicMsr(LAPIC_ICR_LO), (@as(u64, target_id) << 32) | @as(u64, command));
         return;
     }
@@ -878,6 +883,29 @@ pub fn sendSIPI(target_id: u32, vector: u8) void {
 
 pub fn sendIPI(target_id: u32, vector: u8) void {
     icrSend(target_id, @as(u32, vector));
+}
+
+/// (a) IPIs that left in a KVM multicast hypercall, and the hypercalls.
+pub var pv_ipis: u64 = 0;
+pub var pv_ipi_calls: u64 = 0;
+/// KVM's multicast call for two or more targets; xcall's A/B switch.
+pub var use_pv_ipi: bool = true;
+
+/// `vector` to each LAPIC id in `mask` (bit n = id n). Under KVM, two or
+/// more go in one hypercall instead of a VM exit per ICR write.
+pub fn sendIpiMany(mask: u64, vector: u8) void {
+    if (mask == 0) return;
+    if (use_pv_ipi and x2apic_active and @popCount(mask) > 1 and kvm.sendIpiMask(mask, vector)) {
+        _ = @atomicRmw(u64, &pv_ipis, .Add, @popCount(mask), .monotonic);
+        _ = @atomicRmw(u64, &pv_ipi_calls, .Add, 1, .monotonic);
+        return;
+    }
+    var m = mask;
+    while (m != 0) {
+        const id: u32 = @ctz(m);
+        m &= m - 1;
+        sendIPI(id, vector);
+    }
 }
 
 /// Send an NMI (Non-Maskable Interrupt) to `target_id`. Hardware delivers

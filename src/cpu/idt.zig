@@ -207,8 +207,8 @@ pub fn init() void {
     setGate(0x27, @intFromPtr(&misc_irq.isr_pic7_spurious), 0x8E);
     setGate(0x2F, @intFromPtr(&misc_irq.isr_pic15_spurious), 0x8E);
 
-    // TLB shootdown IPI (vector from mmu/tlb.zig). Receiver: full local TLB flush + ack.
-    setGate(@import("mmu/tlb.zig").TLB_VECTOR, @intFromPtr(&misc_irq.isr_tlb_shootdown), 0x8E);
+    // Cross-CPU calls (xcall.zig): TLB flushes among them.
+    setGate(@import("xcall.zig").VECTOR, @intFromPtr(&misc_irq.isr_xcall), 0x8E);
 
     // PMI (Performance Monitor Interrupt). LAPIC LVT.PMI delivers to this
     // vector when PMC0 overflows. Stub forwards saved RIP to pmu.onSample.

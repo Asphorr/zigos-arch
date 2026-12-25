@@ -25,11 +25,13 @@ pub const cr0 = struct {
         );
     }
 
+    /// WP, CD and PG change what a store does: no memory access may move
+    /// across it.
     pub inline fn write(value: u64) void {
         asm volatile ("movq %[value], %%cr0"
             :
             : [value] "r" (value),
-        );
+            : .{ .memory = true });
     }
 
     pub inline fn set(bits: u64) void {
@@ -110,11 +112,13 @@ pub const cr4 = struct {
         );
     }
 
+    /// A PGE or PCIDE change flushes the TLB, SMAP/SMEP change what an
+    /// access may touch: no memory access may move across it.
     pub inline fn write(value: u64) void {
         asm volatile ("movq %[value], %%cr4"
             :
             : [value] "r" (value),
-        );
+            : .{ .memory = true });
     }
 
     pub inline fn set(bits: u64) void {

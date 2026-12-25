@@ -42,10 +42,9 @@ pub fn registerLocks() void {
 /// reference; a GPU slot's pages are the host's. Caller holds as_lock.
 pub fn unmapFbLocked(lead: *process.PCB, pd: [*]align(4096) u64, pages: usize) void {
     if (pages == 0) return;
-    var rc: vmm.Reclaim = .{ .pcid = lead.pcid };
+    var rc: vmm.Reclaim = .{ .space = lead.space };
     _ = vmm.unmapUserRange(pd, FB_BASE, FB_BASE + pages * 4096, &rc);
-    @import("../cpu/mmu/tlb.zig").shootdownRange(lead.pcid, FB_BASE, pages);
-    rc.release();
+    rc.flush();
 }
 
 /// unmapFbLocked, if the group still has its address space.

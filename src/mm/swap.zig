@@ -21,6 +21,7 @@ const pmm = @import("pmm.zig");
 const paging = @import("paging.zig");
 const nvme = @import("../driver.zig").nvme;
 const tlb = @import("../cpu/mmu/tlb.zig");
+const Space = @import("../cpu/mmu/pcid.zig").Space;
 const smp = @import("../cpu/smp.zig");
 const process = @import("../proc/process.zig");
 const spinlock = @import("../proc/spinlock.zig");
@@ -429,7 +430,7 @@ pub fn teardownNonPresent(pte_ptr: *u64) bool {
 
 /// Evict one present user page to swap, freeing its physical frame. `pte_ptr`
 /// points at the live (present) leaf PTE; `va` is its user virtual address;
-/// `pcid` is the owning address space's PCID (for the TLB shootdown). Returns
+/// `space` is the owning address space (for the TLB flush). Returns
 /// true iff the frame was freed and the PTE rewritten to a swapped entry; on
 /// any failure (swap full / NVMe error / lost CAS race) the PTE and frame are
 /// left in a consistent state and the caller can retry.
@@ -465,7 +466,7 @@ pub fn teardownNonPresent(pte_ptr: *u64) bool {
 /// this code IS preemptible (device-IRQ epilogue → check_and_preempt_dynirq →
 /// schedule), and a thread demoted to .ready is torn down by
 /// killProcessWithStatus's case 3 without waiting for it to finish.
-pub fn evictFrame(pte_ptr: *u64, va: usize, pcid: u16) bool {
+pub fn evictFrame(pte_ptr: *u64, va: usize, space: Space) bool {
     // Non-atomic snapshot is fine because the CAS below rejects a stale
     // sample, but promote to atomicLoad for consistency with the sibling
     // @atomicLoad sites in teardownNonPresent / swapInFrame's CAS-loss path.
@@ -511,10 +512,10 @@ pub fn evictFrame(pte_ptr: *u64, va: usize, pcid: u16) bool {
     process.setInflightSlot(slot);
     spinlock.unpinPreemption(pin1);
     trace("evict_p2_shootdown_begin va=0x{X} slot={d}", .{ va, slot });
-    // Shootdown BEFORE writePage so peers' TLBs can't satisfy writes via the
-    // pre-CAS PRESENT entry. After shootdownPage returns, every CPU has
+    // Flush BEFORE writePage so peers' TLBs can't satisfy writes via the
+    // pre-CAS PRESENT entry. After flushPage returns, every CPU has
     // observed PRESENT=0; further writes fault and the handler will block.
-    tlb.shootdownPage(pcid, va);
+    tlb.flushPage(.{ .space = space }, va);
     trace("evict_p2_shootdown_end va=0x{X}", .{va});
 
     // --- Phase 2: write the frame contents to swap (may block under async) ---
@@ -529,14 +530,14 @@ pub fn evictFrame(pte_ptr: *u64, va: usize, pcid: u16) bool {
         // bail without double-freeing.
         race_delay.point();
         if (@cmpxchgStrong(u64, pte_ptr, inflight, original, .seq_cst, .seq_cst) == null) {
-            tlb.shootdownPage(pcid, va);
+            tlb.flushPage(.{ .space = space }, va);
         }
         // Clear + free as one indivisible step. Between them the slot is named
         // by nobody — the PTE is PRESENT again and the PCB channel is already
         // empty — so a kill in that gap leaks it. (Before the clear the pair is
         // consistent: reclaimInflightSlot frees the slot, destroyAddressSpace
-        // frees the frame via the PRESENT path.) The shootdown stays OUTSIDE
-        // the pin — doShootdown pins on its own account and waits for acks.
+        // frees the frame via the PRESENT path.) The flush stays OUTSIDE
+        // the pin — it waits for other CPUs.
         const pin_rb = spinlock.pinPreemption();
         process.clearInflightSlot();
         freeSlot(slot);
@@ -619,7 +620,7 @@ fn wakeSwapEvictWaiters(target: u32) void {
 /// re-loading from `source` would produce, so dropping it is lossless. If
 /// DIRTY is set the page has user modifications and MUST go through
 /// `evictFrame` (preserve via swap) instead of being discarded.
-pub fn discardFrame(pte_ptr: *u64, va: usize, pcid: u16) bool {
+pub fn discardFrame(pte_ptr: *u64, va: usize, space: Space) bool {
     const original = @atomicLoad(u64, pte_ptr, .acquire);
     if ((original & paging.PRESENT) == 0) return false;
     // Re-check DIRTY on OUR sample, not just the caller's. The caller
@@ -644,7 +645,7 @@ pub fn discardFrame(pte_ptr: *u64, va: usize, pcid: u16) bool {
     if (@cmpxchgStrong(u64, pte_ptr, original, 0, .seq_cst, .seq_cst)) |_| {
         return false;
     }
-    tlb.shootdownPage(pcid, va);
+    tlb.flushPage(.{ .space = space }, va);
     pmm.freeFrame(frame);
     const dc = @atomicRmw(u64, &pages_discarded, .Add, 1, .monotonic) + 1;
     if (dc == 1 or dc % 4096 == 0)
@@ -665,7 +666,7 @@ pub fn discardFrame(pte_ptr: *u64, va: usize, pcid: u16) bool {
 /// the present mapping, frees the slot, and flushes the VA. Returns false
 /// (PTE untouched, slot retained) if no frame is available or the read fails —
 /// the caller should free a frame (evict) and retry, or fall through.
-pub fn swapInFrame(pte_ptr: *u64, va: usize, flags: u64, pcid: u16) bool {
+pub fn swapInFrame(pte_ptr: *u64, va: usize, flags: u64, space: Space) bool {
     const original = @atomicLoad(u64, pte_ptr, .acquire);
     if (!pteIsSwapped(original)) {
         // Race-with-winner: between trySwapInPage's pteIsSwapped check
@@ -739,10 +740,9 @@ pub fn swapInFrame(pte_ptr: *u64, va: usize, flags: u64, pcid: u16) bool {
     }
     spinlock.unpinPreemption(pin_in);
     trace("swapIn CAS_WON shootdown va=0x{X}", .{va});
-    // Flush the stale not-present entry on peers AND this CPU (shootdownPage's
-    // flushLocalForMode INVLPG backstop) so the freshly-installed frame is
-    // visible immediately on the faulting CPU.
-    tlb.shootdownPage(pcid, va);
+    // Flush peers and this CPU so the freshly-installed frame is visible
+    // at once on the faulting CPU.
+    tlb.flushPage(.{ .space = space }, va);
     freeSlot(slot);
     trace("swapIn DONE", .{});
     const in_n = @atomicRmw(u64, &pages_in, .Add, 1, .monotonic) + 1;

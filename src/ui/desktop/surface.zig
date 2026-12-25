@@ -27,11 +27,8 @@ const MAX_WINDOWS: u32 = @import("../../config.zig").MAX_WINDOWS;
 // the narrow window between alloc/PTE-repoint and the publish step can be
 // observed mid-update by destroyGuiWindow — which then frees the OLD phys
 // block while growGuiFb is also freeing it (the 1789 freeFrame underflows
-// the kernel panics on). Mutex (not SpinLock) because growGuiFb calls
-// tlb.shootdownAll, which IPIs peer CPUs and waits for ACK — peers that
-// are also spinning on windows_lock with IRQs off would never ACK and
-// we'd hard-deadlock. The mutex sleeps the waiter through the scheduler
-// (IF stays on) so the shootdown still completes.
+// the kernel panics on). A Mutex: growGuiFb waits for other CPUs' TLB
+// flushes while it holds it, and the waiter sleeps instead of spinning.
 pub var gui_fb_realloc_lock: Mutex = .{};
 
 /// Grow window `idx`'s GUI framebuffer so the app can render crisply at
@@ -48,8 +45,8 @@ pub var gui_fb_realloc_lock: Mutex = .{};
 ///      abort, live mapping untouched), then overwrite the existing
 ///      [0,old_pages) PTEs in place (no unmapped gap → an app mid-write on
 ///      another CPU can't fault on GUI_FB_BASE);
-///   3. shoot down the app's PCID so no CPU can still reach the old frames
-///      (relies on the 2026-05-21 global-flush shootdown fix);
+///   3. flush the app's space on every CPU so none can still reach the
+///      old frames;
 ///   4. NULL the front + drain in-flight present snapshots, repoint the window,
 ///      then drop the old block's two refcounts + free its back buffers.
 /// The app learns the new stride via sysGetWindowAlloc on the `.resize` event
@@ -59,8 +56,7 @@ pub fn growGuiFb(idx: u8, need_w: u32, need_h: u32) bool {
     // this mutex) cannot observe gui_fb_phys_base / gui_alloc_w/h
     // mid-publish, and so it cannot race lines 836-840's OLD-frame
     // release against its own unmapGuiFB. windows_lock is NOT taken
-    // around shootdownAll — that would deadlock against a peer CPU
-    // spinning on windows_lock with IRQs off (it could not ACK our IPI).
+    // around the flush: a spinlock held across a wait for other CPUs.
     gui_fb_realloc_lock.acquire();
     defer gui_fb_realloc_lock.release();
 
@@ -137,7 +133,7 @@ pub fn growGuiFb(idx: u8, need_w: u32, need_h: u32) bool {
         pmm.acquireFrame(new_phys.add(i * 4096));
     }
     // Old frames are now unreachable from the app once its TLB is flushed.
-    @import("../../cpu/mmu/tlb.zig").shootdownAll(process.procs[pid].pcid);
+    @import("../../cpu/mmu/tlb.zig").flushAll(.{ .space = process.procs[pid].space });
 
     // Drain in-flight present snapshots BEFORE taking windows_lock — the
     // drain loop can spin millions of cycles waiting for a peer CPU's
