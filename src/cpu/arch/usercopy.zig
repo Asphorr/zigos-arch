@@ -210,13 +210,26 @@ pub fn strnlenUserRaw(user_ptr: usize, max: usize) ?usize {
     return null;
 }
 
-/// Retry cap for the fault-in layer. A retry only recurs if a page got
-/// re-evicted (or re-CoWed) in the window between fault-in and the copy
-/// resuming — each iteration makes byte progress or fails fault-in, so
-/// this bounds pathological eviction races, not normal operation (which
-/// takes 0 or 1 retries). Pub: external adopters running their own
-/// raw-copy/resolve loops (pipe) share the same cap.
-pub const MAX_FAULT_RETRIES: u8 = 4;
+/// When a copy that keeps faulting is given up. Fault-in and the copy are two
+/// steps, and between them the page can go again: another thread's
+/// madvise(MADV_DONTNEED), or eviction when memory is short. That is no fault
+/// of the caller's, and over a long buffer it happens again and again, so only
+/// the tries in a row that moved nothing count, and there are many of them. It
+/// has an end at all for a page that fault-in finds in order and the copy can
+/// not touch, which would be a bug here.
+pub const Retry = struct {
+    left: u8 = MAX,
+
+    const MAX: u8 = 200;
+
+    /// After a faulted copy that moved `moved` bytes: is it to be tried on?
+    pub fn again(self: *Retry, moved: usize) bool {
+        if (moved != 0) self.left = MAX;
+        if (self.left == 0) return false;
+        self.left -= 1;
+        return true;
+    }
+};
 
 /// Fault the user range in for READING (swap-in / lazy alloc — MAY BLOCK
 /// on disk I/O) and report whether every page is now present. This is the
@@ -246,12 +259,12 @@ pub fn copyFromUser(dst: []u8, user_src: usize) bool {
     if (dst.len == 0) return true;
     if (!memmap.userDataRangeOk(user_src, dst.len)) return false;
     var done: usize = 0;
-    var tries: u8 = 0;
+    var retry = Retry{};
     while (true) {
-        done += copyFromUserRaw(dst[done..], user_src + done);
+        const moved = copyFromUserRaw(dst[done..], user_src + done);
+        done += moved;
         if (done == dst.len) return true;
-        tries += 1;
-        if (tries > MAX_FAULT_RETRIES) return false;
+        if (!retry.again(moved)) return false;
         if (!faultInReadable(user_src + done, dst.len - done)) return false;
     }
 }
@@ -263,12 +276,12 @@ pub fn copyToUser(user_dst: usize, src: []const u8) bool {
     if (src.len == 0) return true;
     if (!memmap.userDataRangeOk(user_dst, src.len)) return false;
     var done: usize = 0;
-    var tries: u8 = 0;
+    var retry = Retry{};
     while (true) {
-        done += copyToUserRaw(user_dst + done, src[done..]);
+        const moved = copyToUserRaw(user_dst + done, src[done..]);
+        done += moved;
         if (done == src.len) return true;
-        tries += 1;
-        if (tries > MAX_FAULT_RETRIES) return false;
+        if (!retry.again(moved)) return false;
         if (!faultInWritable(user_dst + done, src.len - done)) return false;
     }
 }
@@ -280,11 +293,10 @@ pub fn copyToUser(user_dst: usize, src: []const u8) bool {
 pub fn strnlenUser(user_ptr: usize, max: usize) ?usize {
     if (max == 0) return 0;
     if (!memmap.userDataRangeOk(user_ptr, max)) return null;
-    var tries: u8 = 0;
+    var retry = Retry{};
     while (true) {
         if (strnlenUserRaw(user_ptr, max)) |len| return len;
-        tries += 1;
-        if (tries > MAX_FAULT_RETRIES) return null;
+        if (!retry.again(0)) return null;
         if (!faultInReadable(user_ptr, max)) return null;
     }
 }

@@ -174,7 +174,7 @@ pub fn readOpt(id: u8, out: []u8, block: bool) usize {
 
     var copied: usize = 0;
     var freed_space = false;
-    var fault_tries: u8 = 0;
+    var retry = usercopy.Retry{};
     while (copied < out.len) {
         const flags = p.lock.acquireIrqSave();
         if (p.count > 0) {
@@ -210,8 +210,7 @@ pub fn readOpt(id: u8, out: []u8, block: bool) usize {
             wakeAll(&w);
             if (done < n) {
                 // Copy faulted — resolve outside the lock, or give up.
-                fault_tries += 1;
-                if (fault_tries > usercopy.MAX_FAULT_RETRIES or
+                if (!retry.again(done) or
                     !usercopy.faultInWritable(@intFromPtr(out.ptr) + copied, out.len - copied))
                 {
                     if (freed_space) fdpoll.wakePollers(.pipe, id);
@@ -319,7 +318,7 @@ pub fn writeOpt(id: u8, data: []const u8, block: bool) usize {
 
     var written: usize = 0;
     var pushed_data = false;
-    var fault_tries: u8 = 0;
+    var retry = usercopy.Retry{};
     while (written < data.len) {
         const flags = p.lock.acquireIrqSave();
         if (p.readers == 0) {
@@ -355,8 +354,7 @@ pub fn writeOpt(id: u8, data: []const u8, block: bool) usize {
             if (wake_desktop) @import("../ui/desktop/wake.zig").requestWake();
             if (done < n) {
                 // Copy faulted — resolve outside the lock, or give up.
-                fault_tries += 1;
-                if (fault_tries > usercopy.MAX_FAULT_RETRIES or
+                if (!retry.again(done) or
                     !usercopy.faultInReadable(@intFromPtr(data.ptr) + written, data.len - written))
                 {
                     if (pushed_data) fdpoll.wakePollers(.pipe, id);
